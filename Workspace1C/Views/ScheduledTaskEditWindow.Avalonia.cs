@@ -31,6 +31,7 @@ public sealed class ScheduledTaskEditWindow : ModalWindowBase
     private readonly CheckBox[] _dayChecks = new CheckBox[7];
     private readonly StackPanel _scenarioPanel = new() { Spacing = 6 };
     private readonly ComboBox _scenarioCombo = new ComboBox().Styled(ControlThemes.ModernComboBox);
+    private readonly Button _scenariosButton = new Button { Width = 110 }.Styled(ControlThemes.SecondaryButton);
     private readonly StackPanel _infobasePanel = new() { Spacing = 6 };
     private readonly ComboBox _infobaseCombo = new ComboBox().Styled(ControlThemes.ModernComboBox);
     private readonly StackPanel _cfgPanel = new() { Spacing = 6 };
@@ -120,7 +121,7 @@ public sealed class ScheduledTaskEditWindow : ModalWindowBase
         _kindCombo.ItemsSource = _vm.KindOptions;
         ApplyOptionTemplate(_kindCombo);
         _kindCombo.SelectedItem = _vm.KindOptions.FirstOrDefault(o => o.Value == _vm.Kind.ToString());
-        _kindCombo.SelectionChanged += (_, _) => ApplyKindVisibility();
+        _kindCombo.SelectionChanged += (_, e) => OnKindChanged(e);
         _kindCombo.HorizontalAlignment = HorizontalAlignment.Left;
         _kindCombo.MinWidth = 280;
         panel.Children.Add(_kindCombo);
@@ -128,6 +129,15 @@ public sealed class ScheduledTaskEditWindow : ModalWindowBase
         panel.Children.Add(Label(T("Schedule.Time")));
         _timeBox.Text = _vm.Time;
         panel.Children.Add(_timeBox);
+        // Issue #199: подсказка «время через запятую, например 08:00, 13:00, 18:30».
+        var timeHint = new TextBlock
+        {
+            Text = T("Schedule.TimeHint"),
+            FontSize = 11,
+            TextWrapping = Avalonia.Media.TextWrapping.Wrap
+        };
+        ThemeBrushes.Bind(timeHint, TextBlock.ForegroundProperty, "TextSecondaryBrush");
+        panel.Children.Add(timeHint);
 
         panel.Children.Add(Label(T("Schedule.Days")));
         BuildDayChecks();
@@ -139,12 +149,11 @@ public sealed class ScheduledTaskEditWindow : ModalWindowBase
         ApplyOptionTemplate(_scenarioCombo);
         _scenarioCombo.SelectedItem = _vm.ScenarioOptions.FirstOrDefault(o => o.Value == _vm.SelectedScenarioId);
         _scenarioCombo.HorizontalAlignment = HorizontalAlignment.Stretch;
-        var scenariosButton = new Button { Content = T("Schedule.Scenarios"), Width = 110 }
-            .Styled(ControlThemes.SecondaryButton);
-        scenariosButton.Click += (_, _) => OpenScenarios();
+        _scenariosButton.Content = T("Schedule.Scenarios");
+        _scenariosButton.Click += (_, _) => OpenScenarios();
         var scenarioRow = new DockPanel { LastChildFill = true };
-        DockPanel.SetDock(scenariosButton, Dock.Right);
-        scenarioRow.Children.Add(scenariosButton);
+        DockPanel.SetDock(_scenariosButton, Dock.Right);
+        scenarioRow.Children.Add(_scenariosButton);
         scenarioRow.Children.Add(_scenarioCombo);
         _scenarioPanel.Children.Add(Label(T("Schedule.Scenario")));
         _scenarioPanel.Children.Add(scenarioRow);
@@ -365,17 +374,58 @@ public sealed class ScheduledTaskEditWindow : ModalWindowBase
     private void ApplyKindVisibility()
     {
         var kind = SelectedKind;
-        _scenarioPanel.IsVisible = kind is ScheduledTaskKind.Backup or ScheduledTaskKind.BackupThenUpdateConfig;
+        _scenarioPanel.IsVisible = kind is ScheduledTaskKind.Backup
+            or ScheduledTaskKind.BackupThenUpdateConfig
+            or ScheduledTaskKind.TestDeploy;
         _infobasePanel.IsVisible = kind is ScheduledTaskKind.Backup
             or ScheduledTaskKind.UpdateConfig
             or ScheduledTaskKind.BackupThenUpdateConfig
-            or ScheduledTaskKind.CheckIntegrity;
-        _cfgPanel.IsVisible = kind is ScheduledTaskKind.UpdateConfig or ScheduledTaskKind.BackupThenUpdateConfig;
+            or ScheduledTaskKind.CheckIntegrity
+            or ScheduledTaskKind.InstallExtension
+            or ScheduledTaskKind.GitCommitConfig
+            or ScheduledTaskKind.DbmsBackup;
+        _cfgPanel.IsVisible = kind is ScheduledTaskKind.UpdateConfig or ScheduledTaskKind.BackupThenUpdateConfig
+            or ScheduledTaskKind.InstallExtension;
         _platformPanel.IsVisible = kind is ScheduledTaskKind.PlatformUpdateCheck;
         _configPanel.IsVisible = kind is ScheduledTaskKind.ConfigurationUpdateCheck;
+        // Кнопка «Сценарии…» открывает сценарии резервирования — для типа TestDeploy
+        // сценарии выбираются в списке (их создаёт мастер «Развернуть тестовую копию»).
+        _scenariosButton.IsVisible = kind != ScheduledTaskKind.TestDeploy;
         // Повтор с интервалом (issue #366/#367/#5): для заданий-проверок и «Обновить
         // приложение» (issue #5) — единый источник истины в ViewModel.
         _repeatPanel.IsVisible = _vm.NeedsRepeat;
+    }
+
+    /// <summary>Смена типа задания: обновляет видимость секций и список «Сценарий».</summary>
+    private void OnKindChanged(SelectionChangedEventArgs? e = null)
+    {
+        // Дефект №5 (аудит активации): тип «Тестовый контур» (TestDeploy) — функция редакции
+        // ПРО (docs/pro/PRO-EDITION.md). Без лицензии выбор запрещён: задание создалось бы,
+        // но SchedulerService при каждом запуске отказывал (гейт при выполнении). При отказе
+        // выбор откатывается к прежнему типу; окно «Лицензия» показывает ProGate.Ensure.
+        var previousOption = e?.RemovedItems.OfType<ScheduledTaskOption>().FirstOrDefault();
+        if (previousOption is not null &&
+            previousOption.Value != nameof(ScheduledTaskKind.TestDeploy) &&
+            SelectedKind == ScheduledTaskKind.TestDeploy &&
+            !Workspace1C.Services.Licensing.ProGate.Ensure(
+                ScheduledTaskEditViewModel.RequiredProFeature(ScheduledTaskKind.TestDeploy)!.Value))
+        {
+            _kindCombo.SelectedItem = previousOption;
+            return;
+        }
+
+        ApplyKindVisibility();
+        var selected = (_scenarioCombo.SelectedItem as ScheduledTaskOption)?.Value;
+        var options = _vm.ScenarioOptions;
+        if (options.Any(o => o.Value == selected))
+        {
+            _scenarioCombo.SelectedItem = options.FirstOrDefault(o => o.Value == selected);
+        }
+        else
+        {
+            _scenarioCombo.ItemsSource = options;
+            _scenarioCombo.SelectedItem = options.FirstOrDefault(o => o.Value == _vm.SelectedScenarioId);
+        }
     }
 
     private void BrowseCfgFile()
@@ -412,6 +462,14 @@ public sealed class ScheduledTaskEditWindow : ModalWindowBase
 
     private void OkClicked()
     {
+        // Дефект №5 (аудит активации): сохранение задания типа TestDeploy без лицензии
+        // запрещено — задание каждый запуск падало бы в SchedulerService. Окно остаётся
+        // открытым, окно «Лицензии» показывает ProGate.Ensure.
+        if (SelectedKind == ScheduledTaskKind.TestDeploy &&
+            !Workspace1C.Services.Licensing.ProGate.Ensure(
+                ScheduledTaskEditViewModel.RequiredProFeature(ScheduledTaskKind.TestDeploy)!.Value))
+            return;
+
         _vm.Name = _nameBox.Text ?? "";
         _vm.Enabled = _enabledCheck.IsChecked == true;
         _vm.Kind = SelectedKind;

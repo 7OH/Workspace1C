@@ -17,17 +17,20 @@ namespace Workspace1C.ViewModels;
 /// </summary>
 public partial class MainViewModel
 {
-    /// <summary>Число баз в мультивыделении (для заголовка блока меню).</summary>
+    /// <summary>Число целевых баз блока «Для выделенных» (для заголовка меню, issue #53).</summary>
     public string BatchMenuTitle => string.Format(
         LocalizationManager.T("Main.BatchForSelected"),
-        _batchSelectedIds.Count);
+        BatchOperationTargetCount);
 
-    /// <summary>Назначает введённый тег всем базам мультивыделения.</summary>
+    /// <summary>
+    /// Назначает введённый тег всем целевым базам — мультивыделению либо группе
+    /// (issue #137: блок «Для группы (N)…» раньше молча ничего не делал).
+    /// </summary>
     public void AssignTagToBatch(string? tag)
     {
         if (string.IsNullOrWhiteSpace(tag))
             return;
-        var bases = BatchSelectedInfobases.ToList();
+        var bases = BatchOperationTargetsIncludingGroup.ToList();
         if (bases.Count == 0)
             return;
 
@@ -62,7 +65,7 @@ public partial class MainViewModel
             .ToList();
         if (list is null || list.Count == 0)
             return;
-        var bases = BatchSelectedInfobases.ToList();
+        var bases = BatchOperationTargetsIncludingGroup.ToList();
         if (bases.Count == 0)
             return;
 
@@ -88,10 +91,13 @@ public partial class MainViewModel
             ApplyFilter();
     }
 
-    /// <summary>Добавляет все базы мультивыделения в избранное (без снятия).</summary>
+    /// <summary>
+    /// Добавляет целевые базы (мультивыделение либо группу) в избранное без снятия
+    /// (issue #137: для выбранной группы пункт раньше не срабатывал).
+    /// </summary>
     public void AddBatchToFavorites()
     {
-        foreach (var ib in BatchSelectedInfobases.ToList())
+        foreach (var ib in BatchOperationTargetsIncludingGroup.ToList())
         {
             if (ib.IsFavorite)
                 continue;
@@ -109,10 +115,13 @@ public partial class MainViewModel
             ApplyFilter();
     }
 
-    /// <summary>Перемещает все базы мультивыделения в выбранную группу.</summary>
+    /// <summary>
+    /// Перемещает целевые базы (мультивыделение либо выбранную группу) в указанную
+    /// группу (issue #137: для группы пункт «Переместить в группу» не срабатывал).
+    /// </summary>
     public void MoveBatchToGroup(string groupFullPath)
     {
-        foreach (var ib in BatchSelectedInfobases.ToList())
+        foreach (var ib in BatchOperationTargetsIncludingGroup.ToList())
             MoveInfobaseToGroup(ib, groupFullPath);
     }
 
@@ -123,7 +132,7 @@ public partial class MainViewModel
     /// </summary>
     public async Task RunBatchBackupAsync()
     {
-        var bases = BatchSelectedInfobases.ToList();
+        var bases = BatchOperationTargetsIncludingGroup.ToList();
         if (bases.Count == 0)
             return;
 
@@ -146,13 +155,16 @@ public partial class MainViewModel
         win.ShowSync(OwnerWindow());
     }
 
-    /// <summary>Проверяет доступность только баз мультивыделения.</summary>
+    /// <summary>
+    /// Проверяет доступность целевых баз — мультивыделения либо выбранной группы
+    /// (issue #137: блок «Для группы (N)…» должен работать целиком).
+    /// </summary>
     public void CheckBatchAvailability()
     {
         if (_availabilityCheckRunning)
             return;
 
-        var targets = BatchSelectedInfobases.ToList();
+        var targets = BatchOperationTargetsIncludingGroup.ToList();
         if (targets.Count == 0)
         {
             ShowTemporaryStatusMessage(LocalizationManager.T("Main.ConfigListEmpty"));
@@ -172,13 +184,14 @@ public partial class MainViewModel
     }
 
     /// <summary>
-    /// Удаляет все базы мультивыделения: для каждой открывается общее окно
-    /// подтверждения (<see cref="Workspace1C.DeleteInfobaseWindow"/>).
-    /// Физическое удаление каталога — по флагу окна.
+    /// Удаляет целевые базы (мультивыделение либо выбранную группу): для каждой
+    /// открывается отдельное окно подтверждения с именем базы
+    /// (<see cref="Workspace1C.DeleteInfobaseWindow"/>). Физическое удаление
+    /// каталога — по флагу окна. Issue #137: для группы пункт раньше не срабатывал.
     /// </summary>
     public void DeleteBatch()
     {
-        var bases = BatchSelectedInfobases.ToList();
+        var bases = BatchOperationTargetsIncludingGroup.ToList();
         if (bases.Count == 0)
             return;
 
@@ -188,6 +201,15 @@ public partial class MainViewModel
             var dialog = new Workspace1C.DeleteInfobaseWindow(ib);
             if (!dialog.ShowDialogSync(OwnerWindow()) || !dialog.Confirmed)
                 continue;
+
+            // Единая точка проверки опасных операций (G1/G2): права роли и согласование.
+            var gate = Workspace1C.Services.Governance.DangerousOperationGate.Check(
+                Workspace1C.Services.Governance.DangerousOperationKind.DeleteInfobase, ib.Name, "batch-delete");
+            if (gate.IsBlocked)
+            {
+                _dialog.ShowInfo(gate.Message);
+                continue;
+            }
 
             if (dialog.DeletePhysically)
             {
@@ -200,7 +222,16 @@ public partial class MainViewModel
                 }
             }
 
+            // Issue #119: очистка кэша базы при удалении из списка (по флагу диалога,
+            // включён по умолчанию). Junction-safe; ошибки кэша не блокируют удаление.
+            if (dialog.DeleteCache)
+            {
+                var cacheRemoved = OneCCacheCleaner.Clear(ib, OneCCacheKind.All);
+                _logger.Info($"Кэш базы «{ib.Name}» очищен при удалении: каталогов={cacheRemoved}");
+            }
+
             _allInfobases.Remove(ib);
+            Workspace1C.Services.Audit.AuditHub.Write(Workspace1C.Services.Audit.AuditActions.InfobaseRemove, ib.Name, true);
             if (ReferenceEquals(SelectedInfobase, ib))
                 SelectedInfobase = null;
             changed = true;

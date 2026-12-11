@@ -1,5 +1,7 @@
 #if LINUX
 using System;
+using System.Collections.Generic;
+using System.IO;
 using System.Threading;
 using Avalonia;
 using Avalonia.Controls;
@@ -17,6 +19,7 @@ using Avalonia.Threading;
 using Avalonia.VisualTree;
 using Workspace1C.Controls;
 using Workspace1C.Localization;
+using Workspace1C.Services;
 using Workspace1C.Themes;
 
 namespace Workspace1C
@@ -47,6 +50,13 @@ namespace Workspace1C
             var useSystemTitleBar = ResolveUseSystemTitleBar();
             SystemDecorations = useSystemTitleBar ? SystemDecorations.Full : SystemDecorations.None;
 
+            // Issue #179: на Windows в тёмной теме окно с системной рамкой показывается
+            // прозрачным на первый кадр, пока OnOpened не применит DWM-атрибуты — белая
+            // вспышка системного заголовка дочерних окон устранена. Переустановка темы
+            // на Activated/StateChanged — паритет с WPF (на Linux — no-op).
+            AvaloniaWindowCaptionTheme.PrepareEarlyApply(this, useSystemTitleBar);
+            AvaloniaWindowCaptionTheme.EnsureApplied(this);
+
             // Регистрируем общий механизм закрытия подсказок (issue #270): глобальный реестр
             // открытых тултипов/пользовательских Popup/ContextMenu для всех окон Avalonia.
             // Регистрация идемпотентна — повторные вызовы из других окон безопасны.
@@ -59,8 +69,19 @@ namespace Workspace1C
             Deactivated += (_, _) =>
             {
                 ToolTipCloserAvalonia.TraceLog($"ModalWindowBase.Deactivated: окно {GetType().Name} потеряло фокус");
-                ToolTipCloserAvalonia.CloseAll();
+                // issue #131: закрытие откладываем и выполняем, только если окно действительно
+                // осталось неактивным, — кратковременная деактивация не должна гасить подсказку.
+                Dispatcher.UIThread.Post(() =>
+                {
+                    if (IsActive)
+                        return;
+                    ToolTipCloserAvalonia.CloseAll();
+                }, Avalonia.Threading.DispatcherPriority.Background);
             };
+
+            // Снятие подавления при уходе курсора с владельца подсказки (issue #131):
+            // повторное наведение снова показывает подсказку без перезапуска приложения.
+            PointerMoved += (_, _) => ToolTipCloserAvalonia.ReleaseSuppressionIfPointerLeft();
 
             // Первый ESC в диалоге закрывает подсказки на туннельной фазе (Preview), ДО того,
             // как клавиша дойдёт до дочерних контролов и кнопки IsCancel (issue #270): так же,
@@ -101,11 +122,11 @@ namespace Workspace1C
                     // системным заголовком окна (SystemDecorations.Full) «стеклянной»
                     // подложки у диалога нет, см. UseGlassChrome, и фон окна виден
                     // насквозь: в светлой теме диалог выглядел чёрным прямоугольником
-                    // с нечитаемым тёмным текстом. Кисть та же, что у подложки и у
-                    // MaterialMessageWindow, поэтому смена темы и цветовой схемы
-                    // подхватывается сама.
+                    // с нечитаемым тёмным текстом. Issue #193: кисть поверхности
+                    // дочерних окон (тёмная тема #1E293B, светлая #F1F5F9) — та же,
+                    // что у подложки, поэтому смена темы/схемы подхватывается сама.
                     ThemeBrushes.Bind(this, TemplatedControl.BackgroundProperty,
-                        "ContentBackgroundColorBrush");
+                        ChildWindowSurfacePolicy.BrushKey);
                 }
                 else
                 {
@@ -118,7 +139,20 @@ namespace Workspace1C
                     {
                         WindowTransparencyLevel.Transparent
                     };
-                    Background = Brushes.Transparent;
+                    // Issue #195: фон самого окна прозрачный, пока рисуется собственное
+                    // скругление (единая политика) — за круглой рамкой в четырёх углах
+                    // ничего не рисуется, подложка лежит на обрезанном «стеклянном» корне.
+                    // В удалённом сеансе (RDP) фон остаётся непрозрачным — прозрачные
+                    // пиксели окна там не композитятся и дают «заливки» за рамкой.
+                    if (WindowContentRoundingPolicy.ShouldWindowBackgroundBeTransparent(
+                            GlassCornerRadius, RemoteSessionDetector.IsRemoteSession(),
+                            systemFrame: useSystemTitleBar, opaqueMode: ShouldRenderOpaque,
+                            // Issue #195/#206 (1.0.2.3): в этой (непрозрачно-непрозрачной)
+                            // ветке прозрачность запрашивает композитор (Wayland) — она
+                            // гарантирована. На X11 без композитора ветка не выполняется
+                            // (opaque=true выше), фон остаётся непрозрачным.
+                            compositorGuaranteesTransparency: true))
+                        Background = Brushes.Transparent;
                 }
             }
             catch (Exception ex)
@@ -140,6 +174,198 @@ namespace Workspace1C
             // даже когда главное окно на втором (issue #151). CenterOwner при отсутствии
             // владельца даёт центр экрана, так что ухудшения нет.
             WindowStartupLocation = WindowStartupLocation.CenterOwner;
+
+            // issue #71 (комментарий 7OH «окно спокойно ужимается до размера заголовка»):
+            // гарантированный зажим размера диалога к MinWidth/MinHeight при ЛЮБОМ способе
+            // изменения (ресайз мышью, растяжение оконным менеджером Linux) — единый
+            // механизм для всех окон приложения (см. <see cref="ClampWindowToMinSize"/>),
+            // а не дублирование в каждом окне («Настройки», «Настройка ИБ», вкладки
+            // «Общие»/«Клавиши» и т.п.). Окна без заданных минимумов (MinWidth/MinHeight
+            // по умолчанию) условие не трогает.
+            ClampWindowToMinSize(this);
+
+            // Issue #119 (1.0.1.119): окно не должно выходить за рабочую область
+            // монитора и не должно быть «гигантским» на большом экране. Общий механизм
+            // для всех диалогов; главное окно вызывает его явно (MainWindow.Avalonia.cs).
+            ClampWindowToWorkArea(this);
+        }
+
+        /// <summary>
+        /// Единый механизм гарантии минимального размера окна (issues #71, #55): подписка
+        /// на <c>ClientSizeProperty</c> зажимает размер к <c>MinWidth</c>/<c>MinHeight</c>
+        /// при ЛЮБОМ способе изменения (ресайз мышью, растяжение оконным менеджером Linux).
+        /// Вызывается базовым классом для всех диалогов и окнами вне иерархии
+        /// <see cref="ModalWindowBase"/> (главное окно — MainWindow.Avalonia.cs), чтобы
+        /// гарантия минимума не дублировалась в каждом окне. Окна без заданных минимумов
+        /// (MinWidth/MinHeight по умолчанию) условие не трогает.
+        /// </summary>
+        public static void ClampWindowToMinSize(Window window)
+        {
+            window.GetObservable(ClientSizeProperty).Subscribe(new SizeObserver(size =>
+            {
+                // Issue #171: размер развёрнутого/свёрнутого окна задаёт оконный
+                // менеджер. Присвоение Width/Height такому окну возвращало его в
+                // Normal — окно открывалось «размером как развёрнутое», но не
+                // развёрнутым. Зажимаем минимум только в обычном состоянии.
+                if (window.WindowState != WindowState.Normal)
+                    return;
+                if (window.MinWidth > 0 && size.Width < window.MinWidth)
+                    window.Width = window.MinWidth;
+                if (window.MinHeight > 0 && size.Height < window.MinHeight)
+                    window.Height = window.MinHeight;
+            }));
+        }
+
+        /// <summary>
+        /// Issue #119 (1.0.1.119): единый механизм ограничения размера окна рабочей
+        /// областью монитора. В отличие от <see cref="ClampWindowToMinSize"/> зажимает
+        /// максимум: окно не выходит за рабочую область и не открывается «гигантским»
+        /// на большом экране. Расчёт — чистый <see cref="Services.WindowBoundsPolicy"/>.
+        /// Вызывается базовым классом для всех диалогов и главным окном явно.
+        /// </summary>
+        public static void ClampWindowToWorkArea(Window window)
+        {
+            if (window is null)
+                return;
+
+            window.Opened += (_, _) => ApplyWorkAreaClamp(window);
+            // Issue #176: ограничения максимума по рабочей области (минус отступ)
+            // не должны действовать на развёрнутое окно — иначе оконный менеджер
+            // разворачивает окно не до конца (полосы справа и снизу). При развороте
+            // снимаем MaxWidth/MaxHeight, при возврате в Normal — применяем снова.
+            window.PropertyChanged += (_, e) =>
+            {
+                if (e.Property == Window.WindowStateProperty)
+                    OnWindowStateChangedForClamp(window);
+            };
+            if (window.IsVisible)
+                ApplyWorkAreaClamp(window);
+        }
+
+        /// <summary>
+        /// Реакция на смену состояния окна для ограничения по рабочей области
+        /// (issue #176): снимает ограничения максимума при развороте и повторно
+        /// применяет их при возврате в обычное состояние.
+        /// </summary>
+        private static void OnWindowStateChangedForClamp(Window window)
+        {
+            try
+            {
+                if (window.WindowState == WindowState.Maximized)
+                {
+                    window.MaxWidth = double.PositiveInfinity;
+                    window.MaxHeight = double.PositiveInfinity;
+                    return;
+                }
+
+                if (window.WindowState == WindowState.Normal)
+                    ApplyWorkAreaClamp(window);
+            }
+            catch
+            {
+                // Геометрия окна — вспомогательная возможность.
+            }
+        }
+
+        private static void ApplyWorkAreaClamp(Window window)
+        {
+            try
+            {
+                // Issue #171: развёрнутое (и свёрнутое) окно ограничивать не нужно —
+                // его границы задаёт оконный менеджер. Присвоение Width/Height
+                // развёрнутому окну сбрасывало WindowState в Normal, и при старте
+                // окно открывалось «размером как развёрнутое», но обычным.
+                // Issue #176: развёрнутое окно не ограничиваем максимумом — его
+                // границы задаёт оконный менеджер, а MaxWidth/MaxHeight (рабочая
+                // область минус отступ) оставляли полосы справа и снизу.
+                if (window.WindowState == WindowState.Maximized)
+                {
+                    window.MaxWidth = double.PositiveInfinity;
+                    window.MaxHeight = double.PositiveInfinity;
+                    return;
+                }
+
+                if (window.WindowState != WindowState.Normal)
+                    return;
+
+                // Окна, которые меряются по содержимому (нет явного Width при
+                // SizeToContent=Height), иначе растягиваются по самой длинной строке и
+                // открываются «гигантскими»: при бесконечной доступной ширине перенос
+                // текста не включается. Ограничиваем ширину разумным потолком контента и
+                // фиксируем Width, чтобы включился перенос. Окна с явной шириной (она
+                // задана в конструкторе до Opened) не трогаем.
+                if (window is ModalWindowBase
+                    && (double.IsNaN(window.Width) || window.Width <= 0))
+                {
+                    var contentWidth = Services.WindowBoundsPolicy.DefaultContentWidth;
+                    if (double.IsNaN(window.MaxWidth) || window.MaxWidth > contentWidth)
+                        window.MaxWidth = contentWidth;
+                    window.Width = Math.Min(contentWidth, window.MaxWidth);
+                }
+
+                var screens = window.Screens;
+                var screen = screens?.ScreenFromWindow(window) ?? screens?.Primary;
+                if (screen is null || screen.Scaling <= 0)
+                    return;
+
+                var workWidth = screen.WorkingArea.Width / screen.Scaling;
+                var workHeight = screen.WorkingArea.Height / screen.Scaling;
+                if (workWidth <= 0 || workHeight <= 0)
+                    return;
+
+                var designWidth = window.Width;
+                if (double.IsNaN(designWidth) || designWidth <= 0)
+                    designWidth = window.Bounds.Width > 0 ? window.Bounds.Width : window.MinWidth;
+
+                var designHeight = window.Height;
+                if (double.IsNaN(designHeight) || designHeight <= 0)
+                    designHeight = window.Bounds.Height > 0 ? window.Bounds.Height : window.MinHeight;
+
+                // Дефект «серая область внизу программы» (1.0.1.131): главному окну
+                // отступ от рабочей области не нужен — пользователь пристёгивает его
+                // к краям, и размер задаёт оконный менеджер. Прежний отступ 48 DIP
+                // оставлял снизу незакрашенную полосу, когда окно занимало всю высоту
+                // рабочей области. Для диалогов отступ сохранён.
+                var margin = window is MainWindow
+                    ? 0
+                    : Services.WindowBoundsPolicy.DefaultMargin;
+                var bounds = Services.WindowBoundsPolicy.Recommend(
+                    designWidth,
+                    designHeight,
+                    window.MinWidth,
+                    window.MinHeight,
+                    workWidth,
+                    workHeight,
+                    margin);
+
+                // Предел не может быть меньше фактического размера уже показанного
+                // окна: иначе платформа ограничит разметку и часть клиентской области
+                // останется незакрашенной (полоса снизу или справа).
+                var maxWidth = Services.WindowBoundsPolicy.EffectiveMax(
+                    bounds.MaxWidth, window.Bounds.Width, window.IsVisible);
+                var maxHeight = Services.WindowBoundsPolicy.EffectiveMax(
+                    bounds.MaxHeight, window.Bounds.Height, window.IsVisible);
+
+                if (!double.IsPositiveInfinity(maxWidth) && maxWidth > 0)
+                    window.MaxWidth = maxWidth;
+                if (!double.IsPositiveInfinity(maxHeight) && maxHeight > 0)
+                    window.MaxHeight = maxHeight;
+
+                if (window.MinWidth > window.MaxWidth)
+                    window.MinWidth = window.MaxWidth;
+                if (window.MinHeight > window.MaxHeight)
+                    window.MinHeight = window.MaxHeight;
+
+                if (!double.IsNaN(window.Width) && window.Width > maxWidth)
+                    window.Width = maxWidth;
+                if (!double.IsNaN(window.Height) && window.Height > maxHeight)
+                    window.Height = maxHeight;
+            }
+            catch
+            {
+                // Геометрия окна — вспомогательная возможность: сбой определения
+                // монитора не должен мешать показу окна.
+            }
         }
 
         // Кэш настройки «Системный заголовок окна» на время жизни процесса.
@@ -178,8 +404,12 @@ namespace Workspace1C
         /// <summary>
         /// Читает настройку «Системный заголовок окна» из репозитория. Значение кэшируется
         /// на время жизни процесса, как и у главного окна: изменение вступает в силу после
-        /// перезапуска. При любой ошибке чтения настроек возвращается false (безрамковый
-        /// режим по умолчанию), чтобы диалог гарантированно открылся.
+        /// перезапуска. Issue #179: действующее значение вычисляет
+        /// <see cref="SystemTitleBarPolicy.ResolveEffective"/> — на Windows по умолчанию
+        /// системная рамка, как у главного окна. Прямое чтение
+        /// <c>settings.UseSystemTitleBar</c> давало диалогам безрамковый режим при
+        /// системной рамке главного окна («разные рамки»). При ошибке чтения — false
+        /// (безрамковый режим), чтобы диалог гарантированно открылся.
         /// </summary>
         private static bool ResolveUseSystemTitleBar()
         {
@@ -190,8 +420,12 @@ namespace Workspace1C
             var value = false;
             try
             {
-                value = AppServices.GetRequiredService<Workspace1C.Services.IInfobaseRepository>()
-                    .LoadSettings().UseSystemTitleBar;
+                var settings = AppServices.GetRequiredService<Workspace1C.Services.IInfobaseRepository>()
+                    .LoadSettings();
+                value = SystemTitleBarPolicy.ResolveEffective(
+                    settings.UseSystemTitleBar,
+                    settings.SystemTitleBarConfigured,
+                    isWindows: true);
             }
             catch
             {
@@ -244,6 +478,23 @@ namespace Workspace1C
         protected virtual bool UseGlassChrome => SystemDecorations != SystemDecorations.Full;
 
         /// <summary>
+        /// Радиус скругления «стеклянного» корня диалога (issue #126). В прозрачном
+        /// режиме углы скруглены общим радиусом содержимого: вне скругления фон
+        /// прозрачный, поэтому «белых треугольников» за рамкой нет. В непрозрачном
+        /// режиме (X11 без композитора, виртуализация, системный заголовок)
+        /// прозрачности нет, и скруглённая подложка оставляла бы в углах
+        /// непрозрачную заливку окна — там углы прямые (fallback «без скругления»,
+        /// вариант 7OH «или убирать скругления»).
+        /// </summary>
+        private double GlassCornerRadius =>
+            // Issue #195: общая константа радиуса содержимого с WPF
+            // (WindowChromeHelper) и главным окном Avalonia. В непрозрачном режиме
+            // (X11 без композитора, виртуализация, системный заголовок) углы прямые;
+            // клип по скруглённому контуру — через общую политику
+            // WindowContentRoundingPolicy.ShouldClipContent.
+            ShouldRenderOpaque ? 0 : WindowSizeMath.DefaultContentCornerRadius;
+
+        /// <summary>
         /// Показывать ли в собственном chrome (без системного заголовка) кнопку
         /// «Развернуть» (issue #324). По умолчанию выключено: обычные диалоги
         /// фиксированного размера в максимизации не нуждаются. Окна с изменяемым
@@ -255,20 +506,32 @@ namespace Workspace1C
 
         protected override void OnClosed(EventArgs e)
         {
-            // Событие живёт у синглтона локализации, а обработчик это метод
-            // экземпляра: без отписки закрытое окно оставалось бы достижимым.
-            // Кисти темы отписывать не нужно, их привязку держит сам элемент.
-            if (_languageSubscribed)
+            ModalCloseTrace.Log($"OnClosed: окно {GetType().Name}");
+            try
             {
-                LocalizationManager.Instance.LanguageChanged -= OnLanguageChanged;
-                _languageSubscribed = false;
-            }
+                // Событие живёт у синглтона локализации, а обработчик это метод
+                // экземпляра: без отписки закрытое окно оставалось бы достижимым.
+                // Кисти темы отписывать не нужно, их привязку держит сам элемент.
+                if (_languageSubscribed)
+                {
+                    LocalizationManager.Instance.LanguageChanged -= OnLanguageChanged;
+                    _languageSubscribed = false;
+                }
 
-            // Подписки обёртки «стекла» на состояние окна и заголовок.
-            _glassStateSub?.Dispose();
-            _glassStateSub = null;
-            _titleSub?.Dispose();
-            _titleSub = null;
+                // Подписки обёртки «стекла» на состояние окна и заголовок.
+                _glassStateSub?.Dispose();
+                _glassStateSub = null;
+                _titleSub?.Dispose();
+                _titleSub = null;
+            }
+            catch (Exception ex)
+            {
+                // Issue #94 (1.0.1.11): сбой в обработчиках Closed не должен оставлять
+                // окно «полузакрытым» — исключение пишется в журнал с полным стеком
+                // (у 7OH NRE при закрытии окна Свойств уходил только в терминал).
+                LogWindowConstructionError(
+                    $"Исключение при закрытии окна {GetType().Name} (OnClosed)", ex);
+            }
 
             base.OnClosed(e);
         }
@@ -281,6 +544,10 @@ namespace Workspace1C
         /// <returns>True, если пользователь подтвердил действие (DialogResult == true).</returns>
         public bool ShowDialogSync(Window? owner = null)
         {
+            // Диагностика зависаний закрытия (issue #94): вход в синхронный показ —
+            // по логу видно, что кадр вообще запущен и для какого окна.
+            ModalCloseTrace.Log($"ShowDialogSync: вход, окно {GetType().Name}, owner={(owner is null ? "нет" : "задан")}");
+
             // Повторный вход при уже открытом окне недопустим: вложенный PushFrame
             // никогда бы не завершился, так как Closed не сработает повторно.
             if (IsVisible)
@@ -308,6 +575,7 @@ namespace Workspace1C
             void OnOpened(object? sender, EventArgs e) => opened = true;
             void OnClosedHandler(object? sender, EventArgs e)
             {
+                ModalCloseTrace.Log($"ShowDialogSync.OnClosed: окно {GetType().Name} — снимаю кадр");
                 closed = true;
                 StopFrame();
             }
@@ -322,6 +590,7 @@ namespace Workspace1C
                 // держит процесс живым и не отпускает блокировку единственного
                 // экземпляра. Поэтому скрытие доводится до закрытия, но уже после
                 // выхода из кадра, чтобы не закрывать окно изнутри его же события.
+                ModalCloseTrace.Log($"ShowDialogSync.OnVisibilityChanged: окно {GetType().Name} скрыто без закрытия — снимаю кадр");
                 hiddenWithoutClose = true;
                 StopFrame();
             }
@@ -401,7 +670,17 @@ namespace Workspace1C
                 // в списке окон приложения и держит процесс.
                 if (hiddenWithoutClose && !closed)
                 {
-                    try { Close(); } catch { /* ignore */ }
+                    // Issue #94 (1.0.1.11): закрытие «скрытого без закрытия» окна
+                    // трассируется — по логу видно, что «Отмена» доведена до конца,
+                    // даже если Closed не пришёл во время кадра.
+                    ModalCloseTrace.Log(
+                        $"ShowDialogSync.finally: окно {GetType().Name} скрыто без закрытия — закрываю в finally");
+                    try { Close(); }
+                    catch (Exception ex)
+                    {
+                        ModalCloseTrace.Log(
+                            $"ShowDialogSync.finally: окно {GetType().Name} — Close не удался: {ex.GetType().Name}: {ex.Message}");
+                    }
                 }
 
                 // Подписки этого сеанса снимаются: окно может показываться повторно,
@@ -410,6 +689,15 @@ namespace Workspace1C
                 Closed -= OnClosedHandler;
                 PropertyChanged -= OnVisibilityChanged;
             }
+
+            // Диагностика зависаний закрытия (issue #94): выход из кадра с причиной.
+            // Если пользователь жалуется на зависание и этой записи в логе НЕТ — кадр
+            // не завершился вовсе (Close не дошёл до Closed/IsVisible=false), и надо
+            // смотреть, что случилось между «клик Отмена» и «OnClosed».
+            ModalCloseTrace.Log(
+                $"ShowDialogSync: выход, окно {GetType().Name}, closed={closed}, " +
+                $"hiddenWithoutClose={hiddenWithoutClose}, DialogResult={DialogResult}, " +
+                $"IsVisible={IsVisible}");
 
             return DialogResult;
         }
@@ -492,17 +780,46 @@ namespace Workspace1C
         {
             var glass = new Border
             {
-                CornerRadius = new CornerRadius(UiMetrics.RadiusLg),
+                // Радиус «стеклянного» корня — единая константа с WPF-слоем
+                // (issue #126): рамка и содержимое скруглены одинаково, в том числе
+                // на системах без скругления DWM (RDP/Windows 10). Без прозрачности
+                // (непрозрачный режим) скругление не рисуем: иначе в углах остаётся
+                // непрозрачная заливка окна — «белые треугольники» за рамкой.
+                CornerRadius = new CornerRadius(GlassCornerRadius),
                 ClipToBounds = true,
                 // Видимая рамка окна (issue #273): даже без системных теней/эффектов
                 // (терминал, виртуализация) окно остаётся различимым, а не сливается
                 // с фоном рабочего стола за ним.
                 BorderThickness = new Thickness(1)
             };
-            // Цвет рамки берём из темы — адаптируется к светлой/тёмной теме и схеме.
-            ThemeBrushes.Bind(glass, Border.BorderBrushProperty, "BorderColorBrush");
+            // Видимость рамки (issue #126): на Linux/без системного ребра DWM контраст
+            // рамки поднимается по WCAG до 3:1, иначе линия сливается с фоном.
+            ApplyFrameVisual(glass);
+            // Смена темы/схемы меняет и цвет рамки, и фон — пересчитываем контраст.
+            ThemeBrushes.Observe(glass, "BorderColorBrush", _ => ApplyFrameVisual(glass));
             ApplyGlassBackground(glass);
             _glassRoot = glass;
+
+            // Issue #195 п.2: ClipToBounds обрезает по прямоугольнику, а не по
+            // скруглённому контуру, поэтому содержимое/фон могли выходить за рамку
+            // в четырёх углах. Задаём явный скруглённый клип и обновляем его при
+            // изменении размера окна.
+            void UpdateGlassClip()
+            {
+                var size = glass.Bounds.Size;
+                var radius = WindowState == WindowState.Maximized ? 0 : GlassCornerRadius;
+                // Issue #195: скруглённый клип на самом внешнем непрозрачном слое окна
+                // нужен, только пока рисуется собственное скругление (radius > 0) и окно
+                // не развёрнуто. Единый предикат обеих платформ — то же решение, что у
+                // главного окна и WPF (WindowChromeHelper).
+                glass.Clip = WindowContentRoundingPolicy.ShouldClipContent(
+                        radius, WindowState == WindowState.Maximized)
+                    && size.Width > 0 && size.Height > 0
+                        ? new RectangleGeometry(new Rect(size), radius, radius)
+                        : null;
+            }
+            glass.SizeChanged += (_, _) => UpdateGlassClip();
+            UpdateGlassClip();
 
             var grid = new Grid();
             grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
@@ -528,31 +845,81 @@ namespace Workspace1C
             // просвечивать содержимое рабочего стола под рамкой соседних окон.
             _glassStateSub = this.GetObservable(WindowStateProperty)
                 .Subscribe(new WindowStateObserver(() =>
+                {
                     glass.CornerRadius = WindowState == WindowState.Maximized
                         ? new CornerRadius(0)
-                        : new CornerRadius(UiMetrics.RadiusLg)));
+                        : new CornerRadius(GlassCornerRadius);
+                    // В maximized-окне линия тени рамке не нужна (issue #126).
+                    ApplyFrameVisual(glass);
+                    // Issue #195 п.2: клип следует за скруглением (в maximized — прямой).
+                    UpdateGlassClip();
+                }));
 
             return glass;
         }
 
         /// <summary>
-        /// Альфа полупрозрачной «стеклянной» подложки: ~91% непрозрачности сохраняет
-        /// контраст текста, но при этом сквозь неё проступает acrylic/размытие фона.
+        /// Видимость рамки диалога (issue #126): на Linux (и в любой среде без
+        /// системного ребра/тени DWM) цвет рамки поднимается по WCAG до контраста
+        /// ≥ 3:1 к фону содержимого. Иначе #E2E8F0 на #F1F5F9 (светлая тема) даёт
+        /// ~1.13:1 — линия физически есть, но невидима. Решение принимает общая
+        /// чистая политика <see cref="WindowFramePolicy.Resolve"/> (паритет с WPF).
         /// </summary>
-        private const byte GlassBackgroundAlpha = 0xE8;
+        private void ApplyFrameVisual(Border glass)
+        {
+            var visual = WindowFramePolicy.Resolve(new WindowFrameInputs(
+                // Avalonia/Linux: DWM отсутствует, системного ребра нет — усиливаем.
+                CompositionEnabled: false,
+                OsRoundsWindows: false,
+                DwmStateKnown: false,
+                DwmRounded: false,
+                Maximized: WindowState == WindowState.Maximized,
+                RemoteSession: RemoteSessionDetector.IsRemoteSession(),
+                DpiScale: 1.0));
+
+            if (visual.StrengthenContrast)
+            {
+                var frameColor = ThemeFrameColor("BorderColorBrush", "#E2E8F0");
+                var backgroundColor = ThemeFrameColor("ContentBackgroundColorBrush", "#F1F5F9");
+                var strengthened = WindowFramePolicy.EnsureContrast(
+                    frameColor, backgroundColor, WindowFramePolicy.MinContrastRatio);
+                glass.BorderBrush = new SolidColorBrush(
+                    Color.FromRgb(strengthened.R, strengthened.G, strengthened.B));
+            }
+            else
+            {
+                // Системное ребро есть (например, будущий Windows-бэкенд Avalonia):
+                // рамка перекрашивается из темы, как раньше.
+                ThemeBrushes.Bind(glass, Border.BorderBrushProperty, "BorderColorBrush");
+            }
+
+            glass.BorderThickness = new Thickness(visual.ThicknessDip);
+        }
+
+        /// <summary>Цвет кисти темы в платформо-независимый <see cref="WindowFrameColor"/>.</summary>
+        private static WindowFrameColor ThemeFrameColor(string brushKey, string fallbackHex)
+        {
+            var brush = ThemeBrushes.Get(brushKey, fallbackHex);
+            return brush is ISolidColorBrush solid
+                ? new WindowFrameColor(solid.Color.R, solid.Color.G, solid.Color.B)
+                : WindowFrameColor.FromHex(fallbackHex, new WindowFrameColor(0xE2, 0xE8, 0xF0));
+        }
 
         /// <summary>
-        /// Подписка стеклянного контейнера на цвет фона темы: берём текущий
-        /// <c>ContentBackgroundColorBrush</c> и делаем из него (полу)прозрачную версию,
-        /// чтобы обе темы и все цветовые схемы выглядели как «стекло» своего цвета.
-        /// В непрозрачном режиме (X11 без композитора/виртуализация, issue #153)
-        /// подложка рисуется полностью непрозрачной: полупрозрачный слой поверх окна
-        /// в этих окружениях тоже способен включать лишнюю компоновку кадра.
+        /// Подписка стеклянного контейнера на кисть поверхности дочерних окон
+        /// (<see cref="ChildWindowSurfacePolicy.BrushKey"/>). Issue #193: подложка
+        /// непрозрачная (<see cref="ChildWindowSurfacePolicy.Alpha"/> = 255), иначе
+        /// цвет диалога зависел от рабочего стола: <c>ContentBackgroundColor</c>
+        /// с альфой <c>0xE8</c> поверх белого давал <c>#252C3D</c> вместо
+        /// <c>#1E293B</c> у главного окна. В тёмной теме кисть равна
+        /// <c>CardBackgroundColor</c>, в светлой — <c>ContentBackgroundColor</c>.
+        /// Непрозрачность заодно исключает лишнюю компоновку кадра на X11 без
+        /// композитора (issue #153).
         /// </summary>
         private void ApplyGlassBackground(Border glass)
         {
-            var alpha = ShouldRenderOpaque ? (byte)0xFF : GlassBackgroundAlpha;
-            ThemeBrushes.Observe(glass, "ContentBackgroundColorBrush",
+            const byte alpha = ChildWindowSurfacePolicy.Alpha;
+            ThemeBrushes.Observe(glass, ChildWindowSurfacePolicy.BrushKey,
                 brush => glass.Background = ThemeBrushes.WithAlpha(brush, alpha));
         }
 
@@ -566,7 +933,15 @@ namespace Workspace1C
             // Прозрачная заливка обязательна: Border без Background не участвует
             // в проверке попадания, нажатие уходит мимо и окно не таскается
             // (issue #177). Внешний вид от неё не меняется.
-            var strip = new Border { Background = Brushes.Transparent };
+            // Высота полосы дочерних окон — отдельная метрика (issue #179, 1.0.1.133):
+            // комфортная (40 DIP), в неё кнопка (34 DIP) вписана с запасом и
+            // центрируется. Главное окно использует свою, более высокую метрику
+            // (WPF MainWindow.xaml и Avalonia MainWindow.BuildTitleBar).
+            var strip = new Border
+            {
+                Background = Brushes.Transparent,
+                Height = UiMetrics.ChildTitleBarHeight
+            };
             strip.PointerPressed += OnTitleStripPointerPressed;
 
             var grid = new Grid();
@@ -576,10 +951,16 @@ namespace Workspace1C
             var title = new TextBlock
             {
                 VerticalAlignment = VerticalAlignment.Center,
-                Margin = new Thickness(UiMetrics.Scaled(14), 0, 0, 0),
+                // Левый отступ — общая метрика полосы (issue #179), как в главном окне.
+                Margin = new Thickness(UiMetrics.TitleBarLeftInset, 0, 0, 0),
+                // Размер и насыщенность подписи — общие с главным окном (issue #179):
+                // стиль шрифта шапок больше не расходится.
+                FontSize = UiMetrics.TitleBarFontSize,
                 FontWeight = FontWeight.SemiBold,
-                TextTrimming = TextTrimming.CharacterEllipsis,
-                Height = UiMetrics.Scaled(30)
+                // Высота текста не задаётся локально: подпись центрируется в полосе,
+                // как в главном окне (issue #179). Локальные 30 DIP расходились с
+                // метрикой полосы и обрезали заголовок в компактном режиме.
+                TextTrimming = TextTrimming.CharacterEllipsis
             };
             ThemeBrushes.Bind(title, TextBlock.ForegroundProperty, "TextPrimaryColorBrush");
             // Заголовок следует за свойством окна (в т.ч. за привязкой {loc:Loc ...}).
@@ -588,8 +969,17 @@ namespace Workspace1C
             var buttons = new StackPanel
             {
                 Orientation = Orientation.Horizontal,
-                Spacing = 2,
-                VerticalAlignment = VerticalAlignment.Center
+                // Промежуток между кнопками — общая метрика (issue #179, уточнение
+                // 7OH 1.0.1.136): тот же, что у главного окна (0 — вплотную).
+                // Прежний локальный зазор в 2 DIP делал его шире, чем на главной.
+                Spacing = UiMetrics.WindowButtonSpacing,
+                VerticalAlignment = VerticalAlignment.Center,
+                // Правый отступ группы кнопок — как у главного окна (issue #179).
+                // С 1.0.1.145 он выведен из видимого глифа (issue #194, п.3):
+                // RightInset = (Width − GlyphSize) / 2, поэтому зазор от последней
+                // кнопки до правого края равен видимому промежутку между глифами
+                // (Width − GlyphSize) — все горизонтальные промежутки совпадают.
+                Margin = new Thickness(0, 0, UiMetrics.WindowButtonRightInset, 0)
             };
 
             if (SupportsMaximizeButton)
@@ -598,9 +988,10 @@ namespace Workspace1C
                 // Подсказка меняется вместе с состоянием окна: развернуть ↔ свернуть в окно.
                 void UpdateMaximizeTooltip() => ToolTip.SetTip(maximize,
                     WindowState == WindowState.Maximized
-                        ? LocalizationManager.T("Window.Restore")
+                        ? LocalizationManager.T("Window.RestoreInWindow")
                         : LocalizationManager.T("Window.Maximize"));
                 UpdateMaximizeTooltip();
+                UiAutomation.SetNameFromTip(maximize);
                 this.GetObservable(WindowStateProperty)
                     .Subscribe(new WindowStateObserver(UpdateMaximizeTooltip));
                 maximize.Click += (_, _) => WindowState = WindowState == WindowState.Maximized
@@ -611,12 +1002,18 @@ namespace Workspace1C
 
             var minimize = new DialogWindowControlButton(DialogWindowControlKind.Minimize);
             ToolTip.SetTip(minimize, LocalizationManager.T("Window.Minimize"));
+            UiAutomation.SetNameFromTip(minimize);
             minimize.Click += (_, _) => WindowState = WindowState.Minimized;
             buttons.Children.Add(minimize);
 
             var close = new DialogWindowControlButton(DialogWindowControlKind.Close);
             ToolTip.SetTip(close, LocalizationManager.T("Common.Close"));
-            close.Click += (_, _) => Close();
+            UiAutomation.SetNameFromTip(close);
+            close.Click += (_, _) =>
+            {
+                ModalCloseTrace.Log($"Кнопка окна «Закрыть».Click: окно {GetType().Name} — Close()");
+                Close();
+            };
             buttons.Children.Add(close);
 
             Grid.SetColumn(title, 0);
@@ -659,6 +1056,11 @@ namespace Workspace1C
         protected override void OnOpened(EventArgs e)
         {
             base.OnOpened(e);
+            // Issue #179: платформенный handle диалога уже создан — применяем цвета
+            // системного заголовка из темы до первой отрисовки и снимаем гейтинг
+            // прозрачности первого кадра (на Linux метод no-op, тёмный caption
+            // зависит от DE).
+            AvaloniaWindowCaptionTheme.ApplyAndReveal(this);
             // Без системной рамки изменение размера рисуем сами — невидимые зоны по
             // краям и углам. Только для изменяемых окон: у фиксированных ресайза нет.
             if (CanResize && !_resizeZonesAdded && _glassRoot?.Child is Grid grid)
@@ -703,7 +1105,9 @@ namespace Workspace1C
             if (e.Handled || e.Key != Key.Escape || e.KeyModifiers != KeyModifiers.None)
                 return;
 
-            if (ToolTipCloserAvalonia.CloseAll())
+            // ESC — принудительное закрытие: повторное открытие подавляется на текущий цикл,
+            // чтобы подсказка не «мигнула» под курсором (issue #131).
+            if (ToolTipCloserAvalonia.CloseAll(suppressReopen: true))
             {
                 ToolTipCloserAvalonia.TraceLog($"ModalWindowBase.OnPreviewKeyDownCloseToolTips: первый ESC закрыл подсказки, окно {GetType().Name}");
                 e.Handled = true;
@@ -722,13 +1126,16 @@ namespace Workspace1C
                 // Инвариант «сначала подсказка, потом окно» тот же, что в issue #261 для главного
                 // окна. На туннельной фазе (OnPreviewKeyDownCloseToolTips) подсказки уже закрыты,
                 // поэтому сюда обычно приходит только повторный ESC.
-                if (ToolTipCloserAvalonia.CloseAll())
+                if (ToolTipCloserAvalonia.CloseAll(suppressReopen: true))
                 {
                     ToolTipCloserAvalonia.TraceLog($"ModalWindowBase.OnKeyDown: ESC закрыл подсказки в окне {GetType().Name}");
                     e.Handled = true;
                     return;
                 }
-                CloseAsCancel();
+                // Issue #160: закрываем только самый верхний диалог. Если ESC пришёл в
+                // родителя (фокус на Linux/X11 остался в нём), родитель не закрывается —
+                // закрывается открытый поверх него дочерний диалог (см. CloseOnEscape).
+                CloseOnEscape();
                 e.Handled = true;
                 return;
             }
@@ -736,14 +1143,121 @@ namespace Workspace1C
         }
 
         /// <summary>
+        /// Issue #160 (1.0.1.120): Esc закрывает только самый верхний диалог.
+        /// Если у этого окна открыт дочерний диалог (например, «Настройки» → редактор
+        /// структуры меню), закрывать нужно именно его: на Linux/X11 клавиатурный фокус
+        /// после показа вложенного окна иногда остаётся в родителе, и Esc приходит в
+        /// родительский <see cref="OnKeyDown"/>. Прежний безусловный
+        /// <see cref="CloseAsCancel"/> закрывал родителя, а вместе с ним (как владельцем) —
+        /// и все дочерние окна: один Esc закрывал сразу несколько окон (issue #160).
+        /// Теперь родитель остаётся открытым, а закрывается только верхний вложенный
+        /// диалог; если вложенных нет — окно закрывается как «Отмена».
+        /// </summary>
+        internal void CloseOnEscape()
+        {
+            if (FindTopmostOwnedDialog(this) is { } child)
+            {
+                ModalCloseTrace.Log(
+                    $"CloseOnEscape: окно {GetType().Name} — Esc при открытом дочернем окне " +
+                    $"{child.GetType().Name}, закрываю только его");
+                if (child is ModalWindowBase modalChild)
+                    modalChild.CloseOnEscape();
+                else
+                    child.Close();
+                return;
+            }
+
+            CloseAsCancel();
+        }
+
+        /// <summary>
+        /// Самый верхний по Z-порядку видимый диалог, вложенный в
+        /// <paramref name="ancestor"/> по цепочке <see cref="Window.Owner"/>;
+        /// <c>null</c>, если вложенных окон нет. Z-порядок берём у платформы
+        /// (<see cref="Window.SortWindowsByZOrder"/>), а не порядок открытия.
+        /// </summary>
+        internal static Window? FindTopmostOwnedDialog(Window ancestor)
+        {
+            if (Avalonia.Application.Current?.ApplicationLifetime
+                    is not Avalonia.Controls.ApplicationLifetimes.IClassicDesktopStyleApplicationLifetime desktop)
+                return null;
+
+            var candidates = new List<Window>();
+            foreach (var window in desktop.Windows)
+            {
+                if (ReferenceEquals(window, ancestor) || !window.IsVisible)
+                    continue;
+                if (IsOwnedBy(window, ancestor))
+                    candidates.Add(window);
+            }
+
+            if (candidates.Count == 0)
+                return null;
+
+            var ordered = candidates.ToArray();
+            Window.SortWindowsByZOrder(ordered);
+            return ordered[ordered.Length - 1];
+        }
+
+        /// <summary>
+        /// true, если <paramref name="window"/> вложено в <paramref name="ancestor"/>
+        /// (непосредственный владелец или владелец владельца и т.д.).
+        /// </summary>
+        private static bool IsOwnedBy(Window window, Window ancestor)
+        {
+            var current = window.Owner;
+            // Защита от гипотетического цикла в цепочке владельцев.
+            for (var depth = 0; current is not null && depth < 64; depth++)
+            {
+                if (ReferenceEquals(current, ancestor))
+                    return true;
+                current = current.Owner;
+            }
+            return false;
+        }
+
+        /// <summary>
         /// Закрывает диалог так же, как кнопка «Отмена»: без положительного
-        /// результата. Вызывается и из <see cref="OnKeyDown"/>, и из главного окна,
-        /// когда Esc пришёл туда (см. MainWindow.Avalonia.cs, OnWindowKeyDown).
+        /// результата. Вызывается из <see cref="CloseOnEscape"/> и из главного окна,
+        /// когда Esc пришёл туда (см. MainWindow.Avalonia.Hotkeys.cs, OnWindowKeyDown).
         /// </summary>
         internal void CloseAsCancel()
         {
+            ModalCloseTrace.Log($"CloseAsCancel: окно {GetType().Name} (Esc)");
             DialogResult = false;
             Close();
+        }
+
+        /// <summary>
+        /// Диагностика пути закрытия (issue #94): начало штатного закрытия окна.
+        /// Если событие Closing пришло, а OnClosed — нет, значит закрытие было
+        /// отменено или прервано между началом и завершением.
+        /// </summary>
+        protected override void OnClosing(WindowClosingEventArgs e)
+        {
+            ModalCloseTrace.Log($"OnClosing: окно {GetType().Name}, Cancel={e.Cancel}");
+            try
+            {
+                base.OnClosing(e);
+            }
+            catch (Exception ex)
+            {
+                // Issue #94 (1.0.1.11): исключение внутри цепочки Closing (у 7OH —
+                // NullReferenceException на вкладке «Идентификатор») обрывало закрытие:
+                // окно оставалось «полуживым» (скрыто без Closed) и повторные «Отмена»
+                // ничего не делали. Теперь исключение не теряется — пишется в журнал
+                // с полным стеком, а окно получает шанс закрыться дальше по кадру.
+                LogWindowConstructionError(
+                    $"Исключение при закрытии окна {GetType().Name} (OnClosing)", ex);
+                ModalCloseTrace.Log(
+                    $"OnClosing: окно {GetType().Name} — исключение {ex.GetType().Name}: {ex.Message}");
+                // Issue #158 (1.0.1.121): исключение больше НЕ пробрасывается. Повторный
+                // throw из OnClosing отменял закрытие и окно «залипало» на экране
+                // (у 7OH — редактор «Мои программы» после ошибки сохранения).
+                // Ошибка уже в журнале; закрытие продолжаем штатно.
+                e.Cancel = false;
+            }
+            ModalCloseTrace.Log($"OnClosing: окно {GetType().Name}, после base — Cancel={e.Cancel}");
         }
 
         /// <summary>
@@ -838,8 +1352,11 @@ namespace Workspace1C
                 Spacing = 8
             };
 
-            panel.Children.Add(BuildCancelButton(cancelWidth));
+            // Порядок кнопок приведён к конвенции проекта (issue #98): главная
+            // кнопка — слева, «Отмена» — справа (последней), как во всех остальных
+            // окнах (см. комментарии к issue #56/#374: «отмена всегда в конце»).
             panel.Children.Add(BuildConfirmButton(okText, okWidth, onOk, okIconKey: okIconKey, okTextKey: okTextKey));
+            panel.Children.Add(BuildCancelButton(cancelWidth));
             return panel;
         }
 
@@ -867,11 +1384,13 @@ namespace Workspace1C
                     Spacing = 6,
                     Children =
                     {
-                        IconHelper.MakeIcon("IconClose", 14, secondary ? "SecondaryButtonTextBrush" : "TextPrimaryBrush"),
+                        IconHelper.MakeIcon("IconClose", UiMetrics.IconControl, secondary ? "SecondaryButtonTextBrush" : "TextPrimaryBrush"),
                         caption
                     }
                 },
-                IsCancel = true
+                IsCancel = true,
+                // Аудит UI P3a: «Отмена» — последняя в порядке табуляции.
+                TabIndex = 1000
             };
 
             button.Styled(secondary ? ControlThemes.SecondaryButton : ControlThemes.ModernButton);
@@ -882,7 +1401,14 @@ namespace Workspace1C
             }
 
             SetButtonWidth(button, width, minimumWidth);
-            button.Click += (_, _) => Close();
+            button.Click += (_, _) =>
+            {
+                // Диагностика зависания «Отмена» (issue #94): клик получен — далее
+                // должно прийти OnClosing и OnClosed (см. ModalCloseTrace).
+                ModalCloseTrace.Log($"BuildCancelButton.Click: окно {GetType().Name} — Close()");
+                ClearFocusBeforeClose();
+                Close();
+            };
 
             _lastCancelText = caption;
             EnsureLanguageSubscription();
@@ -918,14 +1444,19 @@ namespace Workspace1C
                     Spacing = 6,
                     Children =
                     {
-                        IconHelper.MakeIcon(okIconKey, 14, "ButtonTextBrush"),
+                        // Кнопка подтверждения акцентная: значок привязан к Foreground
+                        // кнопки (TextOnAccentBrush) — совпадает с подписью и остаётся
+                        // контрастным при наведении (issue #147, аудит UI P0-1).
+                        IconHelper.MakeIconForButton(okIconKey, UiMetrics.IconControl),
                         caption
                     }
                 },
-                IsDefault = true
+                IsDefault = true,
+                // Аудит UI P3a: кнопки диалога идут после полей формы.
+                TabIndex = 900
             };
 
-            button.Styled(ControlThemes.ModernButton);
+            button.Styled(ControlThemes.DialogConfirmButton);
             SetButtonWidth(button, width, minimumWidth);
             button.Click += (_, _) =>
             {
@@ -942,8 +1473,9 @@ namespace Workspace1C
         }
 
         /// <summary>
-        /// Кнопка подтверждения нижней панели диалога: зелёная заливка, белые
-        /// значок и подпись. Так эта кнопка задана в разметке WPF у десяти окон.
+        /// Кнопка подтверждения нижней панели диалога: акцентная ModernButton
+        /// (заливка акцентом темы, значок и подпись — контрастный TextOnAccentBrush,
+        /// единый контракт issue #26).
         /// </summary>
         /// <param name="textKey">Ключ локализации подписи.</param>
         /// <param name="iconKey">Ключ значка.</param>
@@ -974,13 +1506,19 @@ namespace Workspace1C
                     Spacing = iconGap,
                     Children =
                     {
-                        IconHelper.MakeIcon(iconKey, iconSize, Brushes.White),
+                        // Issue #147: значок берёт Foreground кнопки (TextOnAccentBrush),
+                        // поэтому не пропадает на AccentHoverBrush при наведении.
+                        IconHelper.MakeIconForButton(iconKey, iconSize),
                         caption
                     }
                 },
-                Width = width,
+                // Аудит UI P1c: минимальная ширина вместо фиксированной (120..140),
+                // чтобы длинные английские подписи не обрезались.
+                MinWidth = Math.Max(width, 120),
                 Height = height,
-                IsDefault = true
+                IsDefault = true,
+                // Аудит UI P3a: кнопки диалога идут после полей формы в порядке табуляции.
+                TabIndex = 900
             };
 
             button.Styled(ControlThemes.DialogConfirmButton);
@@ -1005,8 +1543,8 @@ namespace Workspace1C
         }
 
         /// <summary>
-        /// Кнопка отмены нижней панели диалога: прозрачная заливка, красный контур,
-        /// красные значок и подпись, как в разметке WPF.
+        /// Кнопка отмены нижней панели диалога: вторичная SecondaryButton — фон
+        /// карточки, контур и текст темы, единый контракт (issue #26).
         /// </summary>
         /// <param name="width">Ширина кнопки.</param>
         /// <param name="height">Высота кнопки.</param>
@@ -1029,25 +1567,55 @@ namespace Workspace1C
                     Spacing = iconGap,
                     Children =
                     {
-                        IconHelper.MakeIcon("IconClose", iconSize, DangerBrush),
+                        // Issue #147: значок берёт Foreground кнопки (SecondaryButtonTextBrush),
+                        // единый цвет с подписью «Отмена».
+                        IconHelper.MakeIconForButton("IconClose", iconSize),
                         caption
                     }
                 },
-                Width = width,
+                // Аудит UI P1c: минимальная ширина вместо фиксированной.
+                MinWidth = Math.Max(width, 120),
                 Height = height,
-                IsCancel = true
+                IsCancel = true,
+                // Аудит UI P3a: «Отмена» — последняя в порядке табуляции.
+                TabIndex = 1000
             };
 
             button.Styled(ControlThemes.DialogCancelButton);
-            button.Click += (_, _) => Close();
+            button.Click += (_, _) =>
+            {
+                // Диагностика зависания «Отмена» (issue #94): клик получен — далее
+                // должно прийти OnClosing и OnClosed (см. ModalCloseTrace).
+                ModalCloseTrace.Log($"BuildCancelActionButton.Click: окно {GetType().Name} — Close()");
+                ClearFocusBeforeClose();
+                Close();
+            };
 
             _lastCancelText = caption;
             EnsureLanguageSubscription();
             return button;
         }
 
-        /// <summary>Красный цвет отмены и удаления: в разметке WPF он задан числом.</summary>
-        protected static readonly IBrush DangerBrush = new SolidColorBrush(Color.Parse("#EF4444"));
+        /// <summary>
+        /// Issue #94 (1.0.1.11): перед программным закрытием диалога фокус ввода
+        /// переносится на само окно. Активный редактор/список на вкладке
+        /// «Идентификатор» окна Свойств (у 7OH — после double-click по «Произвольным
+        /// полям») держал фокус, и закрытие обрывалось «скрытием без Closed» — окно
+        /// зависало. Сбой сброса фокуса закрытию не мешает (проглатывается).
+        /// </summary>
+        private void ClearFocusBeforeClose()
+        {
+            try
+            {
+                // Перенос фокуса на окно (TopLevel) — снимает фокус с редакторов
+                // и списков; отдельного ClearFocus у IFocusManager не требуется.
+                this.Focus();
+            }
+            catch
+            {
+                // Фокус не критичен для закрытия окна.
+            }
+        }
 
         /// <summary>
         /// Берёт на себя перевод подписи кнопки, которую окно собрало само.
@@ -1065,10 +1633,12 @@ namespace Workspace1C
 
         private static void SetButtonWidth(Button button, double width, bool minimumWidth)
         {
-            if (minimumWidth)
-                button.MinWidth = width;
-            else
-                button.Width = width;
+            // Аудит UI P1c: у кнопок с текстом фиксированная ширина заменена
+            // минимальной — английские подписи не обрезаются, а кнопка растёт
+            // под содержимое. Параметр minimumWidth сохранён ради совместимости
+            // вызовов: теперь ширина ВСЕГДА минимальная.
+            _ = minimumWidth;
+            button.MinWidth = Math.Max(width, 120);
         }
 
         /// <summary>
@@ -1121,6 +1691,16 @@ namespace Workspace1C
             public void OnNext(WindowState value) => _action();
         }
 
+        /// <summary>Простой наблюдатель Size (зажим размера к минимумам окна, issue #71).</summary>
+        private sealed class SizeObserver : IObserver<Size>
+        {
+            private readonly Action<Size> _action;
+            public SizeObserver(Action<Size> action) => _action = action;
+            public void OnCompleted() { }
+            public void OnError(Exception error) { }
+            public void OnNext(Size value) => _action(value);
+        }
+
         /// <summary>Вид кнопки управления окном диалога: свернуть, развернуть или закрыть.</summary>
         private enum DialogWindowControlKind { Minimize, Maximize, Close }
 
@@ -1138,8 +1718,10 @@ namespace Workspace1C
             // в базовом словаре Icons.axaml, поэтому в норме недостижимо (Задача 2).
             private const string MinimizeData = "M6,12 L18,12";
 
-            /// <summary>Диаметр подложки кнопки диалога (без учёта скругления).</summary>
-            private const double CircleDiameter = 26;
+            // Диаметр подложки, ширина и высота кнопки диалога — только из общих
+            // метрик (issue #179, 1.0.1.130), как у главного окна: локального числа
+            // 26 здесь больше нет, поэтому кнопки диалогов не расходятся с главным
+            // окном по геометрии.
 
             private readonly DialogWindowControlKind _kind;
             private readonly Avalonia.Controls.Shapes.Path _glyph;
@@ -1172,7 +1754,7 @@ namespace Workspace1C
             private bool _focused;
 
             /// <summary>Скругление подложки из темы (как в главном окне).</summary>
-            private double _cornerRadius = CircleDiameter / 2;
+            private double _cornerRadius = UiMetrics.WindowButtonCircleRadius;
 
             // Части шаблона: задаются при его применении, до этого null (ApplyState
             // вызывается и из конструктора, поэтому обращения защищены проверкой).
@@ -1183,7 +1765,7 @@ namespace Workspace1C
 
             // Красная подложка кнопки «закрыть» при нажатии: алый при наведении приходит
             // из темы (WindowButtonCloseHoverBrush), нажатие — темнее. Значок на ней белый.
-            private static readonly IBrush ClosePressedBrush = new SolidColorBrush(Color.Parse("#B91C1C"));
+            private static readonly IBrush ClosePressedBrush = ThemeBrushes.Get("DangerPressedBrush", "#B91C1C"); // fallback
 
             // Тёмный значок «светофора» macOS (Задача 3): почти чёрный под курсором,
             // полупрозрачный в покое — как у настоящих кнопок macOS.
@@ -1206,14 +1788,22 @@ namespace Workspace1C
             {
                 _kind = kind;
 
-                // Ширина далее переопределяется метриками темы (ApplyWindowButtonTheme);
-                // здесь — стартовый размер Fluent. Высота фиксирована высотой заголовка диалога.
-                Width = UiMetrics.Scaled(40);
-                Height = UiMetrics.Scaled(30);
+                // Ширина и высота — из общих метрик (issue #179, 1.0.1.130/133): как у
+                // кнопок главного окна. Ширина не зависит от темы, высота кнопки меньше
+                // высоты полосы заголовка, поэтому кнопка центрируется и не обрезается.
+                Width = UiMetrics.WindowButtonWidth;
+                Height = UiMetrics.WindowButtonHeight;
                 Padding = new Thickness(0);
                 HorizontalContentAlignment = HorizontalAlignment.Center;
                 VerticalContentAlignment = VerticalAlignment.Center;
                 Cursor = new Cursor(StandardCursorType.Hand);
+
+                // Issue #194.1: кнопки заголовка диалога не должны получать
+                // клавиатурный фокус — иначе Tab/Alt+Tab оставляли акцентное кольцо
+                // на кнопке окна. Focusable=false убирает кнопку из цепочки фокуса,
+                // FocusAdorner=null подавляет Fluent-рамку фокуса.
+                Focusable = false;
+                FocusAdorner = null;
 
                 // Кастомный шаблон: круглая подложка + ContentPresenter (без Fluent-хрома).
                 // Цвет подложки меняется плавно через BrushTransition, тактильные
@@ -1224,10 +1814,10 @@ namespace Workspace1C
                     {
                         new Setter(TemplatedControl.TemplateProperty, new FuncControlTemplate<DialogWindowControlButton>((_, _) =>
                         {
-                            var diameter = UiMetrics.Scaled(CircleDiameter);
+                            var diameter = UiMetrics.WindowButtonCircleDiameter;
                             // Скругление из темы (как в главном окне), ограничено половиной
                             // диаметра, чтобы подложка не выходила за свои границы.
-                            var radius = UiMetrics.Scaled(Math.Min(_cornerRadius, CircleDiameter / 2));
+                            var radius = Math.Min(_cornerRadius, UiMetrics.WindowButtonCircleRadius);
 
                             _circle = new Border
                             {
@@ -1278,10 +1868,12 @@ namespace Workspace1C
                     }
                 };
 
+                // Видимый размер глифа — общая метрика (14 DIP), как у главного окна
+                // и WPF: промежутки между кнопками одинаковы (issue #194, п.3).
                 _glyph = new Avalonia.Controls.Shapes.Path
                 {
-                    Width = UiMetrics.Scaled(14),
-                    Height = UiMetrics.Scaled(14),
+                    Width = UiMetrics.WindowButtonGlyphSize,
+                    Height = UiMetrics.WindowButtonGlyphSize,
                     Stretch = Stretch.Uniform,
                     StrokeThickness = _kind is DialogWindowControlKind.Close or DialogWindowControlKind.Maximize ? 1.7 : 2.0,
                     StrokeLineCap = PenLineCap.Round,
@@ -1332,8 +1924,14 @@ namespace Workspace1C
                 _minimizeHoverBg = metrics.MinimizeHover;
                 _maximizeHoverBg = metrics.MaximizeHover;
                 _cornerRadius = metrics.CornerRadius;
-                Width = UiMetrics.Scaled(metrics.Size);
-                var radius = UiMetrics.Scaled(Math.Min(_cornerRadius, CircleDiameter / 2));
+                // Ширина — общая метрика (не из темы, issue #179/1.0.1.130), как у
+                // главного окна.
+                Width = UiMetrics.WindowButtonWidth;
+                // Высота кнопки меньше высоты полосы (issue #179/1.0.1.133): кнопка
+                // центрируется по вертикали и не обрезается; в компактном режиме —
+                // компактная константа, а не общий масштаб 0.8.
+                Height = UiMetrics.WindowButtonHeight;
+                var radius = Math.Min(_cornerRadius, UiMetrics.WindowButtonCircleRadius);
                 if (_circle is not null)
                     _circle.CornerRadius = new CornerRadius(radius);
                 if (_focusRing is not null)
@@ -1419,6 +2017,47 @@ namespace Workspace1C
                     _glyphScale.ScaleX = g;
                     _glyphScale.ScaleY = g;
                 }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Диагностический трейс пути закрытия модальных окон Avalonia (issue #94):
+    /// «клик Отмена → Close() → OnClosing → OnClosed → кадр снят». Гейт — переменная
+    /// окружения <c>CM_MODAL_TRACE=1</c> (включается перед запуском тестовой сборки),
+    /// лог — <c>/tmp/cm_modal_trace.log</c> (Path.GetTempPath(), уважает TMPDIR),
+    /// формат тот же, что у ToolTipCloserAvalonia.TraceLog. Файл append-ится,
+    /// поэтому собирает историю всех диалогов сеанса: на Linux-тестовом билде
+    /// достаточно воспроизвести зависание и прислать лог.
+    /// </summary>
+    internal static class ModalCloseTrace
+    {
+        /// <summary>Гейт: трейс включён только при CM_MODAL_TRACE=1.</summary>
+        private static readonly bool Enabled = string.Equals(
+            Environment.GetEnvironmentVariable("CM_MODAL_TRACE"), "1", StringComparison.OrdinalIgnoreCase);
+
+        /// <summary>Файл лога: /tmp/cm_modal_trace.log (или TMPDIR).</summary>
+        private static readonly string Path = System.IO.Path.Combine(
+            System.IO.Path.GetTempPath(), "cm_modal_trace.log");
+
+        private static readonly object Lock = new();
+
+        /// <summary>Пишет строку в лог; при выключенном гейте — no-op, при ошибке — молчит.</summary>
+        public static void Log(string message)
+        {
+            if (!Enabled)
+                return;
+            try
+            {
+                lock (Lock)
+                {
+                    File.AppendAllText(Path,
+                        $"{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff} [{Environment.CurrentManagedThreadId}] {message}{Environment.NewLine}");
+                }
+            }
+            catch
+            {
+                // Лог не должен влиять на поведение: любая ошибка записи игнорируется.
             }
         }
     }

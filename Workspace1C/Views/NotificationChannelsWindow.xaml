@@ -4,11 +4,10 @@
         xmlns:materialDesign="http://materialdesigninxaml.net/winfx/xaml/themes"
         xmlns:loc="clr-namespace:Workspace1C.Localization"
         Icon="{StaticResource AppIcon}"
-        Width="620" Height="720"
+        Width="620" Height="660"
         MinWidth="520" MinHeight="480"
         WindowStartupLocation="CenterOwner"
         ResizeMode="CanResizeWithGrip"
-        FontFamily="Segoe UI"
         FontSize="13"
         ShowInTaskbar="False"
         Background="{DynamicResource ContentBackgroundBrush}">
@@ -50,59 +49,8 @@
             <Setter Property="VerticalContentAlignment" Value="Center"/>
         </Style>
 
-        <Style x:Key="PrimaryButtonStyle" TargetType="Button">
-            <Setter Property="Background" Value="#16A34A"/>
-            <Setter Property="BorderThickness" Value="0"/>
-            <Setter Property="Cursor" Value="Hand"/>
-            <Setter Property="Foreground" Value="White"/>
-            <Setter Property="FontWeight" Value="SemiBold"/>
-            <Setter Property="Template">
-                <Setter.Value>
-                    <ControlTemplate TargetType="Button">
-                        <Border x:Name="bd" Background="{TemplateBinding Background}" CornerRadius="8" Padding="14,8">
-                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                        </Border>
-                        <ControlTemplate.Triggers>
-                            <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="bd" Property="Background" Value="#15803D"/>
-                            </Trigger>
-                            <Trigger Property="IsEnabled" Value="False">
-                                <Setter TargetName="bd" Property="Opacity" Value="0.45"/>
-                            </Trigger>
-                        </ControlTemplate.Triggers>
-                    </ControlTemplate>
-                </Setter.Value>
-            </Setter>
-        </Style>
-
-        <Style x:Key="OutlineButtonStyle" TargetType="Button">
-            <Setter Property="Background" Value="Transparent"/>
-            <Setter Property="BorderThickness" Value="1.5"/>
-            <Setter Property="BorderBrush" Value="{DynamicResource BorderBrushColor}"/>
-            <Setter Property="Cursor" Value="Hand"/>
-            <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}"/>
-            <Setter Property="FontWeight" Value="SemiBold"/>
-            <Setter Property="Template">
-                <Setter.Value>
-                    <ControlTemplate TargetType="Button">
-                        <Border x:Name="bd" Background="{TemplateBinding Background}"
-                                BorderBrush="{TemplateBinding BorderBrush}"
-                                BorderThickness="{TemplateBinding BorderThickness}"
-                                CornerRadius="8" Padding="12,6">
-                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                        </Border>
-                        <ControlTemplate.Triggers>
-                            <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="bd" Property="Background" Value="{DynamicResource ItemHoverBrush}"/>
-                            </Trigger>
-                            <Trigger Property="IsEnabled" Value="False">
-                                <Setter TargetName="bd" Property="Opacity" Value="0.45"/>
-                            </Trigger>
-                        </ControlTemplate.Triggers>
-                    </ControlTemplate>
-                </Setter.Value>
-            </Setter>
-        </Style>
+        <!-- Кнопки — единый контракт (issue #26): акцентная ModernButton и вторичная
+             SecondaryButton. Имена PrimaryButtonStyle/SecondaryButton сохранены. -->
     </Window.Resources>
 
     <Grid Margin="16">
@@ -137,7 +85,7 @@
                 </Grid>
                 <TextBlock Style="{StaticResource HintText}" Text="{loc:Loc Notifications.TelegramHint}"/>
                 <StackPanel Orientation="Horizontal" Margin="0,4,0,0">
-                    <Button x:Name="TelegramTestButton" Style="{StaticResource OutlineButtonStyle}" Click="OnTelegramTestClick" MinWidth="120">
+                    <Button x:Name="TelegramTestButton" Style="{StaticResource SecondaryButton}" FontWeight="SemiBold" Click="OnTelegramTestClick" MinWidth="120">
                         <StackPanel Orientation="Horizontal">
                             <materialDesign:PackIcon Kind="PlayCircleOutline" Width="15" Height="15" VerticalAlignment="Center"/>
                             <TextBlock Text="{loc:Loc Notifications.Test}" Margin="6,0,0,0" VerticalAlignment="Center"/>
@@ -187,7 +135,7 @@
                 </Grid>
                 <TextBlock Style="{StaticResource HintText}" Text="{loc:Loc Notifications.EmailHint}"/>
                 <StackPanel Orientation="Horizontal" Margin="0,4,0,0">
-                    <Button x:Name="EmailTestButton" Style="{StaticResource OutlineButtonStyle}" Click="OnEmailTestClick" MinWidth="120">
+                    <Button x:Name="EmailTestButton" Style="{StaticResource SecondaryButton}" FontWeight="SemiBold" Click="OnEmailTestClick" MinWidth="120">
                         <StackPanel Orientation="Horizontal">
                             <materialDesign:PackIcon Kind="PlayCircleOutline" Width="15" Height="15" VerticalAlignment="Center"/>
                             <TextBlock Text="{loc:Loc Notifications.Test}" Margin="6,0,0,0" VerticalAlignment="Center"/>
@@ -211,18 +159,58 @@
                 <CheckBox x:Name="OnlyProblemsCheck" Margin="0,8,0,4">
                     <TextBlock Text="{loc:Loc Notifications.OnlyProblems}"/>
                 </CheckBox>
+
+                <!-- ===== Лицензии (п.5 «Мониторинг лицензий», выпуск 1.0.0.87) ===== -->
+                <TextBlock Style="{StaticResource SectionHeader}" Text="{loc:Loc Notifications.LicensesHeader}"/>
+                <TextBlock Style="{StaticResource HintText}" Text="{loc:Loc Notifications.LicensesHint}"/>
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="150"/>
+                        <ColumnDefinition Width="110"/>
+                        <ColumnDefinition Width="*"/>
+                    </Grid.ColumnDefinitions>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                    </Grid.RowDefinitions>
+                    <TextBlock Grid.Row="0" Grid.Column="0" Style="{StaticResource FieldLabel}" Text="{loc:Loc Notifications.LicenseThreshold}"/>
+                    <TextBox Grid.Row="0" Grid.Column="1" x:Name="LicenseThresholdBox" Style="{StaticResource FieldBox}"/>
+                    <TextBlock Grid.Row="1" Grid.Column="0" Style="{StaticResource FieldLabel}" Margin="0,4,0,0" Text="{loc:Loc Notifications.LicenseRepeatHours}"/>
+                    <TextBox Grid.Row="1" Grid.Column="1" Margin="0,4,0,0" x:Name="LicenseRepeatBox" Style="{StaticResource FieldBox}"/>
+                </Grid>
+                <TextBlock Style="{StaticResource HintText}" Text="{loc:Loc Notifications.LicenseRepeatHint}"/>
+
+                <!-- ===== Прогноз диска под копиями (п.7 «История размеров», 1.0.0.89) ===== -->
+                <TextBlock Style="{StaticResource SectionHeader}" Text="{loc:Loc Notifications.DiskForecastHeader}"/>
+                <TextBlock Style="{StaticResource HintText}" Text="{loc:Loc Notifications.DiskForecastHint}"/>
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="150"/>
+                        <ColumnDefinition Width="110"/>
+                        <ColumnDefinition Width="*"/>
+                    </Grid.ColumnDefinitions>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                    </Grid.RowDefinitions>
+                    <TextBlock Grid.Row="0" Grid.Column="0" Style="{StaticResource FieldLabel}" Text="{loc:Loc Notifications.DiskForecastThreshold}"/>
+                    <TextBox Grid.Row="0" Grid.Column="1" x:Name="DiskForecastThresholdBox" Style="{StaticResource FieldBox}"/>
+                    <TextBlock Grid.Row="1" Grid.Column="0" Style="{StaticResource FieldLabel}" Margin="0,4,0,0" Text="{loc:Loc Notifications.DiskForecastRepeatDays}"/>
+                    <TextBox Grid.Row="1" Grid.Column="1" Margin="0,4,0,0" x:Name="DiskForecastRepeatBox" Style="{StaticResource FieldBox}"/>
+                </Grid>
+                <TextBlock Style="{StaticResource HintText}" Text="{loc:Loc Notifications.DiskForecastRepeatHint}"/>
             </StackPanel>
         </ScrollViewer>
 
         <StackPanel Grid.Row="2" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,16,0,0">
             <Button Width="140" Height="34" Margin="0,0,10,0" IsDefault="True"
-                    Style="{StaticResource PrimaryButtonStyle}" Click="OnSaveClick">
+                    Style="{StaticResource PrimaryButton}" Click="OnSaveClick">
                 <StackPanel Orientation="Horizontal">
-                    <materialDesign:PackIcon Kind="Check" Width="16" Height="16" Foreground="White"/>
-                    <TextBlock Text="{loc:Loc Common.Save}" Margin="6,0,0,0" VerticalAlignment="Center" Foreground="White"/>
+                    <Path Data="{DynamicResource IconCheck}" Stretch="Uniform" Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" Width="16" Height="16"/>
+                    <TextBlock Text="{loc:Loc Common.Save}" Margin="6,0,0,0" VerticalAlignment="Center"/>
                 </StackPanel>
             </Button>
-            <Button Width="120" Height="34" IsCancel="True" Style="{StaticResource OutlineButtonStyle}" Click="OnCancelClick">
+            <Button Width="120" Height="34" IsCancel="True" Style="{StaticResource SecondaryButton}" FontWeight="SemiBold" Click="OnCancelClick">
                 <TextBlock Text="{loc:Loc Common.Cancel}" VerticalAlignment="Center"/>
             </Button>
         </StackPanel>

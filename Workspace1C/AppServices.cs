@@ -1,5 +1,6 @@
 using Workspace1C.Services;
 using Workspace1C.Services.EventLog;
+using Workspace1C.Services.Secrets;
 using Workspace1C.ViewModels;
 using Microsoft.Extensions.DependencyInjection;
 
@@ -8,7 +9,7 @@ namespace Workspace1C;
 /// <summary>
 /// Корневой контейнер зависимостей приложения.
 /// </summary>
-public static class AppServices
+public static partial class AppServices
 {
     public static IServiceProvider Services { get; private set; } = null!;
 
@@ -20,6 +21,13 @@ public static class AppServices
         // реализации сервисов платформы 1С не зависят от UI-фреймворка.
         services.AddSingleton<IProfileService, ProfileService>();
         services.AddSingleton<IAppLogger, FileAppLogger>();
+        // Шифрование паролей хранилищ паролем учётной записи (issue #163, план 1.0.1.120).
+        // Ключ живёт только в памяти сеанса (PasswordSession); флаг включения берётся
+        // из активного профиля, поэтому протектор создаётся лениво через контейнер.
+        services.AddSingleton<IPasswordProtector, PasswordProtector>();
+        services.AddSingleton<SecretJsonProtector>(sp => new SecretJsonProtector(
+            sp.GetRequiredService<IPasswordProtector>(),
+            () => sp.GetService<IProfileService>()?.IsPasswordEncryptionEnabled == true));
         services.AddSingleton<IInfobaseRepository, InfobaseRepository>();
         services.AddSingleton<IOneCLauncher, OneCLauncherService>();
         services.AddSingleton<IOneCComConnector, OneCComConnector>();
@@ -53,6 +61,10 @@ public static class AppServices
         // единый читаемый JSON-файл custom_actions.json рядом с настройками. Чистый сервис —
         // без UI-зависимостей.
         services.AddSingleton<ICustomActionsStore, CustomActionsStore>();
+        // Пользовательские программы группы «Мои программы» (issue #91): единый читаемый
+        // JSON-файл custom_programs.json рядом с настройками, по образцу CustomActionsStore.
+        // Чистый сервис — без UI-зависимостей.
+        services.AddSingleton<ICustomProgramsStore, CustomProgramsStore>();
         // Проверка резервных копий (функция 8, цикл 0.3.9.200–0.3.9.207): кэш результатов
         // проверки — единый читаемый JSON-файл backup_validation_cache.json рядом с настройками.
         // Чистый сервис — без UI-зависимостей.
@@ -108,6 +120,12 @@ public static class AppServices
         // символами условной компиляции (#if WINDOWS / #if LINUX).
         services.AddSingleton<IServicesStore, ServicesStore>();
         services.AddSingleton<IServiceControllerService, ServiceControllerService>();
+        // Индикатор обработки команды по работе со службами в трее (issue #200):
+        // единый экземпляр — владельцы трея подписываются на смену Idle↔Busy и
+        // перерисовывают иконку, а операции со службами (трей, окно «Управление
+        // службами», монитор серверов) взводят/сбрасывают индикатор. Чистый сервис
+        // без UI-зависимостей (композит иконки — платформенный).
+        services.AddSingleton<TrayServiceActivityIcon>();
         // Кэш статусов служб (issue #3, часть 2): единый экземпляр для трея, главного
         // окна и меню «СЛУЖБЫ» монитора серверов — мгновенное чтение статусов без
         // блокирующего опроса контроллера на UI-потоке. Чистый сервис — без UI-зависимостей.
@@ -116,6 +134,14 @@ public static class AppServices
         // utilities_menu_layout.json рядом с настройками, по образцу CustomActionsStore.
         // Чистый сервис — без UI-зависимостей.
         services.AddSingleton<IUtilitiesMenuLayoutStore, UtilitiesMenuLayoutStore>();
+        // Компоновка меню трея (issue #62): пользовательская структура меню трея —
+        // tray_menu_layout.json рядом с настройками, по образцу UtilitiesMenuLayoutStore.
+        // Чистый сервис — без UI-зависимостей.
+        services.AddSingleton<ITrayMenuLayoutStore, TrayMenuLayoutStore>();
+        // Компоновка контекстного меню базы (issue #56): пользовательская структура
+        // контекстного меню — context_menu_layout.json рядом с настройками, по образцу
+        // UtilitiesMenuLayoutStore. Чистый сервис — без UI-зависимостей.
+        services.AddSingleton<IContextMenuLayoutStore, ContextMenuLayoutStore>();
         // Обозреватель хранилища конфигурации (цикл 0.3.9.127–0.3.9.130): пакетные операции
         // хранилища через DESIGNER (выгрузка версии .cf, отчёт по истории, захват/отмена
         // захвата) + состав версии. Чистый сервис — без UI-зависимостей.
@@ -146,6 +172,44 @@ public static class AppServices
         services.AddSingleton<INotificationChannel>(sp => sp.GetRequiredService<TelegramNotificationChannel>());
         services.AddSingleton<INotificationChannel>(sp => sp.GetRequiredService<EmailNotificationChannel>());
         services.AddSingleton<INotificationService, NotificationDispatcher>();
+        // п.5 «Мониторинг лицензий» (1.0.0.87): установленные программные лицензии
+        // (ring license list / licensetool) и оповещения о нехватке лицензий.
+        services.AddSingleton<IRingLicenseService>(sp => new RingLicenseService(sp.GetService<IAppLogger>()));
+        services.AddSingleton<LicenseManager>(sp => new LicenseManager(
+            sp.GetRequiredService<INotificationService>(), sp.GetService<IAppLogger>()));
+        // Новые фоновые функции 1.0.0.69: оповещения мониторинга серверов/журналов
+        // регистрации и команды Telegram-бота (запускаются BackgroundFeatures.Start).
+        services.AddSingleton<ServerAlertsService>(sp => new ServerAlertsService(
+            sp.GetRequiredService<IRacClient>(), sp.GetRequiredService<IServerListStore>(),
+            sp.GetRequiredService<INotificationService>(), sp.GetService<IInfobaseRepository>(),
+            sp.GetService<IAppLogger>(),
+            sp.GetService<IRingLicenseService>(), sp.GetService<INotificationSettingsStore>(),
+            sp.GetService<SizeHistoryStore>()));
+        // п.7 «История размеров баз и прогноз диска» (1.0.0.89): дневные снимки
+        // размеров в каталоге данных профиля (size_history.json).
+        services.AddSingleton<SizeHistoryStore>(_ => new SizeHistoryStore());
+        // п.8 «Заметки к базе» (1.0.0.90): markdown-карточки баз и зашифрованные
+        // секреты внешних сервисов (infobase_notes.json в каталоге данных профиля).
+        services.AddSingleton<NoteStore>(_ => new NoteStore());
+        services.AddSingleton<NoteCrypto>(_ => NoteCrypto.CreateDefault());
+        // п.9 «Синхронизация своих настроек между компьютерами» (1.0.0.91): ядро
+        // (WebDAV GET/HEAD/PUT или сетевая папка, last-write-wins, конфликт-бэкапы)
+        // и фоновый исполнитель по интервалу + задание планировщика.
+        services.AddSingleton<Workspace1C.Services.Sync.SettingsSyncService>(sp =>
+            new Workspace1C.Services.Sync.SettingsSyncService(sp.GetService<IAppLogger>()));
+        services.AddSingleton<Workspace1C.Services.Sync.SettingsSyncRunner>(
+            sp => new Workspace1C.Services.Sync.SettingsSyncRunner(
+                sp.GetRequiredService<Workspace1C.Services.Sync.SettingsSyncService>(),
+                sp.GetRequiredService<IScheduledTaskStore>(),
+                sp.GetService<IAppLogger>()));
+        // п.10 «Тестовый контур одной кнопкой» (1.0.0.92): оркестратор развёртывания
+        // тестовой копии (выгрузка .dt → создание/обновление базы → загрузка копии →
+        // регламенты → признаки отличия → группа «Тест»). Чистый сервис.
+        services.AddSingleton<TestDeployService>(sp => new TestDeployService(sp.GetService<IAppLogger>()));
+        services.AddSingleton<TelegramBotCommandService>(sp => new TelegramBotCommandService(
+            sp.GetRequiredService<INotificationSettingsStore>(), sp.GetRequiredService<IScheduledTaskStore>(),
+            sp.GetRequiredService<SchedulerService>(), sp.GetRequiredService<ServerAlertsService>(),
+            sp.GetService<IAppLogger>()));
         // Интерактивные подтверждения Telegram (выпуск 1.0.0.36+): HTTP-клиент Bot API
         // с long polling (TelegramBotApiClient) и реестр обработанных update_id
         // (telegram.offset в каталоге профиля). Используются headless CLI-командами
@@ -200,6 +264,10 @@ public static class AppServices
         services.AddSingleton<IAppUpdateService>(sp => sp.GetRequiredService<UpdateService>());
 #endif
 
+        // Модули редакции ПРО (docs/pro/PRO-EDITION.md): реализация есть только в сборке
+        // с приватным репозиторием Workspace1C.Pro; без неё вызов удаляется компилятором.
+        RegisterProModules(services);
+
         Services = services.BuildServiceProvider();
     }
 
@@ -222,4 +290,10 @@ public static class AppServices
             return default;
         }
     }
+
+    /// <summary>
+    /// Регистрация сервисов модулей ПРО. Реализуется в <c>ProModules.cs</c> приватного
+    /// репозитория Workspace1C.Pro (partial-метод без реализации компилятор удаляет).
+    /// </summary>
+    static partial void RegisterProModules(IServiceCollection services);
 }

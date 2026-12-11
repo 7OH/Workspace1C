@@ -33,6 +33,8 @@ public class SchedulerService : IDisposable
     private readonly IOneCUpdatesService _updates;
     private readonly ICustomConfigTypesStore _configTypes;
     private readonly IMainWindowNotifier _mainWindowNotifier;
+    private readonly Workspace1C.Services.Sync.SettingsSyncRunner? _settingsSync;
+    private readonly TestDeployService? _testDeploy;
     private readonly IAppLogger? _logger;
 
     private Timer? _timer;
@@ -54,6 +56,8 @@ public class SchedulerService : IDisposable
         IOneCUpdatesService updates,
         ICustomConfigTypesStore configTypes,
         IMainWindowNotifier mainWindowNotifier,
+        Workspace1C.Services.Sync.SettingsSyncRunner? settingsSync = null,
+        TestDeployService? testDeploy = null,
         IAppLogger? logger = null)
     {
         _tasks = tasks;
@@ -70,6 +74,8 @@ public class SchedulerService : IDisposable
         _updates = updates;
         _configTypes = configTypes;
         _mainWindowNotifier = mainWindowNotifier;
+        _settingsSync = settingsSync;
+        _testDeploy = testDeploy;
         _logger = logger;
     }
 
@@ -128,7 +134,9 @@ public class SchedulerService : IDisposable
                 if (!ScheduleCatchUpCalculator.IsMissed(task, now))
                     continue;
 
-                _logger?.Info($"Догоняющее выполнение пропущенного задания «{task.Name}» ({task.Kind}).");
+                // issue #80 «Настройка логирования»: задания по расписанию — направление
+                // CM_JOBS (INFO пишется при включённых категории и общем CM_ON).
+                Log.Info(LogCategory.Jobs, $"Догоняющее выполнение пропущенного задания «{task.Name}» ({task.Kind}).");
                 var result = await ExecuteAsync(task).ConfigureAwait(false);
                 MarkRun(task);
                 SaveResult(task, result);
@@ -140,7 +148,8 @@ public class SchedulerService : IDisposable
 
             if (executed > 0)
             {
-                _logger?.Info($"Догоняющее выполнение завершено: выполнено пропущенных заданий — {executed}.");
+                // issue #80: задания по расписанию — направление CM_JOBS.
+                Log.Info(LogCategory.Jobs, $"Догоняющее выполнение завершено: выполнено пропущенных заданий — {executed}.");
                 NotifyCatchUpDone(executed);
             }
 
@@ -187,22 +196,34 @@ public class SchedulerService : IDisposable
         }
     }
 
-    private void Tick()
+    /// <summary>
+    /// Колбэк таймера планировщика (v100112): полностью асинхронный путь —
+    /// <see cref="ProcessDueAsync"/> ожидается через await, а не через
+    /// <c>GetAwaiter().GetResult()</c> (sync-over-async: блокировка потока пула и
+    /// риск дедлока при синхронном контексте). Семафорная защита от параллельного
+    /// выполнения сохранена: <c>WaitAsync(0)</c> — «занято — тихо выходим», как
+    /// раньше <c>Wait(0)</c>. <c>async void</c> здесь безопасен: весь путь (включая
+    /// ожидание семафора) обёрнут в try/catch, исключение не уйдёт в ThreadPool.
+    /// </summary>
+    private async void Tick()
     {
-        // Не выполняем параллельную обработку: операции 1С конфликтуют между собой.
-        if (!_gate.Wait(0))
-            return;
         try
         {
-            ProcessDueAsync().GetAwaiter().GetResult();
+            // Не выполняем параллельную обработку: операции 1С конфликтуют между собой.
+            if (!await _gate.WaitAsync(0).ConfigureAwait(false))
+                return;
+            try
+            {
+                await ProcessDueAsync().ConfigureAwait(false);
+            }
+            finally
+            {
+                _gate.Release();
+            }
         }
         catch (Exception ex)
         {
             _logger?.Error("Ошибка фонового планировщика заданий", ex);
-        }
-        finally
-        {
-            _gate.Release();
         }
     }
 
@@ -218,7 +239,8 @@ public class SchedulerService : IDisposable
             if (next is null || now < next)
                 continue;
 
-            _logger?.Info($"Расписание: наступило время задания «{task.Name}» ({task.Kind}).");
+            // issue #80: задания по расписанию — направление CM_JOBS.
+            Log.Info(LogCategory.Jobs, $"Расписание: наступило время задания «{task.Name}» ({task.Kind}).");
             var result = await ExecuteAsync(task).ConfigureAwait(false);
             MarkRun(task);
             SaveResult(task, result);
@@ -296,13 +318,51 @@ public class SchedulerService : IDisposable
         ScheduledTaskKind.UpdateApp => LocalizationManager.T("Schedule.Kind.UpdateApp"),
         ScheduledTaskKind.PlatformUpdateCheck => LocalizationManager.T("Schedule.Kind.PlatformUpdateCheck"),
         ScheduledTaskKind.ConfigurationUpdateCheck => LocalizationManager.T("Schedule.Kind.ConfigurationUpdateCheck"),
+        ScheduledTaskKind.InstallExtension => LocalizationManager.T("Schedule.Kind.InstallExtension"),
+        ScheduledTaskKind.GitCommitConfig => LocalizationManager.T("Schedule.Kind.GitCommitConfig"),
+        ScheduledTaskKind.DbmsBackup => LocalizationManager.T("Schedule.Kind.DbmsBackup"),
+        ScheduledTaskKind.SettingsSync => LocalizationManager.T("Schedule.Kind.SettingsSync"),
+        ScheduledTaskKind.TestDeploy => LocalizationManager.T("Schedule.Kind.TestDeploy"),
+        ScheduledTaskKind.Pipeline => LocalizationManager.T("Schedule.Kind.Pipeline"),
+        ScheduledTaskKind.AutoTests => LocalizationManager.T("Schedule.Kind.AutoTests"),
+        ScheduledTaskKind.PerformanceSnapshot => LocalizationManager.T("Schedule.Kind.PerformanceSnapshot"),
+        ScheduledTaskKind.ScheduledReport => LocalizationManager.T("Schedule.Kind.ScheduledReport"),
         _ => LocalizationManager.T("Schedule.Kind.Backup")
     };
 
     private async Task<BackupRunResult?> ExecuteAsync(ScheduledTask task)
     {
+        var result = await Audit.AuditHub.WithSourceAsync(Audit.AuditSources.Scheduler,
+            () => ExecuteCoreAsync(task)).ConfigureAwait(false);
+        if (result is not null)
+            Audit.AuditHub.Write(Audit.AuditActions.ScheduledTaskRun, task.Name, result.Success,
+                task.Kind + (result.Success ? string.Empty : "; " + result.ErrorMessage), Audit.AuditSources.Scheduler);
+        return result;
+    }
+
+    /// <summary>
+    /// Диспетчеризация задания внешнего (ПРО) вида: обработчик регистрируется модулем
+    /// через <see cref="SchedulerExecutors"/>. null — обработчик не зарегистрирован,
+    /// дальше работает встроенный switch.
+    /// </summary>
+    internal static async Task<BackupRunResult?> ExecuteRegisteredAsync(ScheduledTask task,
+        CancellationToken ct = default)
+    {
+        if (task is not null && SchedulerExecutors.TryGet(task.Kind, out var executor))
+            return await executor(task, ct).ConfigureAwait(false);
+        return null;
+    }
+
+    private async Task<BackupRunResult?> ExecuteCoreAsync(ScheduledTask task)
+    {
         try
         {
+            // Виды заданий, добавленные модулями ПРО (Pipeline, AutoTests): обработчик
+            // регистрируется в RegisterProModules; без модуля — встроенный switch ниже.
+            var external = await ExecuteRegisteredAsync(task).ConfigureAwait(false);
+            if (external is not null)
+                return external;
+
             return task.Kind switch
             {
                 ScheduledTaskKind.Backup => await RunBackupAsync(task).ConfigureAwait(false),
@@ -312,6 +372,11 @@ public class SchedulerService : IDisposable
                 ScheduledTaskKind.UpdateApp => await RunUpdateAppAsync(task).ConfigureAwait(false),
                 ScheduledTaskKind.PlatformUpdateCheck => await RunPlatformUpdateCheckAsync(task).ConfigureAwait(false),
                 ScheduledTaskKind.ConfigurationUpdateCheck => await RunConfigurationUpdateCheckAsync(task).ConfigureAwait(false),
+                ScheduledTaskKind.InstallExtension => await RunInstallExtensionAsync(task).ConfigureAwait(false),
+                ScheduledTaskKind.GitCommitConfig => await RunGitCommitAsync(task).ConfigureAwait(false),
+                ScheduledTaskKind.DbmsBackup => await RunDbmsBackupAsync(task).ConfigureAwait(false),
+                ScheduledTaskKind.SettingsSync => await RunSettingsSyncAsync(task).ConfigureAwait(false),
+                ScheduledTaskKind.TestDeploy => await RunTestDeployAsync(task).ConfigureAwait(false),
                 _ => null
             };
         }
@@ -345,6 +410,56 @@ public class SchedulerService : IDisposable
             return Fail(LocalizationManager.T("Schedule.CfgFileRequired"));
 
         return await _configUpdate.UpdateConfigAsync(infobase, task.ConfigFilePath!).ConfigureAwait(false);
+    }
+
+    /// <summary>Установка расширения из .cfe (выпуск 1.0.0.69): имя — имя файла без расширения.</summary>
+    private async Task<BackupRunResult?> RunInstallExtensionAsync(ScheduledTask task)
+    {
+        var infobase = ResolveInfobase(task.InfobaseId);
+        if (infobase is null)
+            return Fail(LocalizationManager.T("Schedule.BaseNotFound"));
+        if (string.IsNullOrWhiteSpace(task.ConfigFilePath))
+            return Fail(LocalizationManager.T("Schedule.CfgFileRequired"));
+
+        var name = ConfigExtensionService.SuggestName(task.ConfigFilePath);
+        var run = await ConfigExtensionService.InstallAsync(infobase, task.ConfigFilePath!, name).ConfigureAwait(false);
+        return run.Success
+            ? new BackupRunResult { Success = true, ScenarioName = name }
+            : Fail(run.Error ?? LocalizationManager.T("Extensions.Failed"));
+    }
+
+    /// <summary>Выгрузка конфигурации в Git (выпуск 1.0.0.69) по сохранённым настройкам базы.</summary>
+    private async Task<BackupRunResult?> RunGitCommitAsync(ScheduledTask task)
+    {
+        var infobase = ResolveInfobase(task.InfobaseId);
+        if (infobase is null)
+            return Fail(LocalizationManager.T("Schedule.BaseNotFound"));
+        var settings = GitVersioningService.Load().Find(infobase.Id);
+        if (settings is null)
+            return Fail(LocalizationManager.T("Git.NotConfigured"));
+
+        var result = await GitVersioningService.RunAsync(infobase, settings,
+            // issue #80: задания по расписанию — направление CM_JOBS.
+            message => Log.Info(LogCategory.Jobs, $"Git «{infobase.Name}»: {message}")).ConfigureAwait(false);
+        return result.Success
+            ? new BackupRunResult { Success = true, ScenarioName = result.Message, SuppressNotification = !result.Committed }
+            : Fail(result.Message);
+    }
+
+    /// <summary>Копия средствами СУБД (выпуск 1.0.0.69) по профилю базы.</summary>
+    private async Task<BackupRunResult?> RunDbmsBackupAsync(ScheduledTask task)
+    {
+        var infobase = ResolveInfobase(task.InfobaseId);
+        if (infobase is null)
+            return Fail(LocalizationManager.T("Schedule.BaseNotFound"));
+        var profile = DbmsBackupService.Load().Find(infobase.Id);
+        if (profile is null)
+            return Fail(LocalizationManager.T("Dbms.NotConfigured"));
+        var result = await DbmsBackupService.RunAsync(profile,
+            // issue #80: задания по расписанию — направление CM_JOBS.
+            message => Log.Info(LogCategory.Jobs, $"СУБД «{infobase.Name}»: {message}")).ConfigureAwait(false);
+        result.ScenarioName = string.IsNullOrEmpty(result.ScenarioName) ? profile.Database : result.ScenarioName;
+        return result;
     }
 
     private async Task<BackupRunResult?> RunCheckIntegrityAsync(ScheduledTask task)
@@ -388,11 +503,25 @@ public class SchedulerService : IDisposable
         // Это НЕ ошибка: задание завершается успешно, в LastRunMessage попадает текст
         // «версия актуальна», а уведомление подавляется, чтобы не спамить при повторе
         // проверки по расписанию.
-        if (!GitHubReleaseService.IsNewerThan(release, VersionInfo.Display()))
+        // Issue #129: сравнение идёт с ЭФФЕКТИВНОЙ версией (при включённом «Считать
+        // версию прошлой» — понижённой), иначе проверка по расписанию не видела
+        // обновления на реальную сборку.
+        if (!GitHubReleaseService.IsNewerThan(release, EffectiveVersionService.CurrentForUpdates))
         {
             result.Success = true;
             result.ScenarioName = LocalizationManager.T("Update.UpToDate");
             result.SuppressNotification = true;
+            return result;
+        }
+
+        // issue #129: при виртуальном понижении найденный релиз может совпадать с РЕАЛЬНОЙ
+        // сборкой — молча его не устанавливаем (цикл «обновились на свою же версию»),
+        // а сообщаем, что обновление доступно (уведомление задания не подавляется).
+        if (EffectiveVersionService.ShouldOfferInsteadOfAutoInstall(release))
+        {
+            result.Success = true;
+            result.ScenarioName = string.Format(
+                LocalizationManager.T("Update.AvailableDowngraded"), release.TagName);
             return result;
         }
 
@@ -652,6 +781,181 @@ public class SchedulerService : IDisposable
         {
             _logger?.Error("Не удалось уведомить о проверке обновления", ex);
         }
+    }
+
+    /// <summary>
+    /// Задание «Синхронизация настроек» (п.9, 1.0.0.91): выполняется ядром
+    /// <see cref="Workspace1C.Services.Sync.SettingsSyncRunner"/> по сохранённым настройкам
+    /// окна (settings_sync.json). Результат — сводка изменённых файлов и ошибок (без секретов).
+    /// </summary>
+    private async Task<BackupRunResult?> RunSettingsSyncAsync(ScheduledTask task)
+    {
+        if (_settingsSync is null)
+            return Fail(LocalizationManager.T("SettingsSync.NotConfigured"));
+
+        var errors = Workspace1C.Services.Sync.SettingsSyncService.Validate(
+            Workspace1C.Services.Sync.SettingsSyncStore.Load());
+        if (errors.Count > 0)
+            return Fail(LocalizationManager.T("SettingsSync.ValidationFailed"));
+
+        var result = await _settingsSync.RunNowAsync().ConfigureAwait(false);
+        return new BackupRunResult
+        {
+            Success = result.Success,
+            ErrorMessage = result.Errors.Count == 0 ? null : string.Join("; ", result.Errors),
+            ScenarioName = result.Message
+        };
+    }
+
+    /// <summary>
+    /// Задание «Развернуть тестовую копию» (п.10, 1.0.0.92): выполняет сценарий
+    /// <see cref="TestDeployScenario"/> (test_deploy.json) через <see cref="TestDeployService"/>
+    /// и применяет результат к списку баз — тестовая база добавляется/обновляется,
+    /// группа «Тест» создаётся при необходимости. Например, «каждый понедельник
+    /// обновлять тест из прода». Ошибки шагов возвращаются в <see cref="BackupRunResult"/>
+    /// с понятным сообщением; секреты не логируются.
+    /// </summary>
+    private async Task<BackupRunResult?> RunTestDeployAsync(ScheduledTask task)
+    {
+        // Тестовый контур — функция редакции ПРО (docs/pro/PRO-EDITION.md).
+        if (!Licensing.EditionService.Has(Licensing.ProFeature.TestDeploy))
+            return Fail(string.Format(LocalizationManager.T("Pro.RequiredFormat"),
+                LocalizationManager.T(Licensing.ProFeatures.TitleKey(Licensing.ProFeature.TestDeploy))));
+        var scenario = TestDeployStore.Get(task.ScenarioId);
+        if (scenario is null)
+            return Fail(LocalizationManager.T("Schedule.ScenarioNotFound"));
+
+        var source = ResolveInfobase(scenario.SourceInfobaseId);
+        if (source is null)
+            return Fail(LocalizationManager.T("TestDeploy.SourceNotFound"));
+
+        List<Infobase> infobases;
+        try
+        {
+            infobases = _repository.Load();
+        }
+        catch (Exception ex)
+        {
+            _logger?.Error("Задание тест-копии: не удалось загрузить список баз", ex);
+            infobases = new List<Infobase>();
+        }
+        var groups = LoadSchedulerGroupsSafe();
+
+        var service = _testDeploy ?? new TestDeployService(_logger);
+        var result = await service.DeployAsync(scenario, source, infobases, groups,
+                // issue #80: задания по расписанию — направление CM_JOBS.
+                message => Log.Info(LogCategory.Jobs, $"Тестовая копия «{scenario.Name}»: {message}"))
+            .ConfigureAwait(false);
+
+        if (result.Success && result.Target is not null)
+        {
+            try
+            {
+                var (basesChanged, groupsChanged) = ApplyTestDeployToRepository(infobases, groups, scenario, result);
+                if (basesChanged)
+                    _repository.Save(infobases);
+                if (groupsChanged)
+                    _repository.SaveGroups(groups);
+                // issue #80: задания по расписанию — направление CM_JOBS.
+                if (result.GroupCreated)
+                    Log.Info(LogCategory.Jobs, $"Задание тест-копии: создана группа «{result.GroupPath}».");
+            }
+            catch (Exception ex)
+            {
+                _logger?.Error("Задание тест-копии: не удалось сохранить список баз/групп", ex);
+            }
+        }
+
+        // Фиксируем результат последнего запуска в сценарии (LastRunMessage без секретов).
+        scenario.LastRunAt = DateTime.Now;
+        scenario.LastRunSuccess = result.Success;
+        scenario.LastRunMessage = result.Success
+            ? string.Format(
+                LocalizationManager.T(result.TargetCreated ? "TestDeploy.DoneCreated" : "TestDeploy.DoneUpdated"),
+                result.Target?.Name ?? string.Empty)
+            : result.ErrorMessage ?? LocalizationManager.T("Schedule.RunFailed");
+        try
+        {
+            TestDeployStore.Upsert(scenario);
+        }
+        catch (Exception ex)
+        {
+            _logger?.Error("Задание тест-копии: не удалось сохранить сценарий", ex);
+        }
+
+        if (!result.Success)
+            return Fail(result.ErrorMessage ?? LocalizationManager.T("Schedule.RunFailed"));
+
+        return new BackupRunResult
+        {
+            Success = true,
+            ScenarioName = scenario.LastRunMessage
+        };
+    }
+
+    /// <summary>Группы списка баз; при ошибке загрузки — пустой список.</summary>
+    private List<Group> LoadSchedulerGroupsSafe()
+    {
+        try
+        {
+            return _repository.LoadGroups() ?? new List<Group>();
+        }
+        catch (Exception ex)
+        {
+            _logger?.Error("Задание тест-копии: не удалось загрузить группы", ex);
+            return new List<Group>();
+        }
+    }
+
+    /// <summary>
+    /// Применяет результат развёртывания к списку баз и групп (задание по расписанию):
+    /// новая тестовая запись добавляется (перед этим убирается запись-тёзка), существующая
+    /// заменяется; новая группа «Тест» добавляется, если сценарий её создал. Возвращает
+    /// признаки изменений для сохранения.
+    /// </summary>
+    private static (bool BasesChanged, bool GroupsChanged) ApplyTestDeployToRepository(
+        List<Infobase> infobases,
+        List<Group> groups,
+        TestDeployScenario scenario,
+        TestDeployResult result)
+    {
+        var basesChanged = false;
+        if (result.Target is not null)
+        {
+            if (result.TargetCreated)
+            {
+                infobases.RemoveAll(b => TestDeployPlanner.MatchesTargetName(
+                    result.Target.Name, b.Name, allowPrefixed: true));
+                infobases.Add(result.Target);
+                basesChanged = true;
+            }
+            else if (result.TargetUpdated)
+            {
+                var index = infobases.FindIndex(b =>
+                    string.Equals(b.Id, result.Target.Id, StringComparison.Ordinal));
+                if (index >= 0)
+                {
+                    infobases[index] = result.Target;
+                }
+                else
+                {
+                    infobases.Add(result.Target);
+                    basesChanged = true;
+                }
+            }
+        }
+
+        var groupsChanged = false;
+        if (result.GroupCreated)
+        {
+            var plan = TestDeployPlanner.EnsureGroup(groups, scenario);
+            if (plan.NewGroup is not null)
+            {
+                groups.Add(plan.NewGroup);
+                groupsChanged = true;
+            }
+        }
+        return (basesChanged, groupsChanged);
     }
 
     private Infobase? ResolveInfobase(string? id)

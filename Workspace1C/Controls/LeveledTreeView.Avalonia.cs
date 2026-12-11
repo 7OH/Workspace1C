@@ -84,6 +84,19 @@ namespace Workspace1C.Controls
         /// </summary>
         private void OnRowPointerPressed(object? sender, PointerPressedEventArgs e)
         {
+            // issue #96: защитная обёртка клик-конвейера (Linux). При исключении — полный
+            // стек, версия, ОС, имя обработчика и контекст в журнал + содержательный диалог;
+            // приложение продолжает работу. Поведение без исключения не меняется
+            // (регресс #340/#97 обязателен).
+            UiExceptionGuard.Guard(
+                nameof(OnRowPointerPressed),
+                () => OnRowPointerPressedCore(sender, e),
+                () => $"keyModifiers={e.KeyModifiers}, " +
+                      $"selectedBase={(DataContext is MainViewModel vm ? vm.SelectedInfobase?.Id ?? "null" : "no-vm")}");
+        }
+
+        private void OnRowPointerPressedCore(object? sender, PointerPressedEventArgs e)
+        {
             var point = e.GetCurrentPoint(this);
             if (!point.Properties.IsLeftButtonPressed && !point.Properties.IsRightButtonPressed)
                 return;
@@ -259,10 +272,28 @@ namespace Workspace1C.Controls
             if (row is null)
                 return;
 
-            if (_selectedRow is { } previous && !ReferenceEquals(previous, row) && previous.IsSelected)
-                previous.IsSelected = false;
-            row.IsSelected = true;
-            _selectedRow = row;
+            // issue #96: прежняя строка могла быть утилизирована/переподготовлена
+            // (комментарий у ClearContainerForItemOverride) — обращение к IsSelected
+            // по осиротевшему контейнеру защищаем: ссылка на DETACHED-контейнер
+            // просто сбрасывается, чужая подсветка не гасится. Плюс общий guard:
+            // сбой здесь не должен уходить в Dispatcher как «Ошибка интерфейса».
+            UiExceptionGuard.Guard(
+                nameof(SelectRow),
+                () =>
+                {
+                    if (_selectedRow is { } previous && !ReferenceEquals(previous, row) &&
+                        previous.IsAttachedToVisualTree() && previous.IsSelected)
+                    {
+                        previous.IsSelected = false;
+                    }
+                    else if (_selectedRow is { } stale && !stale.IsAttachedToVisualTree())
+                    {
+                        // Контейнер уже вне дерева — ссылка недействительна.
+                        _selectedRow = null;
+                    }
+                    row.IsSelected = true;
+                    _selectedRow = row;
+                });
         }
 
         /// <summary>
@@ -486,25 +517,101 @@ namespace Workspace1C.Controls
         }
 
         /// <summary>Запуск базы тем же действием, что и двойной клик (issue #328).</summary>
-        private static void ActivateInfobaseLikeDoubleClick(MainViewModel vm, Infobase ib)
+        private void ActivateInfobaseLikeDoubleClick(MainViewModel vm, Infobase ib)
         {
             vm.SelectedInfobase = ib;
 
-            // Отбор «Только запущенные» (issue #339): вместо глобальной настройки
-            // двойной клик/Enter активируют окно уже запущенной базы.
+            // Отбор «Только запущенные» / вкладка «Запущенные» (issue #339): двойной
+            // клик/Enter активируют окно уже запущенной базы. Issue #120 (v1.0.1.55,
+            // 7OH): при нескольких запущенных приложениях базы — выбор окна.
             if (vm.IsListModeRunning && ib.IsRunning)
             {
-                vm.ActivateRunningInfobase(ib);
+                Workspace1C.MainWindow.ActivateAllWindowsOrNothing(vm, ib, this, nothingAction: false);
                 return;
             }
 
             var dblAction = vm.ResolveDoubleClickAction(ib);
+            // Issue #120 (v1.0.1.55, 7OH): при действии «Ничего» у запущенной базы —
+            // выбор окна (в списке и Предприятие, и Конфигуратор). Issue #120
+            // (v1.0.1.58, RafaIS): меню выбора — только при отключённой колонке
+            // «Действия»; при включённой двойной клик с «Ничего» ничего не делает.
             if (dblAction == Workspace1C.Models.DoubleClickAction.None)
+            {
+                if (ib.IsRunning)
+                    Workspace1C.MainWindow.ActivateAllWindowsOrNothing(vm, ib, this, nothingAction: true);
                 return;
+            }
+            // Issue #120 (v1.0.1.55): действие «Активировать окно» — переход к
+            // открытому окну Предприятия/Конфигуратора. Меню выбора — только при
+            // отключённой колонке «Действия» (issue #120 v1.0.1.58, RafaIS).
+            if (dblAction == Workspace1C.Models.DoubleClickAction.ActivateWindow)
+            {
+                Workspace1C.MainWindow.ActivateAllWindowsOrNothing(vm, ib, this, nothingAction: false);
+                return;
+            }
             if (dblAction == Workspace1C.Models.DoubleClickAction.Configurator)
-                vm.LaunchConfiguratorCommand.Execute(null);
+            {
+                // Issue #120: запуск Конфигуратора сам активирует открытое окно
+                // (MainViewModel.Avalonia.Launch → TryActivateConfiguratorWindow).
+                // Issue #180: для базы на веб-сервере Конфигуратор недоступен —
+                // двойной щелчок/Enter не должен запускать обычный экземпляр.
+                if (vm.LaunchConfiguratorCommand.CanExecute(null))
+                    vm.LaunchConfiguratorCommand.Execute(null);
+            }
+            else if (ib.IsEnterpriseRunning)
+            {
+                // Issue #120 (v1.0.1.54): при запущенном Предприятии двойной щелчок
+                // сначала активирует уже открытое окно; новый экземпляр запускается
+                // только если запущенного нет (окна не найдены).
+                ActivateRunningEnterpriseOrLaunch(vm, ib);
+            }
             else
+            {
                 vm.LaunchEnterpriseCommand.Execute(null);
+            }
+        }
+
+        /// <summary>
+        /// Issue #120 (v1.0.1.54): двойной щелчок при запущенном Предприятии —
+        /// активация открытого окна вместо запуска нового экземпляра. Одно окно —
+        /// активируется напрямую; несколько — меню выбора; окон нет (флаг монитора
+        /// устарел, matcher процессов не распознал клиент, на Linux перечисление
+        /// окон не поддержано и список всегда пуст) — fallback на обычный запуск.
+        /// Перечисление окон идёт через обход процессов — вне UI-потока; применение
+        /// решения (активация/меню/запуск) — через Dispatcher в UI-потоке.
+        /// </summary>
+        private void ActivateRunningEnterpriseOrLaunch(MainViewModel vm, Infobase ib)
+        {
+            System.Threading.Tasks.Task.Run(() =>
+            {
+                var windows = vm.GetRunningWindowsSafe(ib, Workspace1C.Models.RunningKind.Enterprise);
+                if (windows.Count == 0)
+                    vm.LogRunningWindowMiss(ib, Workspace1C.Models.RunningKind.Enterprise);
+                return windows;
+            })
+            .ContinueWith(t =>
+            {
+                var windows = t.Result;
+                Avalonia.Threading.Dispatcher.UIThread.Post(() =>
+                {
+                    // Issue #120 (v1.0.1.58, RafaIS): меню выбора окна при двойном
+                    // щелчке — только при отключённой колонке «Действия»;
+                    // при включённой — первое окно.
+                    switch (Services.RunningWindowPlanner.PlanEnterpriseDoubleClick(
+                                windows.Count, vm.ShowActionsColumn))
+                    {
+                        case Services.RunningWindowAction.ActivateSingle:
+                            vm.ActivateWindowByHandle(windows[0].Handle);
+                            break;
+                        case Services.RunningWindowAction.ShowPicker:
+                            Workspace1C.MainWindow.ShowRunningWindowPicker(vm, windows, this);
+                            break;
+                        default:
+                            vm.LaunchEnterpriseCommand.Execute(null);
+                            break;
+                    }
+                });
+            });
         }
 
         /// <summary>Фокус клавиатуры сейчас в поле ввода/редакторе (TextBox, ComboBox).</summary>

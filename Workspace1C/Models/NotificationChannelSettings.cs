@@ -63,8 +63,55 @@ public sealed class NotificationChannelSettings
     /// <summary>Отправлять сообщение о новой версии приложения.</summary>
     public bool NotifyOnUpdates { get; set; } = true;
 
+    /// <summary>Отправлять оповещения мониторинга серверов и журналов регистрации (1.0.0.69).</summary>
+    public bool NotifyOnMonitoring { get; set; } = true;
+
+    /// <summary>
+    /// Отправлять уведомления о длительных операциях (issue #131) во внешние
+    /// каналы. Системный канал этим флагом не управляется — у него отдельная
+    /// настройка <see cref="AppSettings.LongOperationNotifications"/>.
+    /// </summary>
+    public bool NotifyOnLongOperations { get; set; } = true;
+
+    /// <summary>
+    /// Отдельная группа/подгруппа Telegram для уведомлений о длительных
+    /// операциях (issue #131). Пусто — используется общий
+    /// <see cref="TelegramChatId"/>; поддерживается ссылка
+    /// <c>t.me/c/<id>/<thread></c> (тема/подгруппа).
+    /// </summary>
+    public string LongOperationTelegramChatId { get; set; } = "";
+
     /// <summary>Отправлять только ошибки и предупреждения (успешные операции пропускаются).</summary>
     public bool OnlyProblems { get; set; }
+
+    // ---------- Лицензии (п.5 «Мониторинг лицензий», выпуск 1.0.0.87) ----------
+
+    /// <summary>
+    /// Порог «свободных программных лицензий осталось меньше N»: при достижении
+    /// отправляется оповещение в каналы мониторинга (Telegram/email/системное).
+    /// 0 — проверка отключена.
+    /// </summary>
+    public int LicenseFreeThreshold { get; set; }
+
+    /// <summary>
+    /// Не повторять оповещение о нехватке лицензий одного сервера чаще, чем раз в N часов
+    /// (защита от спама на каждом цикле мониторинга); по умолчанию 24 ч.
+    /// </summary>
+    public int LicenseAlertRepeatHours { get; set; } = 24;
+
+    // ---------- Прогноз диска под копиями (п.7 «История размеров», выпуск 1.0.0.89) ----------
+
+    /// <summary>
+    /// Порог «диск под копиями закончится не позднее, чем через N дней»: при прогнозе
+    /// меньше порога отправляется оповещение в каналы мониторинга. 0 — проверка отключена.
+    /// </summary>
+    public int DiskForecastThresholdDays { get; set; }
+
+    /// <summary>
+    /// Не повторять оповещение о том же диске чаще, чем раз в N дней (защита от спама
+    /// на каждом цикле мониторинга); по умолчанию 1 день.
+    /// </summary>
+    public int DiskForecastAlertRepeatDays { get; set; } = 1;
 
     /// <summary>Глубокая копия (для редактирования в окне без изменения исходника).</summary>
     public NotificationChannelSettings Clone() => (NotificationChannelSettings)MemberwiseClone();

@@ -57,6 +57,15 @@ public sealed class PlatformDistributionOption
     /// <summary>True — имя файла включается в <see cref="DisplayName"/> (issue #330).</summary>
     public bool IncludeFileName { get; }
 
+    /// <summary>
+    /// Подпись для окна «Скачивание версии платформы 1С» (issue #167). Если задана,
+    /// <see cref="DisplayName"/> возвращает её вместо стандартного представления
+    /// «Полный клиент (rar) · x64 · имя». Окно скачивания показывает только раздел,
+    /// разрядность и имя файла (см. <see cref="PlatformFileDisplayName.Compose"/>);
+    /// остальные окна подпись не задают и работают как раньше.
+    /// </summary>
+    public string? DisplayNameOverride { get; set; }
+
     /// <summary>Тип дистрибутива по расширению.</summary>
     public PlatformDistributionKind Kind => File.Kind;
 
@@ -79,6 +88,9 @@ public sealed class PlatformDistributionOption
     {
         get
         {
+            if (!string.IsNullOrWhiteSpace(DisplayNameOverride))
+                return DisplayNameOverride!;
+
             var type = File.Kind == PlatformDistributionKind.WindowsSetupZip
                 ? (PlatformDistributionPicker.IsThinClient(File) ? "Тонкий клиент (" : "Полный клиент (")
                   + GetDistributionExtension(File) + ")"
@@ -131,6 +143,67 @@ public sealed class PlatformDistributionOption
 }
 
 /// <summary>
+/// Чистый построитель подписи файла дистрибутива для окна «Скачивание версии
+/// платформы 1С» (issue #167). В отличие от <see cref="PlatformDistributionOption.DisplayName"/>
+/// не содержит типа дистрибутива («Полный клиент (rar)», «Пакет deb» и т.п.):
+/// эти «добавки» часто не соответствуют содержимому архива. Подпись состоит только
+/// из разрядности (когда учёт выключен) и имени файла:
+/// <list type="bullet">
+/// <item>учёт разрядности включён: «имя_файла»;</item>
+/// <item>учёт разрядности выключен: «x64 - имя_файла» (если разрядность определена).</item>
+/// </list>
+/// Имя раздела к подписи файла НЕ добавляется (issue #167, 1.0.1.126): раздел в
+/// списке уже отделён строкой-разделителем и выбирается в списке разделов.
+/// </summary>
+public static class PlatformFileDisplayName
+{
+    /// <summary>Разделитель частей подписи.</summary>
+    public const string Separator = " - ";
+
+    /// <summary>
+    /// Собирает итоговую подпись файла (issue #167). <paramref name="includeArchitecture"/> —
+    /// включать ли разрядность (true — галочка фильтра СНЯТА и разрядность показывается;
+    /// false — галочка установлена и разрядность уже выбрана, дублировать её не нужно).
+    /// Раздел к подписи файла не добавляется вообще (1.0.1.126). Имя файла выводится всегда.
+    /// </summary>
+    public static string Compose(PlatformReleaseFile? file, bool includeArchitecture)
+    {
+        if (file is null)
+            return string.Empty;
+
+        var parts = new List<string>(2);
+        if (includeArchitecture && !string.IsNullOrWhiteSpace(file.Architecture))
+            parts.Add(file.Architecture!.Trim());
+        if (!string.IsNullOrWhiteSpace(file.FileName))
+            parts.Add(file.FileName.Trim());
+
+        return string.Join(Separator, parts);
+    }
+}
+
+/// <summary>
+/// Отображаемое имя раздела страницы загрузок (issue #167, 1.0.1.125): к названию
+/// раздела добавляется локализованный суффикс (« (раздел)» / « (section)»), чтобы в
+/// списке разделов было видно, что это раздел, а не имя файла. Применяется ТОЛЬКО к
+/// названиям разделов (ComboBox разделов и заголовки групп файлов); подписи файлов и
+/// значения фильтра <c>SelectedSection</c> остаются исходными, без суффикса.
+/// </summary>
+public static class PlatformSectionDisplayName
+{
+    /// <summary>
+    /// Собирает отображаемое имя раздела: <paramref name="section"/> + <paramref name="suffix"/>.
+    /// Пустой/пробельный раздел — пустая строка; пустой суффикс — исходное имя.
+    /// </summary>
+    public static string Compose(string? section, string? suffix)
+    {
+        var name = section?.Trim() ?? string.Empty;
+        if (name.Length == 0)
+            return string.Empty;
+        return string.IsNullOrWhiteSpace(suffix) ? name : name + suffix;
+    }
+}
+
+/// <summary>
 /// Чистый выбор файла дистрибутива версии платформы 1С под ОС, разрядность и тип
 /// (issue #330): фильтрация файлов релиза каталога <c>releases.1c.ru</c> по типу
 /// дистрибутива и приоритет подходящей разрядности. Не выполняет сетевых запросов
@@ -143,6 +216,40 @@ public static class PlatformDistributionPicker
 
     /// <summary>Разрядность дистрибутива: 32-битная.</summary>
     public const string Arch32 = "x86";
+
+    /// <summary>
+    /// True — имя файла заведомо НЕ является дистрибутивом платформы (issue #167,
+    /// 1.0.1.126): контрольные суммы/подписи и текстовые описания к релизу.
+    /// Отсеиваются имена с <c>checksum</c> (например, файл <c>checksum</c> в разделе
+    /// «Файлы релиза»), расширения контрольных сумм/подписей
+    /// (<c>.md5</c>/<c>.sha1</c>/<c>.sha256</c>/<c>.sha512</c>/<c>.sig</c>/<c>.asc</c>)
+    /// и текстовые файлы-описания (<c>.txt</c>/<c>.md</c>/<c>.hash</c>/<c>.sum</c>),
+    /// если имя не распознано как дистрибутив. Чистый метод — используется парсером
+    /// файлов релиза и слоем отображения (фолбэк-группа «Файлы релиза»).
+    /// </summary>
+    public static bool IsNonDistributionFile(string? fileName)
+    {
+        var name = fileName?.Trim() ?? string.Empty;
+        if (name.Length == 0)
+            return false;
+
+        var lower = name.ToLowerInvariant();
+
+        // Контрольные суммы/подписи и файл «checksum» — это не платформа.
+        if (lower.Contains("checksum"))
+            return true;
+        if (lower.EndsWith(".md5") || lower.EndsWith(".sha1") || lower.EndsWith(".sha256") ||
+            lower.EndsWith(".sha512") || lower.EndsWith(".sig") || lower.EndsWith(".asc"))
+            return true;
+
+        // Текстовые readme/hash-описания (дистрибутивами не являются).
+        if (lower.EndsWith(".txt") || lower.EndsWith(".md") || lower.EndsWith(".hash") ||
+            lower.EndsWith(".sum") || lower.EndsWith(".digest"))
+            return true;
+
+        return lower is "readme" or "hash" or "hashes" or "md5" or "sha1" or "sha256" or "sha512"
+            or "sig" or "asc";
+    }
 
     /// <summary>
     /// Фильтрует файлы релиза по разрядности (issue #330 п.1): остаются файлы
@@ -163,6 +270,57 @@ public static class PlatformDistributionPicker
         return files
             .Where(f => string.IsNullOrWhiteSpace(f.Architecture)
                 || string.Equals(f.Architecture, arch, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+    }
+
+    /// <summary>
+    /// Уникальные непустые разделы страницы загрузок (issue #167): заголовки групп
+    /// (<see cref="PlatformReleaseFile.Group"/>), в порядке первого появления на странице,
+    /// без дублей (сравнение без учёта регистра) и без пустых/пробельных значений.
+    /// Чистый метод — используется для выбора раздела и покрывается юнит-тестами.
+    /// Файлы без группы (старые релизы, JSON-ответ) разделов не добавляют.
+    /// </summary>
+    /// <param name="files">Файлы дистрибутива релиза.</param>
+    public static IReadOnlyList<string> ExtractSections(IReadOnlyList<PlatformReleaseFile> files)
+    {
+        if (files is null || files.Count == 0)
+            return Array.Empty<string>();
+
+        var result = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var file in files)
+        {
+            var group = file?.Group?.Trim();
+            if (string.IsNullOrWhiteSpace(group))
+                continue;
+            if (seen.Add(group))
+                result.Add(group);
+        }
+
+        return result;
+    }
+
+    /// <summary>
+    /// Фильтрует файлы релиза по выбранному разделу страницы (issue #167): остаются
+    /// только файлы группы <paramref name="section"/> (сравнение без учёта регистра,
+    /// значения обрезаются). Пустой/пробельный раздел — фильтр не применяется
+    /// (возвращаются все файлы). Файлы без группы при активном фильтре отбрасываются:
+    /// пользователь выбрал конкретный раздел. Чистый метод, покрыт юнит-тестами.
+    /// </summary>
+    /// <param name="files">Файлы дистрибутива релиза.</param>
+    /// <param name="section">Выбранный раздел; null/пусто — без фильтра.</param>
+    public static IReadOnlyList<PlatformReleaseFile> FilterBySection(
+        IReadOnlyList<PlatformReleaseFile> files, string? section)
+    {
+        if (files is null || files.Count == 0)
+            return Array.Empty<PlatformReleaseFile>();
+        if (string.IsNullOrWhiteSpace(section))
+            return files;
+
+        var target = section.Trim();
+        return files
+            .Where(f => !string.IsNullOrWhiteSpace(f.Group)
+                && string.Equals(f.Group!.Trim(), target, StringComparison.OrdinalIgnoreCase))
             .ToList();
     }
 

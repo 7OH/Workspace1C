@@ -6,6 +6,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Shapes;
 using Workspace1C.Localization;
 using Workspace1C.Models;
 using Workspace1C.Services;
@@ -33,6 +34,85 @@ namespace Workspace1C
         /// </summary>
         private readonly Action<ManagementServer?, Guid?>? _openClusterImport;
 
+        /// <summary>
+        /// Открытие «Миграции между кластерами 1С» (issue #41): делегат MainViewModel —
+        /// окно монитора к репозиторию напрямую не обращается.
+        /// </summary>
+        private readonly Action<ManagementServer?, Guid?>? _openClusterMigration;
+
+        /// <summary>
+        /// Настройки окна «Серверы 1С» (issue #75): сюда пишутся сохранённые ширины
+        /// колонок вкладок при закрытии окна. Загружаются один раз в конструкторе.
+        /// </summary>
+        private AppSettings _windowSettings = new();
+
+        /// <summary>
+        /// Текущие фактические ширины колонок по вкладкам (issue #75): ключ — вкладка
+        /// (<c>Sessions</c>/<c>Connections</c>/<c>Locks</c>/<c>Processes</c>). Обновляется
+        /// при изменении размеров заголовков колонок и сохраняется в настройки при закрытии.
+        /// </summary>
+        private readonly Dictionary<string, double[]> _columnWidths = new();
+
+        /// <summary>
+        /// Заголовки, к которым уже привязано отслеживание ширины (issue #75): заголовки
+        /// пересоздаются при переключении вкладок, повторные подписки на один экземпляр не нужны.
+        /// </summary>
+        private readonly HashSet<System.Windows.Controls.Primitives.DataGridColumnHeader> _trackedColumnHeaders = new();
+
+        /// <summary>
+        /// Гриды, на которых уже установлен ОБЩИЙ перехват перетаскивания границ колонок
+        /// (issue #75, 1.0.1.4): перехват висит на гриде (PreviewMouseLeftButtonDown), а не на
+        /// заголовках — заголовки пересоздаются при переключении вкладок, и их перехват через
+        /// генератор контейнеров в прежних версиях не срабатывал у пользователя (комментарий
+        /// 7OH: «вообще ничего не меняется»), грид же стабилен на весь срок жизни окна.
+        /// </summary>
+        private readonly HashSet<DataGrid> _dragInterceptedGrids = new();
+
+        /// <summary>
+        /// Презентеры заголовков, на которые уже установлен «второй пояс» перехвата
+        /// (issue #75, 1.0.1.5): тот же обработчик, что и на гриде, но ближе к заголовкам —
+        /// страхует случай, когда клик приходит по штатной ручке (Thumb) и грид-уровневый
+        /// Preview успевает «потенциально» обработать его раньше внутреннего Thumb.
+        /// Презентер стабилен на вкладке, заголовки внутри него пересоздаются — подписка
+        /// дедуплицируется набором.
+        /// </summary>
+        private readonly HashSet<System.Windows.Controls.Primitives.DataGridColumnHeadersPresenter> _dragInterceptedPresenters = new();
+
+        /// <summary>
+        /// Диагностика перетаскивания колонок (issue #75, этап диагностики): первая попытка
+        /// drag на грид логируется под гейтом CM_RAC + CM_ON (выключен по умолчанию), чтобы
+        /// в поле можно было проверить, что перетаскивание вообще стартует, и итоговые
+        /// ширины после <see cref="FinishColumnDrag"/>. Более одного INFO-сообщения о старте
+        /// на окно не пишется — «не спамить».
+        /// </summary>
+        private bool _columnDragDiagLogged;
+
+        /// <summary>Состояние перетаскивания границы колонки (issue #75; 1.0.0.96+).</summary>
+        private DataGrid? _resizingGrid;
+        /// <summary>
+        /// Заголовок, границу которого перетаскивают (issue #75, 1.0.1.4): нужен для пересчёта
+        /// координат мыши в локальную систему заголовка во время захвата гридом.
+        /// </summary>
+        private System.Windows.Controls.Primitives.DataGridColumnHeader? _resizingHeader;
+        private int _resizingColumnIndex = -1;
+        private bool _resizingWithCtrl;
+        private double[] _resizeStartWidths = Array.Empty<double>();
+        private double _resizeTotalDelta;
+        /// <summary>Начальная горизонтальная позиция мыши в заголовке (перетаскивание, issue #75).</summary>
+        private double _resizeStartX;
+        /// <summary>Идёт ли собственный цикл перетаскивания (захват мыши гридом, issue #75).</summary>
+        private bool _resizingActive;
+        /// <summary>
+        /// Ширина «зоны границы» заголовка колонки, px (issue #75): перетаскивание
+        /// начинается, когда курсор в правой зоне ширины Thumb
+        /// PART_RightHeaderGripper (7 px) + запас — клик в эту зону перехватывается
+        /// ДО внутреннего обработчика DataGridColumnHeader. Расширена с 16 до 24 px:
+        /// пользователи целятся в границу и по краю заголовка, узкая зона (16 px)
+        /// пропускала часть кликов в штатный resize/reorder DataGrid (комментарий 7OH
+        /// «Нет — не работает. Всё по-старому», issue #75).
+        /// </summary>
+        private const double HeaderResizeHotZone = 24.0;
+
         /// <summary>Фоновое обновление кэша статусов служб (5 с; issue #3, часть 2).</summary>
         private System.Threading.Timer? _servicesStatusTimer;
 
@@ -43,20 +123,64 @@ namespace Workspace1C
         /// нажатия «Импорт» (issue #27; кластер — issue #25); null — кнопка «Импорт»
         /// под списком баз скрыта/не активна.
         /// </param>
-        public ServerMonitorWindow(Action<ManagementServer?, Guid?>? openClusterImport = null)
+        /// <param name="openClusterMigration">
+        /// Открытие окна миграции с сервером и выбранным кластером, текущими на момент
+        /// нажатия «Миграция» (issue #41); null — кнопка «Миграция» под списком баз
+        /// скрыта/не активна.
+        /// </param>
+        public ServerMonitorWindow(
+            Action<ManagementServer?, Guid?>? openClusterImport = null,
+            Action<ManagementServer?, Guid?>? openClusterMigration = null)
         {
             InitializeComponent();
             _openClusterImport = openClusterImport;
+            _openClusterMigration = openClusterMigration;
 
             var rac = AppServices.GetRequiredService<IRacClient>();
             var dialogs = AppServices.GetRequiredService<IDialogService>();
             var serverListStore = AppServices.GetRequiredService<IServerListStore>();
+            // п.5 «Мониторинг лицензий» (1.0.0.87): установленные программные лицензии
+            // (ring/licensetool) и порог «свободно меньше N» из настроек уведомлений.
+            var ringLicenses = AppServices.GetRequiredService<IRingLicenseService>();
+            var licenseAlerts = AppServices.GetRequiredService<LicenseManager>();
+            var licenseSettings = AppServices.GetRequiredService<INotificationSettingsStore>().Load();
 
+            // issue #69: диалог повтора удаления базы открывается из VM (после неудачного
+            // rac «infobase drop») — колбэк реализует окно, чтобы VM оставалась тестируемой.
             _vm = new ServerMonitorViewModel(
                 rac,
                 dialogs,
                 action => Application.Current?.Dispatcher.BeginInvoke(action),
-                serverListStore);
+                serverListStore,
+                (errorText, login, password) =>
+                {
+                    // issue #69: диалог повтора открывается поверх активного окна
+                    // приложения — сама «Серверы 1С», если она активна (обычный случай),
+                    // иначе запасной вариант MainWindow (WindowOwnerResolver, issue #41).
+                    var retry = new RacInfobaseDropRetryWindow(errorText, login, password)
+                    {
+                        Owner = WindowOwnerResolver.ActiveOrMain() ?? this
+                    };
+                    return retry.ShowDialog() == true
+                        ? new ViewModels.DropRetryResult(
+                            retry.Retry, retry.User, retry.Password,
+                            retry.TerminateSessions, retry.BlockScheduledJobs)
+                        : ViewModels.DropRetryResult.Cancel;
+                },
+                ringLicenses,
+                licenseAlerts,
+                licenseSettings.LicenseFreeThreshold,
+                licenseSettings.LicenseAlertRepeatHours,
+                dropProgress: () =>
+                {
+                    // issue #205: модальное блокирующее окно прогресса удаления базы —
+                    // интерфейс окна монитора блокируется (IsEnabled=false) на время
+                    // операции; окно закрывается и снимает блокировку по завершении.
+                    var progress = new InfobaseDropProgressWindow(this);
+                    progress.Show();
+                    IsEnabled = false;
+                    return progress;
+                });
 
             DataContext = _vm;
             Title = LocalizationManager.T("ServerMonitor.Title");
@@ -71,14 +195,23 @@ namespace Workspace1C
             ConnectionsGrid.ItemsSource = _vm.FilteredConnections;
             LocksGrid.ItemsSource = _vm.FilteredLocks;
             ProcessesGrid.ItemsSource = _vm.Processes;
+            // п.5 «Мониторинг лицензий» (1.0.0.87): вкладка «Лицензии».
+            LicensedSessionsGrid.ItemsSource = _vm.LicensedSessions;
+            InstalledLicensesGrid.ItemsSource = _vm.InstalledLicenses;
 
             // Состояние окна запоминается (issue #3, комментарий 7OH): максимизировано или нет.
+            // Ширины колонок вкладок (issue #75): применяем сохранённые (если есть), «минимальные»
+            // ширины по содержимому заголовка заложены в XAML (MinWidth), отслеживаем изменение
+            // фактических ширин через заголовки колонок и сохраняем при закрытии окна.
             try
             {
                 var repository = AppServices.GetRequiredService<IInfobaseRepository>();
                 var settings = repository.LoadSettings();
+                _windowSettings = settings;
                 if (settings.ServerMonitorMaximized)
                     WindowState = WindowState.Maximized;
+                ApplySavedColumnWidths();
+                AttachColumnWidthTracking();
             }
             catch
             {
@@ -86,7 +219,7 @@ namespace Workspace1C
             }
 
             // Таймер автообновления останавливается при закрытии окна (без утечки);
-            // состояние «максимизировано» сохраняется в настройки.
+            // состояние «максимизировано» и ширины колонок сохраняются в настройки.
             Closed += (_, _) =>
             {
                 // Фоновый таймер статусов служб останавливается при закрытии окна (без утечки).
@@ -95,10 +228,13 @@ namespace Workspace1C
                 _vm.Dispose();
                 try
                 {
-                    var repository = AppServices.GetRequiredService<IInfobaseRepository>();
-                    var settings = repository.LoadSettings();
-                    settings.ServerMonitorMaximized = WindowState == WindowState.Maximized;
-                    repository.SaveSettings(settings);
+                    // issue #75: фиксируем фактические ширины всех вкладок и сохраняем
+                    // их в настройки — сохранение переживает закрытие программы.
+                    CaptureAllColumnWidths();
+                    _windowSettings.ServerMonitorMaximized = WindowState == WindowState.Maximized;
+                    foreach (var (tabKey, widths) in _columnWidths)
+                        ServerMonitorColumnWidthsStore.Save(_windowSettings, tabKey, widths);
+                    AppServices.GetRequiredService<IInfobaseRepository>().SaveSettings(_windowSettings);
                 }
                 catch
                 {
@@ -114,8 +250,17 @@ namespace Workspace1C
         /// </summary>
         private async void OnServersList_MouseDoubleClick(object sender, MouseButtonEventArgs e)
         {
-            if (ServersList.SelectedItem is ManagementServer server)
-                await _vm.ConnectToServerAsync(server);
+            // v100120: async void — исключение не должно уходить в глобальный обработчик
+            // без контекста операции (аудит async void, шаблон RelayCommand.Execute).
+            try
+            {
+                if (ServersList.SelectedItem is ManagementServer server)
+                    await _vm.ConnectToServerAsync(server);
+            }
+            catch (Exception ex)
+            {
+                try { AppServices.TryGetService<Services.IAppLogger>()?.Error("Ошибка подключения к серверу по двойному клику", ex); } catch { /* лог не роняет обработчик */ }
+            }
         }
 
         /// <summary>
@@ -141,6 +286,21 @@ namespace Workspace1C
 
         private void OnDisconnectConnection_Click(object sender, RoutedEventArgs e) =>
             _vm.DisconnectConnectionCommand.Execute(null);
+
+        /// <summary>
+        /// Мультивыделение на вкладке «Сеансы» (issue #72): при изменении выбора DataGrid
+        /// (простой клик, Ctrl — инверсия, Shift — диапазон) весь набор строк
+        /// синхронизируется в ViewModel — кнопка «Завершить сеансы» действует на все.
+        /// </summary>
+        private void OnSessionsGrid_SelectionChanged(object sender, SelectionChangedEventArgs e) =>
+            _vm.SelectedSessions = SessionsGrid.SelectedItems.Cast<RacSessionRow>().ToList();
+
+        /// <summary>
+        /// Мультивыделение на вкладке «Соединения» (issue #72): набор выбранных строк
+        /// синхронизируется в ViewModel для кнопки «Разорвать соединения».
+        /// </summary>
+        private void OnConnectionsGrid_SelectionChanged(object sender, SelectionChangedEventArgs e) =>
+            _vm.SelectedConnections = ConnectionsGrid.SelectedItems.Cast<RacConnectionRow>().ToList();
 
         /// <summary>
         /// «Сбросить» фильтр по базе (issue #3): клиентская операция — показываются
@@ -169,6 +329,466 @@ namespace Workspace1C
                     column.SortDirection = null;
             }
             e.Handled = false;
+        }
+
+        // ===================== Кликабельные ячейки лицензий (issue #83, v1.0.1.27) =====================
+
+        /// <summary>
+        /// Клик по «Серийный номер» в таблице установленных лицензий: открывает окно
+        /// с читабельной информацией из файла лицензии (без начального ключа).
+        /// </summary>
+        private void OnLicenseSerial_Click(object sender, MouseButtonEventArgs e)
+        {
+            if (sender is FrameworkElement { DataContext: ProgramLicense license })
+                ShowLicenseDetails(license);
+            e.Handled = true;
+        }
+
+        /// <summary>
+        /// Клик по «Модуль»: открывает папку с файлом лицензии (explorer /select на
+        /// Windows, xdg-open на Linux — общий <see cref="Services.LicenseFolderOpener"/>);
+        /// при отсутствии файла — тихое сообщение в статус вкладки, не диалогом.
+        /// </summary>
+        private void OnLicenseModule_Click(object sender, MouseButtonEventArgs e)
+        {
+            if (sender is FrameworkElement { DataContext: ProgramLicense license })
+            {
+                if (!Services.LicenseFolderOpener.TryOpenFolderWithFile(license.FilePath))
+                    _vm.ShowTransientLicenseStatus(string.Format(
+                        LocalizationManager.T("ServerMonitor.Licenses.FileNotFound"), license.FilePath));
+            }
+            e.Handled = true;
+        }
+
+        /// <summary>Окно деталей лицензии (владелец — окно монитора).</summary>
+        private void ShowLicenseDetails(ProgramLicense license)
+        {
+            var details = new LicenseDetailsWindow(license) { Owner = this };
+            details.ShowDialog();
+        }
+
+        // ===================== Ширины колонок вкладок (issue #75) =====================
+        // Колонки вкладок «Сеансы/Соединения/Блокировки/Рабочие процессы» по умолчанию
+        // имеют размер, достаточный для заголовка и стрелки сортировки (MinWidth задан
+        // в XAML по расчёту ServerMonitorColumnWidthsStore, «звёздные» колонки не сжимают
+        // заголовок). Фактические ширины отслеживаются через заголовки гридов и сохраняются
+        // в настройки приложения при закрытии окна — восстановление переживает закрытие
+        // программы.
+
+        /// <summary>
+        /// Применяет сохранённые ширины колонок всех вкладок (issue #75): для каждой
+        /// колонки берётся сохранённая ширина, если она записана и валидна; значение
+        /// ограничивается снизу MinWidth колонки (заголовок + стрелка). При отсутствии
+        /// записи колонка остаётся с шириной из XAML (дефолтной, уже ≥ MinWidth).
+        /// </summary>
+        private void ApplySavedColumnWidths()
+        {
+            ApplySavedWidths(SessionsGrid, ServerMonitorColumnWidthsStore.SessionsKey);
+            ApplySavedWidths(ConnectionsGrid, ServerMonitorColumnWidthsStore.ConnectionsKey);
+            ApplySavedWidths(LocksGrid, ServerMonitorColumnWidthsStore.LocksKey);
+            ApplySavedWidths(ProcessesGrid, ServerMonitorColumnWidthsStore.ProcessesKey);
+        }
+
+        private void ApplySavedWidths(DataGrid grid, string tabKey)
+        {
+            var widths = ServerMonitorColumnWidthsStore.TryLoad(_windowSettings, tabKey);
+            if (widths is null)
+                return;
+            _columnWidths[tabKey] = widths;
+            for (var i = 0; i < grid.Columns.Count && i < widths.Length; i++)
+            {
+                var width = widths[i];
+                if (!ServerMonitorColumnWidthsStore.IsValid(width))
+                    continue;
+                var min = grid.Columns[i].MinWidth;
+                if (min > 0 && width < min)
+                    width = min;
+                grid.Columns[i].Width = new DataGridLength(width);
+            }
+        }
+
+        /// <summary>
+        /// Отслеживает изменение ширины колонок гридов (issue #75): на каждый загруженный
+        /// (видимый) заголовок колонки вешается SizeChanged — при перетаскивании границы
+        /// фиксируются фактические ширины вкладки. Заголовки пересоздаются при переключении
+        /// вкладок, поэтому подписка ставится на каждый Loaded грида.
+        /// </summary>
+        private void AttachColumnWidthTracking()
+        {
+            AttachColumnWidthTracking(SessionsGrid, ServerMonitorColumnWidthsStore.SessionsKey);
+            AttachColumnWidthTracking(ConnectionsGrid, ServerMonitorColumnWidthsStore.ConnectionsKey);
+            AttachColumnWidthTracking(LocksGrid, ServerMonitorColumnWidthsStore.LocksKey);
+            AttachColumnWidthTracking(ProcessesGrid, ServerMonitorColumnWidthsStore.ProcessesKey);
+        }
+
+        private void AttachColumnWidthTracking(DataGrid grid, string tabKey)
+        {
+            // issue #75 (1.0.1.4): общий перехват перетаскивания границ колонок вешается
+            // на ГРИД сразу (грид существует и стабилен с момента создания окна), тогда
+            // как сами заголовки материализуются позже и пересоздаются при переключении
+            // вкладок — прежний перехват на заголовках через генератор контейнеров
+            // в реальном приложении не срабатывал (см. AttachGridColumnDrag).
+            AttachGridColumnDrag(grid, tabKey);
+            grid.Loaded += (_, _) =>
+            {
+                // Заголовки материализуются после первичной компоновки — обрабатываем
+                // по низкому приоритету диспетчера, когда визуальное дерево стабильно.
+                Dispatcher.BeginInvoke(
+                    new Action(() => AttachHeaderWidthTracking(grid, tabKey)),
+                    System.Windows.Threading.DispatcherPriority.ApplicationIdle);
+
+                // issue #75 (комментарий 7OH «Нет — не работает. Всё по-старому»):
+                // заголовки неактивных вкладок могут материализоваться ПОЗЖЕ первого
+                // Loaded (переключение вкладок, первое наполнение данными) — довешиваем
+                // подписки по LayoutUpdated, пока все заголовки не будут обслужены
+                // (повторные вызовы дедуплицируются HashSet-ом _trackedColumnHeaders).
+                void OnGridLayoutUpdated(object? _, EventArgs __)
+                {
+                    AttachHeaderWidthTracking(grid, tabKey);
+                }
+                grid.LayoutUpdated -= OnGridLayoutUpdated;
+                grid.LayoutUpdated += OnGridLayoutUpdated;
+            };
+        }
+
+        private void AttachHeaderWidthTracking(DataGrid grid, string tabKey)
+        {
+            var presenter = FindVisualChild<System.Windows.Controls.Primitives.DataGridColumnHeadersPresenter>(grid);
+            if (presenter is null)
+                return;
+            // «Второй пояс» перехвата (issue #75, 1.0.1.5): тот же обработчик клика, что
+            // и на гриде, но ближе к заголовкам — страхует клики по штатной ручке Thumb,
+            // когда tunnel-доставка от грида уже прошла, а внутренний обработчик заголовка
+            // ещё не начал штатный ресайз. Презентер стабилен, подписка дедуплицируется.
+            if (_dragInterceptedPresenters.Add(presenter))
+                presenter.PreviewMouseLeftButtonDown += (_, e) => OnColumnPreviewMouseLeftButtonDown(grid, tabKey, e);
+            // issue #75 (1.0.0.96; в 1.0.0.95 — InvalidCastException при открытии окна):
+            // коллекция Items презентера заголовков на момент применения (ApplicationIdle)
+            // может содержать НЕ только DataGridColumnHeader, но и сырые колонки
+            // (DataGridColumn) — Cast<> падал с InvalidCastException. OfType<> безопасно
+            // пропускает лишние элементы, и ошибка больше не возникает.
+            foreach (var header in presenter.Items.OfType<System.Windows.Controls.Primitives.DataGridColumnHeader>())
+                AttachHeaderTracking(grid, tabKey, header);
+            // Контейнеры заголовков могут достраиваться/пересоздаваться позже (переключение
+            // вкладок, повторная генерация) — «доснимаем» их по статусу генератора.
+            presenter.ItemContainerGenerator.StatusChanged += (_, _) =>
+            {
+                for (var i = 0; i < presenter.Items.Count; i++)
+                {
+                    if (presenter.ItemContainerGenerator.ContainerFromIndex(i)
+                        is System.Windows.Controls.Primitives.DataGridColumnHeader header)
+                        AttachHeaderTracking(grid, tabKey, header);
+                }
+            };
+        }
+
+        /// <summary>
+        /// Общий перехват перетаскивания границ колонок НА УРОВНЕ ГРИДА (issue #75, 1.0.1.4):
+        /// обычное перетаскивание двигает ВСЕ колонки справа как блок (их ширины не меняются,
+        /// при переполнении области появляется горизонтальная прокрутка), с зажатым Ctrl
+        /// меняется ширина только двух смежных колонок.
+        /// <para>
+        /// Почему на гриде, а не на заголовках. Штатный ресайз колонок WPF-DataGrid обрабатывает
+        /// сам DataGridColumnHeader: при перетаскивании границы «звёздные» колонки справа
+        /// перераспределяют ширину на себя и ужимаются до минимума — ровно то, что видел
+        /// пользователь в прежних версиях (комментарий 7OH от 2026-10-29: «вообще ничего не
+        /// меняется… ужимает 2 справа до определённого предела и всё», «вместо изменения
+        /// размера двух соседних»). Прежние фиксы вешали перехват на сами заголовки
+        /// (<c>PART_RightHeaderGripper</c> через FindName шаблона в 1.0.0.96, затем
+        /// <c>PreviewMouseLeftButtonDown</c> заголовка в 1.0.1.1/1.0.1.3) — в реальном
+        /// приложении он не срабатывал: заголовки материализуются и пересоздаются при
+        /// переключении вкладок, и перехват через генератор контейнеров либо не успевал
+        /// навеситься, либо внутренний обработчик заголовка срабатывал раньше.
+        /// </para>
+        /// <para>
+        /// Здесь перехват висит на самом гриде: <c>PreviewMouseLeftButtonDown</c> грида
+        /// срабатывает ДО любого обработчика заголовка (tunnel-фаза идёт от корня вниз),
+        /// не зависит от материализации заголовков, а <c>e.Handled</c> останавливает доставку
+        /// события штатному ресайзу DataGrid. Заголовок под курсором находится в момент клика
+        /// подъёмом от источника события, зона границы — те же 24 px (<see cref="HeaderResizeHotZone"/>).
+        /// Мышь на время перетаскивания захватывается гридом (<c>CaptureMouse</c>), движение
+        /// применяет единую семантику «как в 1С» из <see cref="ServerMonitorColumnWidthsStore"/>.
+        /// </para>
+        /// </summary>
+        private void AttachGridColumnDrag(DataGrid grid, string tabKey)
+        {
+            if (!_dragInterceptedGrids.Add(grid))
+                return;
+            grid.PreviewMouseLeftButtonDown += (_, e) => OnColumnPreviewMouseLeftButtonDown(grid, tabKey, e);
+            grid.MouseMove += (_, e) =>
+            {
+                if (_resizingGrid != grid || !_resizingActive || _resizingHeader is null)
+                    return;
+                // Гасим штатный ресайз DataGrid (issue #75, 1.0.1.5): если движение идёт по
+                // штатной ручке (Thumb PART_RightHeaderGripper), её внутренний обработчик
+                // не должен после нашего захвата перехватывать событие и перезаписывать
+                // ширины. Координаты берём от грида (заголовок во время драга может быть
+                // пересоздан/сдвинут — грид стабилен).
+                if (e.OriginalSource is DependencyObject d &&
+                    FindAncestor<System.Windows.Controls.Primitives.Thumb>(d) is not null)
+                {
+                    e.Handled = true;
+                }
+                UpdateColumnDrag(grid, e.GetPosition(grid).X);
+            };
+            grid.MouseLeftButtonUp += (_, _) =>
+            {
+                if (_resizingGrid == grid && _resizingActive)
+                {
+                    FinishColumnDrag(grid, tabKey);
+                    // Освобождаем захват после завершения перетаскивания (LostMouseCapture
+                    // при этом вызовет FinishColumnDrag повторно — защищено сбросом состояния).
+                    grid.ReleaseMouseCapture();
+                }
+            };
+            grid.LostMouseCapture += (_, _) =>
+            {
+                if (_resizingGrid == grid && _resizingActive)
+                    FinishColumnDrag(grid, tabKey);
+            };
+        }
+
+        /// <summary>
+        /// Обработчик клика по заголовку колонки (issue #75, 1.0.1.5): определяет границу
+        /// и запускает перетаскивание «как в 1С». Используется И гридом
+        /// (<see cref="AttachGridColumnDrag"/>), И презентером заголовков («второй пояс»,
+        /// <see cref="AttachHeaderWidthTracking"/>) — дедупликация подписок наборами.
+        /// <para>
+        /// issue #75 (репорт 7OH от 2026-10-30): граница определяется ПО КООРДИНАТЕ X клика
+        /// относительно грида — чистой функцией
+        /// <see cref="ServerMonitorColumnWidthsStore.ResolveDragBoundary"/> (ближайшая
+        /// граница колонок в допуске ±<see cref="HeaderResizeHotZone"/>/2): клик по выступу
+        /// ручки/левой кромке заголовка B — это граница A|B (index=A), а не B|C; клик в
+        /// центре заголовка драг не стартует. Thumb-ручка — гарантированный жест границы,
+        /// её индекс тоже подтверждается координатой.
+        /// </para>
+        /// </summary>
+        private void OnColumnPreviewMouseLeftButtonDown(DataGrid grid, string tabKey, MouseButtonEventArgs e)
+        {
+            if (_resizingActive)
+                return;
+            var source = e.OriginalSource as DependencyObject;
+            var header = source is null
+                ? null
+                : FindAncestor<System.Windows.Controls.Primitives.DataGridColumnHeader>(source);
+            if (header is null || header.Column is null)
+                return; // клик не по заголовку (ячейка, скроллбар и т.п.) — не трогаем
+            var headerIndex = grid.Columns.IndexOf(header.Column);
+            if (headerIndex < 0 || headerIndex >= grid.Columns.Count)
+                return;
+
+            // issue #75 (репорт 7OH от 2026-10-30): индекс границы определяем ПО КООРДИНАТЕ
+            // X клика относительно грида (ближайшая граница колонок), а не по заголовку под
+            // курсором: клик по выступу ручки/левой кромке заголовка B — это граница A|B,
+            // а не B|C (off-by-one). Клик в центре заголовка (не у границы) — драг не
+            // стартует (сортировка/без действия).
+            var x = e.GetPosition(grid).X;
+            var widths = grid.Columns.Select(c => c.ActualWidth).ToArray();
+            const double tolerance = HeaderResizeHotZone / 2.0;
+            var boundaryIndex = ServerMonitorColumnWidthsStore.ResolveDragBoundary(widths, x, tolerance);
+
+            // Диагностика (issue #75, усиленная): какая граница/колонка определена и почему —
+            // под гейтом CM_RAC + CM_ON (выключен по умолчанию), первая попытка на вкладку.
+            if (!_columnDragDiagLogged)
+            {
+                Log.Info(LogCategory.Rac,
+                    $"CM_COLUMNS: клик x={Math.Round(x, 1)}, заголовок #{headerIndex} " +
+                    $"(width={Math.Round(header.ActualWidth, 1)}), допуск=±{tolerance}, " +
+                    $"граница={boundaryIndex} " +
+                    (boundaryIndex < 0
+                        ? "— клик дальше допуска от любой границы: драг не стартует."
+                        : $"— ближайшая граница (правый край колонки #{boundaryIndex} = " +
+                          $"{Math.Round(widths.Take(boundaryIndex + 1).Sum(), 1)}), двигается колонка #{boundaryIndex}."));
+            }
+
+            if (boundaryIndex < 0)
+                return; // не у границы — не трогаем (поведение «палец» в центре заголовка)
+
+            // Штатная ручка ресайза — гарантированный жест границы; при совпадении
+            // координатной и ручечной колонок запускаем драг, при расхождении доверяем
+            // координате (ручка выступает за край, курсор «двойная стрелка» у стыка).
+            var isThumb = FindAncestor<System.Windows.Controls.Primitives.Thumb>(source) is not null;
+            if (isThumb && boundaryIndex != headerIndex && boundaryIndex != headerIndex - 1)
+            {
+                // Координата не подтвердилась ручкой (редкий случай пересоздания заголовков):
+                // для Thumb-клика берём колонку заголовка как раньше — координата ненадёжна.
+                boundaryIndex = headerIndex;
+            }
+
+            if (!_columnDragDiagLogged)
+            {
+                Log.Info(LogCategory.Rac,
+                    $"CM_COLUMNS: старт перетаскивания границы колонки {boundaryIndex} " +
+                    $"(грид {grid.Name}, источник: {(isThumb ? "Thumb" : "зона по координате")}, " +
+                    $"Ctrl: {Keyboard.Modifiers.HasFlag(ModifierKeys.Control)}).");
+                _columnDragDiagLogged = true;
+            }
+
+            StartColumnDrag(grid, header, boundaryIndex, x);
+            e.Handled = true;
+        }
+
+        /// <summary>
+        /// Привязывает к заголовку отслеживание ширины (issue #75): при изменении ширины
+        /// колонки (в т.ч. нашим перетаскиванием) фиксируются фактические ширины вкладки.
+        /// Заголовки пересоздаются при переключении вкладок, поэтому подписка ставится на
+        /// каждый материализованный экземпляр (дедупликация — <see cref="_trackedColumnHeaders"/>).
+        /// Само перетаскивание перехватывается на гриде (<see cref="AttachGridColumnDrag"/>),
+        /// здесь оно не дублируется.
+        /// </summary>
+        private void AttachHeaderTracking(DataGrid grid, string tabKey, System.Windows.Controls.Primitives.DataGridColumnHeader header)
+        {
+            if (!_trackedColumnHeaders.Add(header))
+                return;
+            header.SizeChanged += (_, _) => CaptureColumnWidths(grid, tabKey);
+        }
+
+        /// <summary>
+        /// Начало перетаскивания границы колонки (issue #75): фиксируем стартовые
+        /// фактические ширины всех колонок (для Ctrl-режима нужна вся пара) и «замораживаем»
+        /// гибкие (звёздные) колонки в пиксели: иначе при обычном перетаскивании звёздные
+        /// колонки справа перераспределяли бы ширину на себя («двигает одну-две,
+        /// упираются в третью» — и граница дальше не идёт).
+        /// <para>
+        /// Мышь захватывается ГРИДОМ (а не заголовком): грид стабилен, а заголовки
+        /// пересоздаются при переключении вкладок — захват заголовка мог обрываться.
+        /// Движение и отпускание обрабатываются на гриде (см. <see cref="AttachGridColumnDrag"/>).
+        /// </para>
+        /// </summary>
+        private void StartColumnDrag(DataGrid grid, System.Windows.Controls.Primitives.DataGridColumnHeader header, int columnIndex, double startX)
+        {
+            _resizeStartWidths = grid.Columns.Select(c => c.ActualWidth).ToArray();
+            for (var j = 0; j < grid.Columns.Count; j++)
+            {
+                if (grid.Columns[j].Width.IsStar)
+                    grid.Columns[j].Width = new DataGridLength(grid.Columns[j].ActualWidth);
+            }
+            _resizingGrid = grid;
+            _resizingHeader = header;
+            _resizingColumnIndex = columnIndex;
+            _resizingWithCtrl = Keyboard.Modifiers.HasFlag(ModifierKeys.Control);
+            _resizeTotalDelta = 0;
+            _resizeStartX = startX;
+            _resizingActive = true;
+            // Захват мыши гридом: MouseMove продолжает приходить, даже когда курсор
+            // выходит за пределы заголовка/грида (drag границы за пределы окна не обрывается).
+            // Перед захватом форсированно сбрасываем возможный захват штатного механизма
+            // DataGrid (Thumb заголовка мог успеть захватить мышь) — иначе наш грид-захват
+            // не вступит в силу и ширины продолжит перезаписывать штатный ресайз (issue #75).
+            grid.ReleaseMouseCapture();
+            grid.CaptureMouse();
+            // Диагностика (issue #75, этап 0): первая попытка перетаскивания логируется под
+            // гейтом CM_RAC + CM_ON (выключен по умолчанию) — проверить, что драг стартует.
+            if (!_columnDragDiagLogged)
+            {
+                Log.Info(LogCategory.Rac,
+                    $"CM_COLUMNS: старт перетаскивания границы колонки {columnIndex} (грид {grid.Name}, Ctrl: {_resizingWithCtrl}).");
+                _columnDragDiagLogged = true;
+            }
+        }
+
+        /// <summary>
+        /// Применяет ширины колонок по правилам «как в 1С» (issue #75): обычное
+        /// перетаскивание — <see cref="ServerMonitorColumnWidthsStore.ApplyDragMoveBlock"/>
+        /// (все колонки справа сдвигаются как блок, ширины не меняются; появляется
+        /// горизонтальная прокрутка), с Ctrl —
+        /// <see cref="ServerMonitorColumnWidthsStore.ApplyDragResizePair"/> (меняются
+        /// только две смежные колонки).
+        /// </summary>
+        private void UpdateColumnDrag(DataGrid grid, double currentX)
+        {
+            if (!_resizingActive || _resizingGrid != grid || _resizingColumnIndex < 0)
+                return;
+            var i = _resizingColumnIndex;
+            var columns = grid.Columns;
+            if (i >= columns.Count)
+                return;
+            _resizeTotalDelta = currentX - _resizeStartX;
+            // Минимальные ширины колонок (заголовок + стрелка сортировки, issue #75):
+            // колонка не сжимается ниже минимума ни в одном режиме.
+            var minWidths = columns.Select(c => c.MinWidth > 0 ? c.MinWidth : ServerMonitorColumnWidthsStore.AbsoluteMinWidth).ToArray();
+            var newWidths = _resizingWithCtrl && i + 1 < columns.Count
+                ? ServerMonitorColumnWidthsStore.ApplyDragResizePair(_resizeStartWidths, i, _resizeTotalDelta, minWidths)
+                : ServerMonitorColumnWidthsStore.ApplyDragMoveBlock(_resizeStartWidths, i, _resizeTotalDelta, minWidths);
+            for (var j = 0; j < columns.Count; j++)
+                columns[j].Width = new DataGridLength(newWidths[j]);
+        }
+
+        private void FinishColumnDrag(DataGrid grid, string tabKey)
+        {
+            if (!_resizingActive || _resizingGrid != grid)
+                return;
+            // Фиксируем фактические ширины вкладки — при закрытии окна они сохранятся
+            // в настройки (переживают закрытие программы).
+            CaptureColumnWidths(grid, tabKey);
+            // Диагностика (issue #75, этап 0): итоговые фактические ширины вкладки после
+            // перетаскивания — под гейтом CM_RAC + CM_ON (выключен по умолчанию).
+            Log.Info(LogCategory.Rac,
+                $"CM_COLUMNS: итоговые ширины вкладки {tabKey}: " +
+                string.Join(", ", grid.Columns.Select(c => Math.Round(c.ActualWidth, 0))) + ".");
+            _resizingGrid = null;
+            _resizingHeader = null;
+            _resizingColumnIndex = -1;
+            _resizeStartWidths = Array.Empty<double>();
+            _resizeTotalDelta = 0;
+            _resizingActive = false;
+        }
+
+        /// <summary>
+        /// Фиксирует фактические ширины колонок грида по ключу вкладки (issue #75).
+        /// Гибкие колонки (*/Auto) записываются нулём — «не сохранять»: восстановление
+        /// оставит такой колонке дефолтную (звёздную) ширину из разметки, и она
+        /// продолжит занимать свободное место окна.
+        /// </summary>
+        private void CaptureColumnWidths(DataGrid grid, string tabKey)
+        {
+            _columnWidths[tabKey] = grid.Columns
+                .Select(c => c.Width.IsStar || c.Width.IsAuto ? 0.0 : c.ActualWidth)
+                .ToArray();
+        }
+
+        /// <summary>Фиксирует фактические ширины всех четырёх вкладок перед сохранением (issue #75).</summary>
+        private void CaptureAllColumnWidths()
+        {
+            CaptureColumnWidths(SessionsGrid, ServerMonitorColumnWidthsStore.SessionsKey);
+            CaptureColumnWidths(ConnectionsGrid, ServerMonitorColumnWidthsStore.ConnectionsKey);
+            CaptureColumnWidths(LocksGrid, ServerMonitorColumnWidthsStore.LocksKey);
+            CaptureColumnWidths(ProcessesGrid, ServerMonitorColumnWidthsStore.ProcessesKey);
+        }
+
+        /// <summary>
+        /// Ищет в визуальном дереве элемент заданного типа (для доступа к контейнерам
+        /// заголовков DataGrid, issue #75).
+        /// </summary>
+        private static T? FindVisualChild<T>(DependencyObject parent) where T : DependencyObject
+        {
+            for (var i = 0; i < VisualTreeHelper.GetChildrenCount(parent); i++)
+            {
+                var child = VisualTreeHelper.GetChild(parent, i);
+                if (child is T typed)
+                    return typed;
+                var result = FindVisualChild<T>(child);
+                if (result is not null)
+                    return result;
+            }
+            return null;
+        }
+
+        /// <summary>
+        /// Ищет предка заданного типа в визуальном дереве (включая сам узел): по источнику
+        /// события клика поднимается до <see cref="System.Windows.Controls.Primitives.DataGridColumnHeader"/>
+        /// (клик может прийти в Thumb «ручки» PART_RightHeaderGripper или внутренний элемент
+        /// шаблона заголовка). Та же схема, что в MainWindow (issue #75, 1.0.1.4).
+        /// </summary>
+        private static T? FindAncestor<T>(DependencyObject? current) where T : DependencyObject
+        {
+            while (current is not null)
+            {
+                if (current is T typed)
+                    return typed;
+                current = VisualTreeHelper.GetParent(current);
+            }
+            return null;
         }
 
         /// <summary>
@@ -201,10 +821,31 @@ namespace Workspace1C
         /// </summary>
         private async void OnAddInfobase_Click(object sender, RoutedEventArgs e)
         {
-            var dialog = new RacInfobaseCreateWindow() { Owner = this };
-            if (dialog.ShowDialog() != true || dialog.Result is not { } request)
-                return;
-            await _vm.CreateInfobaseAsync(request);
+            // v100120: async void — исключение не должно уходить в глобальный обработчик
+            // без контекста операции (аудит async void, шаблон RelayCommand.Execute).
+            try
+            {
+                var dialog = new RacInfobaseCreateWindow() { Owner = this };
+                if (dialog.ShowDialog() != true || dialog.Result is not { } request)
+                    return;
+                // issue #197: список баз приложения — источник учётных данных администратора
+                // ИБ для достоверного чтения привязки защищённых баз кластера (иначе rac
+                // «infobase info» без кредов привязку не отдаёт — проверка дубликата пропускает).
+                System.Collections.Generic.IEnumerable<Infobase>? bases = null;
+                try
+                {
+                    bases = AppServices.GetRequiredService<IInfobaseRepository>().Load();
+                }
+                catch
+                {
+                    // Список баз недоступен — привязки читаются без кредов администратора ИБ.
+                }
+                await _vm.CreateInfobaseAsync(request, bases);
+            }
+            catch (Exception ex)
+            {
+                try { AppServices.TryGetService<Services.IAppLogger>()?.Error("Ошибка создания базы кластера", ex); } catch { /* лог не роняет обработчик */ }
+            }
         }
 
         /// <summary>
@@ -213,24 +854,33 @@ namespace Workspace1C
         /// </summary>
         private async void OnEditInfobase_Click(object sender, RoutedEventArgs e)
         {
-            if (_vm.SelectedInfobase is not { } row || row.InfobaseId == Guid.Empty)
-                return;
-            // Полный диалог свойств (issue #3, 7OH 17.10): «infobase info» с учётными
-            // данными администратора ИБ из списка баз приложения либо введёнными вручную.
-            System.Collections.Generic.IEnumerable<Infobase>? bases = null;
+            // v100120: async void — исключение не должно уходить в глобальный обработчик
+            // без контекста операции (аудит async void, шаблон RelayCommand.Execute).
             try
             {
-                bases = AppServices.GetRequiredService<IInfobaseRepository>().Load();
+                if (_vm.SelectedInfobase is not { } row || row.InfobaseId == Guid.Empty)
+                    return;
+                // Полный диалог свойств (issue #3, 7OH 17.10): «infobase info» с учётными
+                // данными администратора ИБ из списка баз приложения либо введёнными вручную.
+                System.Collections.Generic.IEnumerable<Infobase>? bases = null;
+                try
+                {
+                    bases = AppServices.GetRequiredService<IInfobaseRepository>().Load();
+                }
+                catch
+                {
+                    // Список баз недоступен — учётные данные пользователь введёт сам.
+                }
+                var propertiesVm = _vm.CreateInfobasePropertiesViewModel(SummaryFromRow(row), bases);
+                var dialog = new RacInfobasePropertiesWindow(propertiesVm) { Owner = this };
+                if (dialog.ShowDialog() != true || dialog.Result is not { } update)
+                    return;
+                await _vm.UpdateSelectedInfobaseAsync(update);
             }
-            catch
+            catch (Exception ex)
             {
-                // Список баз недоступен — учётные данные пользователь введёт сам.
+                try { AppServices.TryGetService<Services.IAppLogger>()?.Error("Ошибка изменения базы кластера", ex); } catch { /* лог не роняет обработчик */ }
             }
-            var propertiesVm = _vm.CreateInfobasePropertiesViewModel(SummaryFromRow(row), bases);
-            var dialog = new RacInfobasePropertiesWindow(propertiesVm) { Owner = this };
-            if (dialog.ShowDialog() != true || dialog.Result is not { } update)
-                return;
-            await _vm.UpdateSelectedInfobaseAsync(update);
         }
 
         /// <summary>Строит «infobase summary» из строки списка для предзаполнения диалога правки.</summary>
@@ -259,16 +909,26 @@ namespace Workspace1C
         /// </summary>
         private async void OnDeleteInfobase_Click(object sender, RoutedEventArgs e)
         {
-            if (_vm.SelectedInfobase is not { } row)
-                return;
-            var dialog = new RacInfobaseDropWindow(
-                row.Name, ServerMonitorViewModel.CanDropDatabaseOnServer(row), row.Dbms, row.DbServer)
+            // v100120: async void — исключение не должно уходить в глобальный обработчик
+            // без контекста операции (аудит async void, шаблон RelayCommand.Execute).
+            try
             {
-                Owner = this
-            };
-            if (dialog.ShowDialog() != true)
+                if (_vm.SelectedInfobase is not { } row)
+                    return;
+                var dialog = new RacInfobaseDropWindow(
+                    row.Name, ServerMonitorViewModel.CanDropDatabaseOnServer(row), row.Dbms, row.DbServer)
+                {
+                    Owner = this
+                };
+                if (dialog.ShowDialog() != true)
+                    return;
+                await _vm.DropSelectedInfobaseAsync(dialog.DropDatabase);
+            }
+            catch (Exception ex)
+            {
+                try { AppServices.TryGetService<Services.IAppLogger>()?.Error("Ошибка удаления базы кластера", ex); } catch { /* лог не роняет обработчик */ }
                 return;
-            await _vm.DropSelectedInfobaseAsync(dialog.DropDatabase);
+            }
         }
 
         /// <summary>
@@ -290,6 +950,27 @@ namespace Workspace1C
             }
 
             _openClusterImport?.Invoke(server, _vm.SelectedClusterId);
+        }
+
+        /// <summary>
+        /// «Миграция» (issue #41): открывает «Миграцию между кластерами 1С» с текущим
+        /// сервером — выбранный в списке, иначе подключённый, иначе первый из справочника.
+        /// При пустом справочнике — подсказка и выход. Сам перенос выполняет делегат
+        /// MainViewModel (логика добавления баз/групп — там, окно к репозиторию не ходит).
+        /// </summary>
+        private void OnMigrate_Click(object sender, RoutedEventArgs e)
+        {
+            var server = _vm.SelectedServer ?? _vm.ConnectedServer ?? _vm.Servers.FirstOrDefault();
+            if (server is null)
+            {
+                MessageBox.Show(
+                    LocalizationManager.T("ClusterImport.ServersEmpty"),
+                    LocalizationManager.T("ServerMonitor.Title"),
+                    MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+
+            _openClusterMigration?.Invoke(server, _vm.SelectedClusterId);
         }
 
         // ===================== Справочник «Сервера управления» (issue #3) =====================
@@ -446,7 +1127,9 @@ namespace Workspace1C
                         Header = ServiceTrayMenuBuilder.EscapeMenuText(item.Text),
                         Style = TryFindResource("ModernMenuItem") as Style,
                     };
-                    settings.Icon = MenuIconText("⚙", "#6B7280");
+                    // Аудит UI P0-5: цвет из темы, не жёсткий #6B7280.
+                    // P1a: шестерёнка — векторная иконка активного набора, не текстовый глиф.
+                    settings.Icon = MenuIconGlyph("IconSettings", "@TextSecondaryBrush");
                     settings.Click += (_, _) => ShowServicesSettings();
                     return settings;
                 }
@@ -476,10 +1159,10 @@ namespace Workspace1C
                         Style = TryFindResource("ModernMenuItem") as Style,
                     };
                     // Группа — «микс» папка + кружок статуса (замечание 7OH 19.10),
-                    // как в трее и в контекстном меню служб главного окна; «Все сервисы» — ☰.
+                    // как в трее и в контекстном меню служб главного окна; «Все сервисы» — меню.
                     submenu.Icon = item.Kind == ServiceMenuItemKind.GroupSubmenu
                         ? MenuGroupIcon(item.StatusColorHex)
-                        : MenuIconText("☰", "#7C3AED");
+                        : MenuIconGlyph("IconMenu", "@PurpleAccentBrush");
                     foreach (var child in item.Children)
                         submenu.Items.Add(ToWpfServiceMenuItem(child));
                     return submenu;
@@ -518,7 +1201,23 @@ namespace Workspace1C
         private static TextBlock MenuIconText(string text, string colorHex) => new()
         {
             Text = text,
-            Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString(colorHex)),
+            // Аудит UI P0-5: поддерживаются и HEX, и «@»-ключи кистей темы.
+            Foreground = Themes.WpfBrushes.FromSpec(colorHex),
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+
+        /// <summary>
+        /// Векторная иконка пункта меню по ключу <c>Icon*</c> (P1a): геометрия активного
+        /// набора иконок, цвет — HEX или «@»-ключ кисти темы.
+        /// </summary>
+        private static FrameworkElement MenuIconGlyph(string iconKey, string colorHex) => new Path
+        {
+            Data = Converters.IconKeyToGeometryConverter.ResolveGeometry(iconKey),
+            Fill = Themes.WpfBrushes.FromSpec(colorHex),
+            Width = 16,
+            Height = 16,
+            Stretch = Stretch.Uniform,
             HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Center
         };
@@ -534,7 +1233,7 @@ namespace Workspace1C
         };
 
         /// <summary>
-        /// Иконка группы служб в пункте меню — «микс» (замечание 7OH 19.10): папка 📦 +
+        /// Иконка группы служб в пункте меню — «микс» (замечание 7OH 19.10): папка +
         /// кружок статуса группы справа-снизу (цвет StatusColorHex — зелёный/жёлтый/серый),
         /// как в трее и в контекстном меню служб главного окна. При отсутствии статуса
         /// (кэш пуст, локальная машина) — обычная папка без кружка.
@@ -542,14 +1241,7 @@ namespace Workspace1C
         private static FrameworkElement MenuGroupIcon(string statusColorHex)
         {
             var grid = new Grid { Width = 16, Height = 16 };
-            grid.Children.Add(new TextBlock
-            {
-                Text = "📦",
-                FontSize = 13,
-                Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#7C3AED")),
-                HorizontalAlignment = HorizontalAlignment.Center,
-                VerticalAlignment = VerticalAlignment.Center
-            });
+            grid.Children.Add(MenuIconGlyph("IconPackage", "@PurpleAccentBrush"));
             if (!string.IsNullOrWhiteSpace(statusColorHex))
             {
                 grid.Children.Add(new Border
@@ -598,6 +1290,10 @@ namespace Workspace1C
             if (names.Count == 0)
                 return;
 
+            // issue #200: индикатор в трее на всю операцию (для группы — один раз на пакет).
+            var activity = AppServices.TryGetService<Services.TrayServiceActivityIcon>();
+            activity?.Begin();
+
             Task.Run(() =>
             {
                 foreach (var name in names)
@@ -628,6 +1324,8 @@ namespace Workspace1C
                 // Статусы изменились — сбрасываем кэш и опрашиваем заново в фоне.
                 AppServices.TryGetService<ServiceStatusCache>()?.Invalidate();
                 RefreshServicesStatusesInBackground();
+                // issue #200: гарантированный возврат обычной иконки (успех или ошибка).
+                activity?.End();
             }, TaskScheduler.Default);
         }
     }

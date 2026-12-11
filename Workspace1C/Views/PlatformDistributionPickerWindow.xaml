@@ -9,7 +9,7 @@
         Width="640" Height="420" MinWidth="540" MinHeight="320"
         WindowStartupLocation="CenterOwner"
         ResizeMode="CanResizeWithGrip"
-        FontFamily="Segoe UI" FontSize="13"
+        FontSize="13"
         ShowInTaskbar="False"
         Background="{DynamicResource ContentBackgroundBrush}">
 
@@ -28,7 +28,7 @@
 
         <!-- Заголовок + пояснение: выбирается файл дистрибутива для текущей ОС (issue #334). -->
         <StackPanel Grid.Row="0" Margin="0,0,0,10">
-            <TextBlock FontSize="14" FontWeight="SemiBold" Text="{loc:Loc PlatformUpdate.DistributionPicker.Title}"/>
+            <TextBlock FontSize="15" FontWeight="SemiBold" Text="{loc:Loc PlatformUpdate.DistributionPicker.Title}"/>
             <TextBlock FontSize="12" Margin="0,4,0,0" TextWrapping="Wrap"
                        Foreground="{DynamicResource TextSecondaryBrush}"
                        Text="{loc:Loc PlatformUpdate.DistributionPicker.Description}"/>
@@ -57,7 +57,7 @@
                         <StackPanel Orientation="Horizontal">
                             <TextBlock Text="{Binding DisplayName}" VerticalAlignment="Center"/>
                             <TextBlock Margin="10,0,0,0" FontSize="11" VerticalAlignment="Center"
-                                       Foreground="#16A34A">
+                                       Foreground="{DynamicResource SuccessBrush}">
                                 <TextBlock.Style>
                                     <Style TargetType="TextBlock">
                                         <Setter Property="Visibility" Value="Collapsed"/>
@@ -76,12 +76,15 @@
             </ListBox>
         </Border>
 
-        <!-- Кнопки -->
+        <!-- Кнопки — единый контракт (issue #26): «Выбрать» — акцентная ModernButton,
+             «Отмена» — вторичная SecondaryButton. Порядок кнопок приведён к конвенции
+             проекта (issue #98): главная/подтверждающая кнопка — слева, «Отмена» —
+             справа (последней), как во всех остальных окнах. -->
         <StackPanel Grid.Row="2" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,12,0,0">
-            <Button Content="{loc:Loc Common.Cancel}" Style="{StaticResource ModernButton}"
-                    IsCancel="True" Padding="14,6" Margin="0,0,8,0"/>
-            <Button Content="{loc:Loc PlatformUpdate.DistributionPicker.Choose}" Style="{StaticResource ModernButton}"
-                    Background="#16A34A" Padding="14,6" Click="OnChoose_Click"/>
+            <Button Content="{loc:Loc PlatformUpdate.DistributionPicker.Choose}" Style="{StaticResource PrimaryButton}"
+                    IsDefault="True" Padding="14,6" Margin="0,0,8,0" Click="OnChoose_Click"/>
+            <Button Content="{loc:Loc Common.Cancel}" Style="{StaticResource SecondaryButton}"
+                    IsCancel="True" Padding="14,6"/>
         </StackPanel>
     </Grid>
 </Window>

@@ -75,13 +75,23 @@ namespace Workspace1C
                 // темы: тумблер «Светлая/Тёмная» не меняет FullTheme, и без этого выбора
                 // вариант терялся при перезапуске (в т.ч. после автообновления). Вариант
                 // задаётся до ApplyScheme — тот выбирает палитру по CurrentTheme.
-                if (Themes.ThemeFeatureMap.ResolveDarkVariant(settings.Theme) is bool darkVariant)
+                // Issue #184: при включённом следовании за режимом ОС окно входа тоже
+                // берёт текущий режим ОС, чтобы не мигать сохранённой темой до старта
+                // главного окна; сохранённый выбор — фолбэк.
+                if (StartupThemeResolver.ResolveStartupDarkVariant(settings) is bool darkVariant)
                     Themes.ThemeManager.ApplyTheme(darkVariant);
-                Themes.ThemeManager.ApplyScheme(mergedScheme);
+                // Оптимизация старта (аудит производительности): ApplyFullTheme/ApplyTheme
+                // уже наложили палитру — идентичную схему повторно не накладываем
+                // (иначе все DynamicResource-потребители перерисовывались дважды).
+                if (!Themes.ThemeManager.CurrentScheme.SamePaletteAs(mergedScheme))
+                    Themes.ThemeManager.ApplyScheme(mergedScheme);
             }
-            catch
+            catch (Exception ex)
             {
-                // Тема не должна блокировать вход: без неё используется тема по умолчанию.
+                // Тема не должна блокировать вход: без неё используется тема по умолчанию,
+                // но причина фиксируется в журнале (диагностика темы при входе).
+                try { AppServices.GetRequiredService<IAppLogger>().Warn($"LoginWindow: не удалось применить тему при старте: {ex.Message}"); }
+                catch { /* журнал недоступен — не блокируем вход */ }
             }
         }
 
@@ -95,7 +105,48 @@ namespace Workspace1C
             if (ProfilesList.Items.Count > 0)
                 ProfilesList.SelectedIndex = 0;
 
+            // Одна учётная запись (issue #164): окно показывается только ради пароля,
+            // список выбора из одной строки не нужен — скрываем его и поясняем, что
+            // требуется пароль именно этой записи.
+            if (profileService.Profiles.Count <= 1)
+            {
+                ProfilesList.Visibility = Visibility.Collapsed;
+                HintLabel.Text = LocalizationManager.T("Auth.EnterPasswordHint");
+                // Issue #164 (1.0.1.121): скрытого элемента недостаточно — строка Auto
+                // схлопывается сама, но обнуление высоты гарантирует, что над полем
+                // пароля не останется пустого места даже при перерасчёте раскладки.
+                ProfilesListRow.Height = new GridLength(0);
+            }
+
+            // Issue #164 (1.0.1.121): высота окна — по содержимому, верхняя граница
+            // берётся из общей политики размеров и клампится по рабочей области.
+            ApplyWorkAreaLimits();
+
             Loaded += (_, _) => ApplySelectionState();
+        }
+
+        /// <summary>
+        /// Issue #164 (1.0.1.121): окно входа растягивается по содержимому
+        /// (<c>SizeToContent="Height"</c>), поэтому <c>MinHeight</c>/<c>MaxHeight</c>
+        /// берутся из профиля <see cref="DialogWorkAreaPolicy.Login"/> и клампятся по
+        /// рабочей области монитора: длинный список профилей не растянет окно на весь
+        /// экран (прокрутка остаётся внутри списка).
+        /// </summary>
+        private void ApplyWorkAreaLimits()
+        {
+            try
+            {
+                var size = DialogWorkAreaPolicy.Recommend(
+                    DialogWorkAreaPolicy.Login,
+                    SystemParameters.WorkArea.Height);
+                MinHeight = size.MinHeight;
+                MaxHeight = size.MaxHeight;
+            }
+            catch
+            {
+                // Геометрия — вспомогательная возможность: окно откроется с размерами
+                // из XAML (MinHeight 220, без верхней границы) и не заблокирует вход.
+            }
         }
 
         private UserProfile? SelectedProfile => ProfilesList.SelectedItem as UserProfile;
@@ -106,12 +157,33 @@ namespace Workspace1C
             ApplySelectionState();
         }
 
-        /// <summary>Показывает поле пароля только для защищённого выбранного профиля.</summary>
+        /// <summary>
+        /// Показывает поле пароля только для защищённого выбранного профиля и обновляет
+        /// подпись «Пароль учётной записи <Имя>» (имя — жирным, issue #164).
+        /// </summary>
         private void ApplySelectionState()
         {
             var profile = SelectedProfile;
             var hasPassword = profile?.HasPassword == true;
             PasswordPanel.Visibility = hasPassword ? Visibility.Visible : Visibility.Collapsed;
+
+            // Формат локализации содержит подстановку {0}; имя выносим в отдельный Run
+            // с полужирным начертанием, остальной текст формата остаётся обычным.
+            var format = LocalizationManager.T("Auth.PasswordForAccountFormat");
+            var placeholder = format.IndexOf("{0}", StringComparison.Ordinal);
+            if (placeholder < 0)
+            {
+                PasswordLabelPrefix.Text = format;
+                PasswordLabelAccount.Text = string.Empty;
+                PasswordLabelSuffix.Text = string.Empty;
+            }
+            else
+            {
+                PasswordLabelPrefix.Text = format.Substring(0, placeholder);
+                PasswordLabelAccount.Text = profile?.Name ?? string.Empty;
+                PasswordLabelSuffix.Text = format.Substring(placeholder + 3);
+            }
+
             if (hasPassword)
                 PasswordInput.Focus();
         }

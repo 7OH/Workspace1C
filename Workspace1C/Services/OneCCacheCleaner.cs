@@ -3,6 +3,9 @@ using System.Linq;
 using System.Text;
 using System.Text.RegularExpressions;
 using Workspace1C.Models;
+#if WINDOWS
+using Microsoft.Win32;
+#endif
 
 namespace Workspace1C.Services;
 
@@ -34,6 +37,55 @@ public enum OneCCacheKind
 /// </summary>
 public static class OneCCacheCleaner
 {
+    // Дополнительные корни кеша из настроек пользователя (issue #109): каталоги, где 1С
+    // хранит кеш в нестандартном расположении (перенос копированием, junction на уровне
+    // родителя «1C» и т.п.). Применяются дополнительно к штатным корням платформы;
+    // заполнение — Settings.SetAdditionalCacheRoots → OneCCacheCleaner.SetAdditionalRoots.
+    private static readonly object s_additionalRootsLock = new();
+    private static List<string> s_additionalRoots = new();
+
+    /// <summary>
+    /// Задаёт дополнительные корни кеша 1С (issue #109). Вызывается при старте приложения
+    /// и после изменения настроек. Пустые/нулевые значения игнорируются, дубликаты
+    /// (без учёта регистра) убираются. Null сбрасывает список.
+    /// </summary>
+    public static void SetAdditionalRoots(IEnumerable<string?>? roots)
+    {
+        var normalized = (roots ?? Enumerable.Empty<string?>())
+            .Where(r => !string.IsNullOrWhiteSpace(r))
+            .Select(r => r!.Trim())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        lock (s_additionalRootsLock)
+        {
+            s_additionalRoots = normalized;
+        }
+    }
+
+    /// <summary>Снимок дополнительных корней (для тестов и диагностики).</summary>
+    internal static IReadOnlyList<string> GetAdditionalRootsSnapshot()
+    {
+        lock (s_additionalRootsLock)
+        {
+            return s_additionalRoots.ToList();
+        }
+    }
+
+    /// <summary>
+    /// Возвращает все реально существующие каталоги кеша указанной базы (issue #110):
+    /// публичная обёртка над перечислением кеша для команд «Открыть папку кеша».
+    /// Пути дедуплицированы и отсортированы.
+    /// </summary>
+    public static IReadOnlyList<string> GetCacheDirectories(Infobase infobase, OneCCacheKind kind)
+    {
+        if (infobase is null || kind == OneCCacheKind.None)
+            return Array.Empty<string>();
+        return EnumerateCacheDirectories(infobase, kind)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderBy(p => p, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+    }
+
     /// <summary>
     /// Очищает программный и пользовательский кеш 1С для указанной информационной базы.
     /// </summary>
@@ -347,7 +399,15 @@ public static class OneCCacheCleaner
 
         var db = SanitizeDirPart(conn.DatabaseName);
         if (string.IsNullOrWhiteSpace(db))
-            yield break;
+        {
+            // Issue #109а: у клиент-серверной базы может быть пустое имя БД (строка
+            // соединения без Ref=). Раньше имя каталога вообще не строилось и кэш
+            // такой базы не находился; платформа в этом случае называет каталог по
+            // имени базы из списка — пробуем его как запасной вариант.
+            db = SanitizeDirPart(infobase.Name);
+            if (string.IsNullOrWhiteSpace(db))
+                yield break;
+        }
 
         var server = SanitizeDirPart(conn.Server);
         if (!string.IsNullOrWhiteSpace(server))
@@ -674,6 +734,111 @@ public static class OneCCacheCleaner
     }
 
     /// <summary>
+    /// Вычисляет честный общий объём кэша указанного типа (issue #109а): сумму ВСЕХ
+    /// каталогов в корнях кэша — включая каталоги, не сопоставленные ни одной базе
+    /// (нестандартные имена, «осиротевший» кэш, кэши версий), и служебные файлы платформы.
+    /// <para>
+    /// Используется для строк «общий объём» в окне очистки кэша: прежний расчёт
+    /// <see cref="GetSize(OneCCacheKind, IEnumerable{Infobase})"/> суммировал только
+    /// каталоги, найденные по именам текущих баз, из-за чего окно показывало «15 МБ»
+    /// при фактических 15 ГБ. Размер по базам считается отдельно (см. перегрузки
+    /// <see cref="GetSize"/>).
+    /// </para>
+    /// Корни дедуплицируются канонизацией путей: junction/symlink-дубликаты корней
+    /// (в т. ч. перенесённый на другой диск кэш, issue #109б) считаются один раз.
+    /// </summary>
+    /// <param name="kind">Тип кеша (программный и/или пользовательский).</param>
+    /// <returns>Суммарный размер в байтах.</returns>
+    public static long GetRootTotalSize(OneCCacheKind kind)
+    {
+        if (kind == OneCCacheKind.None)
+            return 0;
+
+        long total = 0;
+        var seenRoots = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var rootsToScan = new List<string>();
+        foreach (var root in GetCacheRoots(kind))
+        {
+            if (string.IsNullOrWhiteSpace(root))
+                continue;
+
+            string trimmed;
+            try { trimmed = root.Trim(); }
+            catch { continue; }
+
+            // Проверка существования не должна ронять расчёт объёма: недоступный
+            // сетевой диск или «битая» ссылка просто не участвуют в итоге.
+            if (!SafeDirectoryExists(trimmed))
+                continue;
+
+            // Два корня, ведущие в один каталог (например, junction и его цель),
+            // дают один и тот же канонический путь — считаем только первый.
+            if (!seenRoots.Add(ResolveCanonicalPath(trimmed)))
+                continue;
+
+            rootsToScan.Add(trimmed);
+        }
+
+        if (rootsToScan.Count == 0)
+        {
+            Log.Info(LogCategory.Cache, $"CACHE root total kind={kind}: корней для сканирования нет");
+            return 0;
+        }
+
+        // Issue #109 (v1.0.1.55): корни сканируются параллельно — при перенесённом
+        // на другой диск кэше полный обход одного корня может занимать минуты, и
+        // последовательный обход нескольких корней растягивал расчёт ещё сильнее.
+        // Свежее множество visited на корень: рекурсия внутри корня защищена своим
+        // набором (циклы через ссылки внутри цели перенесённого кэша).
+        var rootTotals = new long[rootsToScan.Count];
+        if (rootsToScan.Count == 1)
+        {
+            rootTotals[0] = GetDirectorySize(rootsToScan[0], new HashSet<string>(StringComparer.OrdinalIgnoreCase));
+        }
+        else
+        {
+            var options = new ParallelOptions
+            {
+                // Узкое место — диск, а не CPU: больше четырёх корней одновременно
+                // не ускоряет обход и лишь увеличивает нагрузку на накопитель.
+                MaxDegreeOfParallelism = Math.Min(rootsToScan.Count, 4)
+            };
+            Parallel.For(0, rootsToScan.Count, options, i =>
+                rootTotals[i] = GetDirectorySize(rootsToScan[i], new HashSet<string>(StringComparer.OrdinalIgnoreCase)));
+        }
+
+        // Issue #109: диагностика CM_CACHE — по diagnostics-ZIP видно, какие корни
+        // сканировались и сколько байт дал каждый (в т. ч. серверный кэш из реестра).
+        for (var i = 0; i < rootsToScan.Count; i++)
+        {
+            total += rootTotals[i];
+            Log.Info(LogCategory.Cache,
+                $"CACHE root total kind={kind}: корень «{rootsToScan[i]}» = {rootTotals[i]} байт");
+        }
+
+        Log.Info(LogCategory.Cache,
+            $"CACHE root total kind={kind}: корней={rootsToScan.Count}, всего={total} байт");
+
+        return total;
+    }
+
+    /// <summary>
+    /// Проверяет существование каталога, не выпуская наружу исключения файловой системы
+    /// (недоступный сетевой диск, «битая» ссылка, удалённый на лету каталог).
+    /// </summary>
+    private static bool SafeDirectoryExists(string path)
+    {
+        try
+        {
+            return Directory.Exists(path);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
     /// Вычисляет суммарный размер кеша указанного типа (программного и/или пользовательского)
     /// по каталогам, принадлежащим текущим информационным базам. Служебные файлы платформы
     /// в корнях кеша (helpsynt.dat, логи и т. п.) не учитываются.
@@ -715,7 +880,14 @@ public static class OneCCacheCleaner
             return 0;
 
         long total = 0;
-        foreach (var dir in EnumerateCacheDirectories(infobase, kind).Distinct())
+        var dirs = EnumerateCacheDirectories(infobase, kind).Distinct().ToList();
+        // Диагностика «нулей» (issue #109): при включённой категории CM_CACHE журнал
+        // показывает, какие корни проверялись и сколько каталогов кеша найдено —
+        // чтобы по diagnostics-ZIP сразу было видно, где искали и почему 0.
+        Log.Info(LogCategory.Cache,
+            $"CACHE size «{infobase.Name}» kind={kind}: найдено каталогов={dirs.Count}, " +
+            $"корни=[{string.Join("; ", GetCacheRoots(kind))}]");
+        foreach (var dir in dirs)
             total += GetDirectorySize(dir);
 
         return total;
@@ -725,7 +897,9 @@ public static class OneCCacheCleaner
     /// Перечисляет реально существующие каталоги кеша указанной информационной базы
     /// для заданного типа кеша. Имена каталогов берутся из карты IdConnStrMap (GUID
     /// платформы), клиент-серверных имён Srvr__…__Ref__…__, а также ID и имени базы.
-    /// Каталоги ищутся и непосредственно в корне кеша, и в подкаталогах версий.
+    /// Каталоги ищутся и непосредственно в корне кеша, и в подкаталогах версий
+    /// (1cv8\<версия>\<имя>) — включая вложенные каталоги версий глубже одного уровня
+    /// (issue #109а: обход поддерева версий рекурсивно).
     /// </summary>
     private static IEnumerable<string> EnumerateCacheDirectories(Infobase infobase, OneCCacheKind kind)
     {
@@ -738,29 +912,55 @@ public static class OneCCacheCleaner
             if (!Directory.Exists(root))
                 continue;
 
-            // Прямые каталоги кеша в корне.
+            foreach (var dir in EnumerateCacheDirsUnder(root, names, CacheDirScanDepth))
+                yield return dir;
+        }
+    }
+
+    /// <summary>
+    /// Глубина рекурсивного обхода поддерева версий при поиске каталогов кеша
+    /// (1cv8\<версия>\<имя>; вложенные версии 1cv8\<версия>\<версия-подкаталог>\<имя>
+    /// и глубже — issue #109а). Ограничение защищает от бесконечной рекурсии по циклам
+    /// ссылок: реальная раскладка кеша 1С не превышает трёх-четырёх уровней.
+    /// </summary>
+    private const int CacheDirScanDepth = 4;
+
+    /// <summary>
+    /// Обход поддерева кеша под <paramref name="root"/>: прямые каталоги с именами из
+    /// <paramref name="names"/> считаются каталогами кеша, каталоги версий (имя — версия
+    /// платформы) обходятся рекурсивно, остальное игнорируется. Внутренняя раскладка
+    /// srvinfo серверного агента намеренно не «угадывается»: серверные корни
+    /// добавляются в <see cref="GetCacheRoots"/>, а поиск идёт по уже известным именам
+    /// каталогов кеша (Srvr__…__Ref__…__, GUID, имя базы) — issue #109.
+    /// </summary>
+    private static IEnumerable<string> EnumerateCacheDirsUnder(string root, List<string> names, int depth)
+    {
+        string[] subDirs;
+        try { subDirs = Directory.GetDirectories(root); }
+        catch { yield break; }
+
+        foreach (var sub in subDirs)
+        {
+            var name = Path.GetFileName(sub);
+
+            // Сначала проверяем совпадение с именами каталогов кеша: GUID-имена каталогов
+            // баз состоят только из цифр и дефисов и формально подходят под правило
+            // IsVersionDirName — проверка версии до совпадения имён сделала бы каталоги
+            // баз в корне ненайденными (регресс старого теста issue #109/#110).
             foreach (var n in names)
             {
-                var direct = Path.Combine(root, n);
-                if (Directory.Exists(direct))
-                    yield return direct;
+                if (string.Equals(name, n, StringComparison.OrdinalIgnoreCase))
+                    yield return sub;
             }
 
-            // Каталоги кеша в подкаталогах версий (1cv8\<версия>\<имя>).
-            string[] versionDirs;
-            try { versionDirs = Directory.GetDirectories(root); }
-            catch { continue; }
+            if (!IsVersionDirName(name))
+                continue;
 
-            foreach (var versionDir in versionDirs)
+            // Каталог версии: внутри него лежат кеши баз (и, возможно, вложенные версии).
+            if (depth > 0)
             {
-                if (!IsVersionDirName(Path.GetFileName(versionDir)))
-                    continue;
-                foreach (var n in names)
-                {
-                    var cacheDir = Path.Combine(versionDir, n);
-                    if (Directory.Exists(cacheDir))
-                        yield return cacheDir;
-                }
+                foreach (var nested in EnumerateCacheDirsUnder(sub, names, depth - 1))
+                    yield return nested;
             }
         }
     }
@@ -768,21 +968,62 @@ public static class OneCCacheCleaner
     /// <summary>
     /// Рекурсивно вычисляет суммарный размер всех файлов в каталоге (в байтах).
     /// Ошибки доступа к отдельным файлам игнорируются.
+    /// <para>
+    /// Рекурсия выполняется вручную, а не через <c>SearchOption.AllDirectories</c>:
+    /// встроенная рекурсия .NET не заходит в reparse points (junction/symlink), из-за
+    /// чего размер кэша, перенесённого на другой диск ссылкой (issue #109), считался
+    /// нулевым. Здесь ссылки обходятся по их цели; защита от циклов — множество
+    /// уже посещённых полных путей.
+    /// </para>
     /// </summary>
-    private static long GetDirectorySize(string path)
+    /// <remarks>internal (не private): юнит-тесты junction/symlink (issue #109) в Workspace1C.Tests.</remarks>
+    internal static long GetDirectorySize(string path)
+        => GetDirectorySize(path, new HashSet<string>(StringComparer.OrdinalIgnoreCase));
+
+    private static long GetDirectorySize(string path, HashSet<string> visited)
     {
         long total = 0;
         try
         {
-            foreach (var file in Directory.EnumerateFiles(path, "*", SearchOption.AllDirectories))
+            if (!visited.Add(ResolveCanonicalPath(path)))
+                return 0;
+
+            // Issue #109 (v1.0.1.55): EnumerateFiles/EnumerateDirectories DirectoryInfo
+            // возвращают FileInfo/DirectoryInfo с данными, уже собранными при перечислении,
+            // — без повторного обращения к диску на каждый файл, как было с
+            // new FileInfo(path). На больших кэшах (сотни тысяч файлов) это кратно
+            // ускоряет расчёт «честного» общего объёма.
+            var dirInfo = new DirectoryInfo(path);
+
+            // Issue #109: «битая» ссылка (цель удалена/недоступна) не обходится —
+            // иначе каждое обращение к ней даёт исключение на ровном месте.
+            if (IsBrokenDirectoryLink(dirInfo))
+                return 0;
+
+            // Перечисление ведётся через безопасные обёртки: ошибка на отдельной записи
+            // (файл исчез, нет прав, обрыв сетевого диска) не отменяет подсчёт остальных
+            // файлов каталога — на больших кэшах это иначе давало заметно заниженный объём.
+            foreach (var file in EnumerateFilesSafe(dirInfo))
             {
                 try
                 {
-                    total += new FileInfo(file).Length;
+                    total += file.Length;
                 }
                 catch
                 {
                     // Игнорируем недоступные файлы (могут быть заняты запущенной 1С).
+                }
+            }
+
+            foreach (var dir in EnumerateDirectoriesSafe(dirInfo))
+            {
+                try
+                {
+                    total += GetDirectorySize(dir.FullName, visited);
+                }
+                catch
+                {
+                    // Игнорируем недоступные подкаталоги.
                 }
             }
         }
@@ -795,6 +1036,115 @@ public static class OneCCacheCleaner
     }
 
     /// <summary>
+    /// Проверяет, является ли каталог «битой» ссылкой (reparse point с отсутствующей
+    /// или недоступной целью). Для обычных каталогов — false. Ошибки чтения атрибутов
+    /// трактуются как «недоступен» (issue #109).
+    /// </summary>
+    private static bool IsBrokenDirectoryLink(DirectoryInfo dir)
+    {
+        try
+        {
+            if ((dir.Attributes & FileAttributes.ReparsePoint) == 0)
+                return false;
+
+            var target = dir.ResolveLinkTarget(returnFinalTarget: true);
+            return target is null || !SafeDirectoryExists(target.FullName);
+        }
+        catch
+        {
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// Безопасное перечисление файлов каталога: исключения на отдельной записи
+    /// (файл исчез, нет прав) прекращают перечисление этого каталога, но не роняют
+    /// расчёт объёма целиком (issue #109).
+    /// </summary>
+    private static IEnumerable<FileInfo> EnumerateFilesSafe(DirectoryInfo dir)
+    {
+        IEnumerator<FileInfo> enumerator;
+        try { enumerator = dir.EnumerateFiles("*").GetEnumerator(); }
+        catch { yield break; }
+
+        using (enumerator)
+        {
+            while (true)
+            {
+                FileInfo current;
+                try
+                {
+                    if (!enumerator.MoveNext())
+                        yield break;
+                    current = enumerator.Current;
+                }
+                catch
+                {
+                    yield break;
+                }
+
+                yield return current;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Безопасное перечисление подкаталогов (см. <see cref="EnumerateFilesSafe"/>).
+    /// </summary>
+    private static IEnumerable<DirectoryInfo> EnumerateDirectoriesSafe(DirectoryInfo dir)
+    {
+        IEnumerator<DirectoryInfo> enumerator;
+        try { enumerator = dir.EnumerateDirectories("*").GetEnumerator(); }
+        catch { yield break; }
+
+        using (enumerator)
+        {
+            while (true)
+            {
+                DirectoryInfo current;
+                try
+                {
+                    if (!enumerator.MoveNext())
+                        yield break;
+                    current = enumerator.Current;
+                }
+                catch
+                {
+                    yield break;
+                }
+
+                yield return current;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Канонический путь каталога для защиты от циклов при обходе ссылок: для reparse
+    /// points (junction/symlink) возвращается финальная цель ссылки, иначе — сам путь.
+    /// Ссылки могут достигаться по разным путям («real\sub» и «link\sub», где link —
+    /// ссылка на real), и без канонизации цикл не распознаётся (issue #109).
+    /// </summary>
+    private static string ResolveCanonicalPath(string path)
+    {
+        try
+        {
+            var info = new DirectoryInfo(path);
+            if ((info.Attributes & FileAttributes.ReparsePoint) != 0)
+            {
+                var final = info.ResolveLinkTarget(returnFinalTarget: true);
+                if (final is not null && !string.IsNullOrEmpty(final.FullName))
+                    return NormalizePathForCompare(final.FullName);
+            }
+        }
+        catch
+        {
+            // Недоступный каталог — используем путь как есть.
+        }
+
+        return NormalizePathForCompare(path);
+    }
+
+    /// <summary>
     /// Возвращает корневые каталоги, где 1С хранит кеш, с учётом выбранного типа кеша.
     /// </summary>
     /// <param name="forOrphanScan">
@@ -803,7 +1153,9 @@ public static class OneCCacheCleaner
     /// по карте IdConnStrMap (см. <see cref="EnumerateProfileRootOrphans"/>), поэтому
     /// служебные каталоги платформы под очистку не попадают (issue #178).
     /// </param>
-    private static IEnumerable<string> GetCacheRoots(OneCCacheKind kind, bool forOrphanScan = false)
+    /// <remarks>internal (не private): юнит-тесты доп. корней и легаси 1Cv82 (issue #109)
+    /// в Workspace1C.Tests проверяют состав корней.</remarks>
+    internal static IEnumerable<string> GetCacheRoots(OneCCacheKind kind, bool forOrphanScan = false)
     {
         var roots = new List<string>();
 
@@ -860,26 +1212,660 @@ public static class OneCCacheCleaner
         {
             var appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
             if (!string.IsNullOrEmpty(appData))
+            {
                 roots.Add(Path.Combine(appData, "1C", "1cv8"));
+                // Легаси-корень платформы 8.2 (issue #109): часть старых установок
+                // держит кеш в 1Cv82.
+                roots.Add(Path.Combine(appData, "1C", "1Cv82"));
+            }
+        }
+
+        // Легаси-корень платформы 8.2 для программного кеша (issue #109).
+        if (kind.HasFlag(OneCCacheKind.Program))
+        {
+            var localAppDataLegacy = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            if (!string.IsNullOrEmpty(localAppDataLegacy))
+                roots.Add(Path.Combine(localAppDataLegacy, "1C", "1Cv82"));
         }
 #endif
 
+        // Реестровые параметры переноса кэша 1С и переменная среды 1SCACHE (issue #109б,
+        // Windows): кэш, перенесённый на другой диск штатными средствами платформы
+        // (параметры в HKCU/HKLM Software\1C\1Cv8) или через 1SCACHE, раньше не был виден
+        // приложению. Найденные пути — дополнение к AdditionalCacheRoots, не замена;
+        // дубликаты отфильтровываются канонизацией в GetRootTotalSize и Distinct при
+        // перечислении каталогов.
+#if WINDOWS
+        if (kind != OneCCacheKind.None)
+        {
+            foreach (var registryRoot in GetRegistryCacheRoots())
+                roots.Add(registryRoot);
+
+            // Переменная среды 1SCACHE — официально поддерживаемый платформой способ
+            // переноса каталога кэша (значение — полный путь к каталогу кэша).
+            var envCache = Environment.GetEnvironmentVariable("1SCACHE");
+            if (!string.IsNullOrWhiteSpace(envCache))
+                roots.Add(envCache.Trim());
+        }
+#endif
+
+        // Серверный кэш, перенесённый параметрами серверного агента 1С (issue #109):
+        // каталоги из -d/-srvinfo/-cache/--cache/--cache-dir/CachePath службы ragent и
+        // веток Software\1C. На не-Windows платформах провайдер пуст. В поиск «остатков»
+        // (forOrphanScan) серверные корни не добавляются: удалять серверные данные вне
+        // подтверждённой принадлежности базе недопустимо.
+        if (kind != OneCCacheKind.None && !forOrphanScan)
+        {
+            foreach (var serverRoot in GetServerCacheRoots())
+                roots.Add(serverRoot);
+        }
+
+        // Дополнительные корни из настроек пользователя (issue #109): ищем в них кеш
+        // любого типа — пользователь объявил каталог как корень кеша 1С целиком.
+        if (kind != OneCCacheKind.None)
+        {
+            string[] additional;
+            lock (s_additionalRootsLock)
+            {
+                additional = s_additionalRoots.ToArray();
+            }
+            foreach (var root in additional)
+                roots.Add(root);
+        }
+
         return roots;
     }
+
+#if WINDOWS
+    // Кэш реестровых корней на сеанс: реестр читается один раз (issue #109б).
+    private static readonly object s_registryRootsLock = new();
+    private static IReadOnlyList<string>? s_registryRootsCache;
+
+    /// <summary>
+    /// Базовые ветки реестра, в которых 1С хранит параметры расположения кэша.
+    /// Перебираются варианты написания с «cv8» и «Cv8», как в OneCTemplateService.
+    /// </summary>
+    private static readonly string[] RegistryBaseKeys =
+    {
+        @"Software\1C\1cv8",
+        @"Software\1C\1Cv8",
+        @"Software\1C\1cestart"
+    };
+
+    /// <summary>
+    /// Возвращает корни кэша из реестровых параметров переноса 1С (issue #109б, Windows).
+    /// Считываются строковые значения веток HKCU и HKLM Software\1C\1cv8|1Cv8 (включая
+    /// подветки версий 8.3…, Common и 1cestart), имя которых говорит о расположении кэша
+    /// (CacheLocation, CacheDir и т. п.). Все строковые значения веток дампятся в журнал
+    /// CM_CACHE — по diagnostics-ZIP видно, что нашлось и почему путь не распознан.
+    /// Консервативно: значение добавляется как корень, только если это абсолютный путь
+    /// Windows; результат кэшируется на сеанс.
+    /// </summary>
+    /// <remarks>internal (не private): юнит-тесты кэширования на сеанс в Workspace1C.Tests.</remarks>
+    internal static IReadOnlyList<string> GetRegistryCacheRoots()
+    {
+        lock (s_registryRootsLock)
+        {
+            if (s_registryRootsCache is not null)
+                return s_registryRootsCache;
+
+            var found = new List<string>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (var hive in new[] { Registry.CurrentUser, Registry.LocalMachine })
+            foreach (var basePath in RegistryBaseKeys)
+            foreach (var sub in EnumerateRegistrySubKeys(hive, basePath, RegistryScanDepth))
+            {
+                try
+                {
+                    using var key = hive.OpenSubKey(sub);
+                    if (key is null)
+                        continue;
+
+                    foreach (var name in key.GetValueNames())
+                    {
+                        // Значение может быть как одиночной строкой, так и REG_MULTI_SZ
+                        // (несколько строк параметров запуска агента).
+                        var value = GetRegistryValueText(key.GetValue(name));
+                        if (string.IsNullOrWhiteSpace(value))
+                            continue;
+
+                        // Диагностика (issue #109б): дамп строковых значений веток 1С.
+                        Log.Info(LogCategory.Cache, $"CACHE registry: {sub}\\{name} = {value}");
+
+                        // Issue #109: значение может быть путём к каталогу кэша (CacheLocation,
+                        // CachePath, srvinfo) либо строкой параметров запуска серверного
+                        // агента («-d D:\1c\srvinfo», «--cache=D:\cache»).
+                        var dir = TryExtractCachePathFromServerParameters(value);
+                        if (dir is null && (IsCacheLocationValueName(name) || IsServerInfoValueName(name)))
+                            dir = NormalizeRegistryDir(value);
+                        if (dir is null)
+                        {
+                            Log.Info(LogCategory.Cache,
+                                $"CACHE registry: значение «{name}» не похоже на каталог кэша, пропущено: {value}");
+                            continue;
+                        }
+
+                        // Дедупликация: один путь из разных веток/с разным регистром.
+                        if (!seen.Add(NormalizePathForCompare(dir)))
+                            continue;
+
+                        found.Add(dir);
+                        Log.Info(LogCategory.Cache,
+                            $"CACHE registry root добавлен: {dir} (из {sub}\\{name})");
+                    }
+                }
+                catch
+                {
+                    // Ключ недоступен (права, выгрузка на лету) — пропускаем.
+                }
+            }
+
+            s_registryRootsCache = found;
+            return s_registryRootsCache;
+        }
+    }
+
+    /// <summary>
+    /// Глубина обхода подветок реестра: базовая ветка + версии 8.3.x.x / Common / 1cestart
+    /// и их подветки — реестровые параметры переноса кэша лежат не глубже.
+    /// </summary>
+    private const int RegistryScanDepth = 2;
+
+    /// <summary>
+    /// Перечисляет <paramref name="path"/> и его подветки до глубины <paramref name="depth"/>
+    /// (включительно). Отсутствующие/недоступные ветки пропускаются.
+    /// </summary>
+    private static IEnumerable<string> EnumerateRegistrySubKeys(RegistryKey hive, string path, int depth)
+    {
+        // Материализуем список: yield запрещён в блоке try с catch, а ветка реестра
+        // может исчезнуть/быть недоступна в любой момент — ошибки пропускаются.
+        var results = new List<string>();
+        try
+        {
+            using var key = hive.OpenSubKey(path);
+            if (key is null)
+                return results;
+
+            results.Add(path);
+
+            if (depth > 0)
+            {
+                foreach (var child in key.GetSubKeyNames())
+                {
+                    results.AddRange(EnumerateRegistrySubKeys(hive, path + "\\" + child, depth - 1));
+                }
+            }
+        }
+        catch
+        {
+            // Недоступная ветка — отдаём то, что успели собрать.
+        }
+
+        return results;
+    }
+#endif
+
+    /// <summary>
+    /// Определяет, является ли имя реестрового значения параметром расположения кэша
+    /// (issue #109б). Консервативно: имя должно явно говорить о кэше — CacheLocation,
+    /// CacheDir, CachedDataLocation и т. п. Прочие значения (InstalledLocation,
+    /// DistributionLocation, DefaultVersion и т. д.) корнями кэша не считаются, чтобы
+    /// не очистить лишнее.
+    /// </summary>
+    /// <remarks>internal: юнит-тесты фильтра имён (без реестра) в Workspace1C.Tests.</remarks>
+    internal static bool IsCacheLocationValueName(string? name)
+        => !string.IsNullOrWhiteSpace(name) &&
+           name.Contains("cache", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Нормализует значение реестрового параметра в путь каталога кэша или null, если
+    /// значение не похоже на абсолютный путь Windows (issue #109б, консервативное
+    /// поведение: не распознано — не добавляем в корни очистки).
+    /// </summary>
+    /// <remarks>internal: юнит-тесты нормализации значений в Workspace1C.Tests.</remarks>
+    internal static string? NormalizeRegistryDir(string? value)
+    {
+        var dir = value?.Trim().Trim('"').Trim();
+        if (string.IsNullOrWhiteSpace(dir))
+            return null;
+
+        dir = dir.TrimEnd('\\', '/');
+        if (dir.Length == 0)
+            return null;
+
+        // Абсолютный путь Windows: «X:\…», «X:\» или UNC «\\server\share\…».
+        if (dir.Length == 2 && dir[1] == ':')
+            return dir + Path.DirectorySeparatorChar;
+        if (dir.Length > 2 && dir[1] == ':')
+            return dir;
+        if (dir.StartsWith(@"\\", StringComparison.Ordinal) && dir.Length > 2)
+            return dir;
+
+        return null;
+    }
+
+    // ===================== Серверный кэш: параметры агента 1С (issue #109) =====================
+
+    // Подмена серверных корней в тестах: реестр служб серверного агента на машине
+    // тестов может быть пуст или недоступен. Null — использовать реальное чтение реестра.
+    private static readonly object s_serverRootsLock = new();
+    private static IReadOnlyList<string>? s_serverRootsOverride;
+#if WINDOWS
+    // Кэш реального чтения реестра служб на сеанс (issue #109).
+    private static IReadOnlyList<string>? s_serverAgentRootsCache;
+#endif
+
+    /// <summary>
+    /// Подменяет список серверных корней кэша в тестах (issue #109). Null возвращает
+    /// реальное чтение реестра. Значения нормализуются и дедуплицируются.
+    /// </summary>
+    internal static void SetServerCacheRootsForTests(IEnumerable<string?>? roots)
+    {
+        lock (s_serverRootsLock)
+        {
+            s_serverRootsOverride = roots is null
+                ? null
+                : roots
+                    .Where(r => !string.IsNullOrWhiteSpace(r))
+                    .Select(r => r!.Trim())
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+        }
+    }
+
+    /// <summary>
+    /// Корни серверного кэша, найденные по параметрам серверного агента 1С (issue #109).
+    /// Учитывает тестовую подмену; на не-Windows платформах реальный провайдер пуст.
+    /// </summary>
+    internal static IReadOnlyList<string> GetServerCacheRoots()
+    {
+        lock (s_serverRootsLock)
+        {
+            if (s_serverRootsOverride is not null)
+                return s_serverRootsOverride;
+        }
+
+        return GetServerAgentCacheRoots();
+    }
+
+#if WINDOWS
+    /// <summary>
+    /// Читает параметры служб серверного агента 1С (ragent) и возвращает существующие
+    /// каталоги, в которых может лежать серверный кэш (issue #109): разбирается
+    /// <c>ImagePath</c> службы (ключи -d/-srvinfo/-cache/--cache/--cache-dir) и строковые
+    /// параметры её ветки <c>Parameters</c> (CachePath, CacheDir, srvinfo и т. п.).
+    /// Консервативно: несуществующие каталоги не добавляются; результат кэшируется
+    /// на сеанс. Недоступный реестр не роняет приложение — корней просто нет.
+    /// </summary>
+    internal static IReadOnlyList<string> GetServerAgentCacheRoots()
+    {
+        lock (s_serverRootsLock)
+        {
+            if (s_serverAgentRootsCache is not null)
+                return s_serverAgentRootsCache;
+
+            var found = new List<string>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            void AddCandidate(string? candidate, string source)
+            {
+                var dir = NormalizeServerCachePath(candidate);
+                if (dir is null)
+                    return;
+
+                // Безопасная проверка существования: битый/отсутствующий путь не должен
+                // попадать в корни очистки (issue #109: «не добавлять мусорные пути»).
+                if (!SafeDirectoryExists(dir))
+                {
+                    Log.Info(LogCategory.Cache,
+                        $"CACHE server: каталог из {source} не существует, пропущен: {dir}");
+                    return;
+                }
+
+                if (!seen.Add(NormalizePathForCompare(dir)))
+                    return;
+
+                found.Add(dir);
+                Log.Info(LogCategory.Cache, $"CACHE server root добавлен: {dir} (из {source})");
+            }
+
+            const string servicesPath = @"SYSTEM\CurrentControlSet\Services";
+            try
+            {
+                using var services = Registry.LocalMachine.OpenSubKey(servicesPath);
+                if (services is not null)
+                {
+                    foreach (var serviceName in services.GetSubKeyNames())
+                    {
+                        try
+                        {
+                            using var service = services.OpenSubKey(serviceName);
+                            if (service is null)
+                                continue;
+
+                            var imagePath = service.GetValue("ImagePath") as string;
+                            var looksLikeAgent =
+                                (!string.IsNullOrWhiteSpace(imagePath)
+                                 && imagePath.Contains("ragent", StringComparison.OrdinalIgnoreCase))
+                                || serviceName.Contains("ragent", StringComparison.OrdinalIgnoreCase)
+                                || (serviceName.Contains("1C", StringComparison.OrdinalIgnoreCase)
+                                    && serviceName.Contains("Server", StringComparison.OrdinalIgnoreCase));
+                            if (!looksLikeAgent)
+                                continue;
+
+                            Log.Info(LogCategory.Cache,
+                                $"CACHE server service: {serviceName}, ImagePath={imagePath}");
+                            AddCandidate(ExtractCachePathFromCommandLine(imagePath),
+                                $"{serviceName}\\ImagePath");
+
+                            using var parameters = service.OpenSubKey("Parameters");
+                            if (parameters is null)
+                                continue;
+
+                            foreach (var name in parameters.GetValueNames())
+                            {
+                                var text = GetRegistryValueText(parameters.GetValue(name));
+                                if (string.IsNullOrWhiteSpace(text))
+                                    continue;
+
+                                Log.Info(LogCategory.Cache,
+                                    $"CACHE server service {serviceName}\\Parameters\\{name} = {text}");
+
+                                var parsed = TryExtractCachePathFromServerParameters(text)
+                                             ?? TryExtractCachePathFromServerParameters($"{name}={text}");
+                                if (parsed is not null)
+                                {
+                                    AddCandidate(parsed, $"{serviceName}\\Parameters\\{name}");
+                                }
+                                else if (IsCacheLocationValueName(name) || IsServerInfoValueName(name))
+                                {
+                                    AddCandidate(NormalizeServerCachePath(text),
+                                        $"{serviceName}\\Parameters\\{name}");
+                                }
+                            }
+                        }
+                        catch
+                        {
+                            // Служба недоступна (права, удаляется) — пропускаем.
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                // Ветка служб недоступна — серверных корней нет, приложение работает дальше.
+            }
+
+            s_serverAgentRootsCache = found;
+            return s_serverAgentRootsCache;
+        }
+    }
+#else
+    /// <summary>
+    /// На не-Windows платформах параметров серверного агента 1С в реестре нет —
+    /// автоопределение серверного кэша не выполняется (issue #109).
+    /// </summary>
+    internal static IReadOnlyList<string> GetServerAgentCacheRoots() => Array.Empty<string>();
+#endif
+
+    /// <summary>
+    /// Разбирает строку параметров запуска серверного агента 1С (issue #109) и возвращает
+    /// первый каталог, похожий на серверный кэш/srvinfo. Поддерживаются ключи
+    /// -d/-srvinfo/-cache/--cache/--cache-dir/CachePath/CacheDir в формах «ключ значение»,
+    /// «ключ=значение», «ключ:значение» и слитной форме -d<путь>. Чистая функция:
+    /// ни реестр, ни файловая система не читаются.
+    /// </summary>
+    /// <remarks>internal: юнит-тесты разбора строки запуска службы в Workspace1C.Tests.</remarks>
+    internal static string? ExtractCachePathFromCommandLine(string? commandLine)
+    {
+        var tokens = TokenizeCommandLine(commandLine);
+        for (var i = 0; i < tokens.Count; i++)
+        {
+            var token = tokens[i];
+            if (string.IsNullOrWhiteSpace(token) || token == "=")
+                continue;
+
+            var (key, inlineValue) = SplitParameter(token);
+            if (key is null || (!IsCacheDirParameterName(key) && !IsServerInfoParameterName(key)))
+                continue;
+
+            var value = inlineValue;
+            if (value is null)
+            {
+                // Форма «CachePath = D:\cache»: пропускаем отдельный токен «=».
+                if (i + 1 < tokens.Count && tokens[i + 1] == "=")
+                    i++;
+
+                value = i + 1 < tokens.Count ? tokens[++i] : null;
+            }
+
+            var dir = NormalizeServerCachePath(value);
+            if (dir is not null)
+                return dir;
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Разбирает значение реестра/параметра службы как строку параметров серверного кэша
+    /// (issue #109): поддерживает как «CachePath=D:\cache», так и «-d D:\srvinfo».
+    /// </summary>
+    /// <remarks>internal: юнит-тесты разбора параметров в Workspace1C.Tests.</remarks>
+    internal static string? TryExtractCachePathFromServerParameters(string? text)
+        => ExtractCachePathFromCommandLine(text);
+
+    /// <summary>
+    /// Нормализует путь серверного кэша (issue #109): снимает кавычки и завершающие
+    /// разделители, принимает только абсолютные пути Windows (X:\…, \\server\share\…)
+    /// и Unix (/…). Относительные пути и «мусорные» значения возвращают null.
+    /// </summary>
+    /// <remarks>internal: юнит-тесты нормализации пути в Workspace1C.Tests.</remarks>
+    internal static string? NormalizeServerCachePath(string? value)
+    {
+        var dir = value?.Trim().Trim('"').Trim();
+        if (string.IsNullOrWhiteSpace(dir))
+            return null;
+
+        dir = dir.TrimEnd('\\', '/');
+        if (dir.Length == 0)
+            return null;
+
+        // Абсолютный путь Windows: «X:\…», «X:\» или UNC «\\server\share\…».
+        if (dir.Length == 2 && dir[1] == ':')
+            return dir + Path.DirectorySeparatorChar;
+        if (dir.Length > 2 && dir[1] == ':')
+            return dir;
+        if (dir.StartsWith(@"\\", StringComparison.Ordinal) && dir.Length > 2)
+            return dir;
+
+        // Абсолютный путь Unix (Linux-сервер 1С).
+        if (dir.StartsWith("/", StringComparison.Ordinal) && dir.Length > 1)
+            return dir;
+
+        return null;
+    }
+
+    /// <summary>
+    /// Разбивает строку параметров на токены с учётом кавычек (пробелы внутри кавычек
+    /// не разделяют параметры). Кавычки в токены не попадают.
+    /// </summary>
+    internal static IReadOnlyList<string> TokenizeCommandLine(string? commandLine)
+    {
+        var tokens = new List<string>();
+        if (string.IsNullOrWhiteSpace(commandLine))
+            return tokens;
+
+        var sb = new StringBuilder();
+        var inQuotes = false;
+        foreach (var c in commandLine)
+        {
+            if (c == '"')
+            {
+                inQuotes = !inQuotes;
+                continue;
+            }
+
+            if (!inQuotes && char.IsWhiteSpace(c))
+            {
+                if (sb.Length > 0)
+                {
+                    tokens.Add(sb.ToString());
+                    sb.Clear();
+                }
+
+                continue;
+            }
+
+            sb.Append(c);
+        }
+
+        if (sb.Length > 0)
+            tokens.Add(sb.ToString());
+
+        return tokens;
+    }
+
+    /// <summary>
+    /// Делит токен на ключ и встроенное значение («--cache=путь», «/cache:путь»,
+    /// «-dпуть»). Для токена без значения возвращает сам токен как ключ.
+    /// </summary>
+    private static (string? Key, string? Value) SplitParameter(string token)
+    {
+        if (string.IsNullOrEmpty(token))
+            return (null, null);
+
+        var separator = token.IndexOfAny(new[] { '=', ':' });
+        if (separator > 0)
+        {
+            var key = token.Substring(0, separator);
+            var value = token.Substring(separator + 1);
+            if (IsCacheDirParameterName(key) || IsServerInfoParameterName(key))
+                return (key, value);
+        }
+
+        // Слитная форма: -dC:\1c\srvinfo (кавычки уже сняты токенизатором).
+        if (token.Length > 2 && token.StartsWith("-d", StringComparison.OrdinalIgnoreCase))
+        {
+            var rest = token.Substring(2);
+            if (LooksLikePathStart(rest))
+                return ("-d", rest);
+        }
+
+        return (token, null);
+    }
+
+    /// <summary>
+    /// Проверяет, что остаток токена после ключа -d начинается как путь: «C:\…», «\\…»,
+    /// «/…» или кавычка. Отсекает чужие ключи вроде -debug.
+    /// </summary>
+    private static bool LooksLikePathStart(string value)
+    {
+        if (string.IsNullOrEmpty(value))
+            return false;
+
+        if (value[0] == '"' || value[0] == '/' || value[0] == '\\')
+            return true;
+
+        return value.Length >= 2 && char.IsLetter(value[0]) && value[1] == ':';
+    }
+
+    /// <summary>
+    /// Ключи параметров запуска, задающие каталог кэша серверного агента 1С (issue #109).
+    /// </summary>
+    private static bool IsCacheDirParameterName(string? name)
+    {
+        if (string.IsNullOrWhiteSpace(name))
+            return false;
+
+        var n = name.Trim();
+        return n.Equals("-cache", StringComparison.OrdinalIgnoreCase)
+            || n.Equals("--cache", StringComparison.OrdinalIgnoreCase)
+            || n.Equals("/cache", StringComparison.OrdinalIgnoreCase)
+            || n.Equals("-cachedir", StringComparison.OrdinalIgnoreCase)
+            || n.Equals("--cache-dir", StringComparison.OrdinalIgnoreCase)
+            || n.Equals("--cachedir", StringComparison.OrdinalIgnoreCase)
+            || n.Equals("/cachedir", StringComparison.OrdinalIgnoreCase)
+            || n.Equals("-cachepath", StringComparison.OrdinalIgnoreCase)
+            || n.Equals("--cachepath", StringComparison.OrdinalIgnoreCase)
+            || n.Equals("/cachepath", StringComparison.OrdinalIgnoreCase)
+            || n.Equals("cache", StringComparison.OrdinalIgnoreCase)
+            || n.Equals("cachedir", StringComparison.OrdinalIgnoreCase)
+            || n.Equals("cachepath", StringComparison.OrdinalIgnoreCase)
+            || n.Equals("cachefolder", StringComparison.OrdinalIgnoreCase)
+            || n.Equals("cachelocation", StringComparison.OrdinalIgnoreCase)
+            || n.Equals("cachedatalocation", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// Ключи параметров запуска, задающие каталог серверных данных 1С (srvinfo),
+    /// внутри которого платформа держит серверный кэш (issue #109).
+    /// </summary>
+    private static bool IsServerInfoParameterName(string? name)
+    {
+        if (string.IsNullOrWhiteSpace(name))
+            return false;
+
+        var n = name.Trim();
+        return n.Equals("-d", StringComparison.OrdinalIgnoreCase)
+            || n.Equals("-srvinfo", StringComparison.OrdinalIgnoreCase)
+            || n.Equals("--srvinfo", StringComparison.OrdinalIgnoreCase)
+            || n.Equals("/srvinfo", StringComparison.OrdinalIgnoreCase)
+            || n.Equals("srvinfo", StringComparison.OrdinalIgnoreCase)
+            || n.Equals("srvpath", StringComparison.OrdinalIgnoreCase)
+            || n.Equals("srvdir", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// Определяет, является ли имя реестрового значения путём серверных данных 1С
+    /// (srvinfo), внутри которых лежит серверный кэш (issue #109).
+    /// </summary>
+    /// <remarks>internal: юнит-тесты фильтра имён в Workspace1C.Tests.</remarks>
+    internal static bool IsServerInfoValueName(string? name)
+        => !string.IsNullOrWhiteSpace(name) &&
+           (name.Contains("srvinfo", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("srvpath", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("srvdir", StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>
+    /// Приводит значение реестра к строке: REG_SZ — как есть, REG_MULTI_SZ — построчно.
+    /// Прочие типы (DWORD, BINARY) для путей кэша не используются и игнорируются.
+    /// </summary>
+    private static string? GetRegistryValueText(object? value) => value switch
+    {
+        string s => s,
+        string[] many => string.Join(Environment.NewLine, many),
+        _ => null
+    };
 
     /// <summary>
     /// Удаляет каталог кеша. Каталог сначала переименовывается во временное имя
     /// (<c><имя>.deleting_<guid></c>), у всех файлов рекурсивно снимается атрибут
     /// ReadOnly (платформа кладёт в кеш файлы с этим атрибутом, из-за которого обычное
     /// рекурсивное удаление падает с UnauthorizedAccessException), после чего каталог удаляется.
+    /// <para>
+    /// Если каталог — ссылка (junction/symlink, issue #109: пользователь перенёс кэш 1С
+    /// на другой диск через <c>mklink /j</c>), ссылка НЕ переименовывается и НЕ удаляется —
+    /// очищается только содержимое её цели. Иначе пользователь потерял бы ссылку и весь
+    /// перенесённый кэш перестал бы быть виден ни платформе, ни приложению.
+    /// </para>
     /// </summary>
-    /// <returns>True, если каталог был найден и удалён; иначе False.</returns>
-    private static bool TryDeleteDirectory(string path)
+    /// <returns>True, если каталог был найден и удалён (или очищен как ссылка); иначе False.</returns>
+    /// <remarks>internal (не private): юнит-тесты junction/symlink (issue #109) в Workspace1C.Tests.</remarks>
+    internal static bool TryDeleteDirectory(string path)
     {
         try
         {
             if (!Directory.Exists(path))
                 return false;
+
+            // Ссылка (junction/symlink) не переименовывается и не удаляется — удаляем
+            // только содержимое цели (issue #109). Вызывается для каталогов кеша баз,
+            // которые по построению не совпадают с корнями кэша (GetCacheRoots),
+            // поэтому сами корни со ссылками здесь недостижимы.
+            if (IsReparsePoint(path))
+                return TryDeleteDirectoryContents(path);
 
             // Переименовываем каталог во временное имя — это мгновенная операция,
             // и если удаление прервётся, каталог больше не будет найден как кеш базы.
@@ -896,6 +1882,82 @@ public static class OneCCacheCleaner
             // Игнорируем ошибки (каталог может быть занят запущенной 1С или
             // отсутствовать); считаем, что каталог не удалён.
             return false;
+        }
+    }
+
+    /// <summary>
+    /// Определяет, является ли каталог ссылкой (junction/symlink/reparse point).
+    /// </summary>
+    /// <remarks>internal (не private): юнит-тесты junction/symlink (issue #109) в Workspace1C.Tests.</remarks>
+    internal static bool IsReparsePoint(string path)
+    {
+        try
+        {
+            var info = new DirectoryInfo(path);
+            return (info.Attributes & FileAttributes.ReparsePoint) != 0
+                || info.LinkTarget is not null;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Очищает содержимое каталога-ссылки (issue #109): удаляет все вложенные файлы
+    /// и каталоги, не затрагивая саму ссылку. Вложенные ссылки удаляются как ссылки
+    /// (цель не затрагивается), обычные каталоги — рекурсивно.
+    /// </summary>
+    private static bool TryDeleteDirectoryContents(string path)
+    {
+        try
+        {
+            string[] children;
+            try { children = Directory.GetFileSystemEntries(path); }
+            catch { return false; }
+
+            foreach (var child in children)
+                TryDeleteAnyEntry(child);
+
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Удаляет файл, каталог или ссылку. Ссылка (junction/symlink) удаляется как ссылка —
+    /// её цель не затрагивается; обычный каталог удаляется рекурсивно со снятием ReadOnly.
+    /// </summary>
+    private static void TryDeleteAnyEntry(string path)
+    {
+        try
+        {
+            if (File.Exists(path) && !Directory.Exists(path))
+            {
+                try { File.SetAttributes(path, FileAttributes.Normal); } catch { }
+                File.Delete(path);
+                return;
+            }
+
+            if (Directory.Exists(path))
+            {
+                if (IsReparsePoint(path))
+                {
+                    // Directory.Delete без recursive удаляет только саму ссылку.
+                    Directory.Delete(path, recursive: false);
+                    return;
+                }
+
+                ClearReadOnlyAttributes(path);
+                Directory.Delete(path, recursive: true);
+            }
+        }
+        catch
+        {
+            // Игнорируем ошибки (элемент может быть занят запущенной 1С).
         }
     }
 

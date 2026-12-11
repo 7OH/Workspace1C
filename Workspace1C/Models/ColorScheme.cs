@@ -108,6 +108,34 @@ public class ColorScheme
         => dark ? DarkColors : LightColors;
 
     /// <summary>
+    /// Проверяет, совпадает ли палитра схемы с палитрой <paramref name="other"/> по всем
+    /// ключам обоих вариантов (светлый и тёмный). Используется, чтобы не накладывать
+    /// идентичную схему повторно при старте (аудит производительности: двойное наложение
+    /// палитры в LoginWindow.ApplyActiveTheme перерисовывало все потребители ресурсов).
+    /// </summary>
+    public bool SamePaletteAs(ColorScheme? other)
+    {
+        if (other is null)
+            return false;
+        return SameColors(LightColors, other.LightColors) && SameColors(DarkColors, other.DarkColors);
+    }
+
+    private static bool SameColors(Dictionary<string, string>? a, Dictionary<string, string>? b)
+    {
+        if (a is null || b is null)
+            return ReferenceEquals(a, b);
+        if (a.Count != b.Count)
+            return false;
+        foreach (var (key, value) in a)
+        {
+            if (!b.TryGetValue(key, out var otherValue) ||
+                !string.Equals(value?.Trim(), otherValue?.Trim(), StringComparison.OrdinalIgnoreCase))
+                return false;
+        }
+        return true;
+    }
+
+    /// <summary>
     /// Возвращает значение цвета указанной палитры по ключу. Если ключа нет — значение
     /// по умолчанию для этого варианта (для неузнаваемых ключей — нейтральный запасной).
     /// </summary>
@@ -154,6 +182,14 @@ public class ColorScheme
 
         FillMissing(LightColors, DefaultLightPalette());
         FillMissing(DarkColors, DefaultDarkPalette());
+
+        // Подпись поля формы всегда равна первичному тексту своей палитры (issue #61):
+        // у старых пользовательских схем ключ мог появиться из палитры по умолчанию,
+        // и тогда FormLabelBrush отставал бы от собственного TextPrimaryColor схемы.
+        if (LightColors.TryGetValue("TextPrimaryColor", out var lightText) && !string.IsNullOrWhiteSpace(lightText))
+            LightColors["FormLabelBrush"] = lightText;
+        if (DarkColors.TryGetValue("TextPrimaryColor", out var darkText) && !string.IsNullOrWhiteSpace(darkText))
+            DarkColors["FormLabelBrush"] = darkText;
 
         // Акцентный цвет: если не задан (старые JSON-файлы) — берём акцент активной палитры.
         if (string.IsNullOrWhiteSpace(AccentColor))
@@ -339,23 +375,57 @@ public class ColorScheme
         ["SidebarSelectedColor"] = "#FDBF00",
         ["ContentBackgroundColor"] = "#F1F5F9",
         ["CardBackgroundColor"] = "#FFFFFF",
+        ["InputBackgroundColor"] = "#E8EDF3",
         ["BorderColor"] = "#E2E8F0",
         ["TextPrimaryColor"] = "#000000",
-        ["TextSecondaryColor"] = "#64748B",
+        // Вторичный текст (аудит UI P0-1): #475569 — ≥ 6.2:1 на ContentBackground,
+        // CardBackground, InputBackground и BorderColor (WCAG AA для 11–12 px).
+        ["TextSecondaryColor"] = "#475569",
         ["TextOnAccentColor"] = "#FFFFFF",
         ["ButtonTextColor"] = "#000000",
+        // Подпись поля формы (issue #61): равна первичному тексту темы — ключ в палитре
+        // гарантирует, что ApplyColors пересоздаёт кисть для ВСЕХ схем (в т.ч. пользовательских
+        // и генерируемых), а не только для тем по умолчанию.
+        ["FormLabelBrush"] = "#000000",
+        // Семантические статусы (аудит UI 1.0.1.10, п. 2.1): единые цвета
+        // успеха/предупреждения/ошибки/информации для всех схем и генератора.
+        ["SuccessColor"] = "#16A34A",
+        ["WarningColor"] = "#D97706",
+        ["ErrorColor"] = "#DC2626",
+        ["InfoColor"] = "#0EA5E9",
+        // Акцентные декоративные кисти (v100112): сиреневая и розовая для иконок/меток.
+        ["PurpleAccentBrush"] = "#7C3AED",
+        ["PinkAccentBrush"] = "#EC4899",
+        // Мягкая красная плашка и плашка закрепления (аудит UI, пп. 2.4–2.5).
+        ["DangerSoftBrush"] = "#FEF2F2",
+        ["DangerSoftBorderBrush"] = "#FECACA",
+        ["PinnedBadgeBrush"] = "#EDE9FE",
+        ["PinnedBadgeTextBrush"] = "#5B21B6",
         ["FavoriteColor"] = "#F59E0B",
+        // Текст на плашке избранного: тёмный (плашка всегда яркая). Реальный контраст
+        // к палитре схемы добирает ThemeManager (SetContrastBrush FavoriteTextBrush).
+        ["FavoriteTextColor"] = "#1C1917",
+        // Бейдж «Избранное» и фон блока кода markdown (аудит UI P2b): theme-варианты
+        // вместо жёстких #FEF3C7 и полупрозрачного #22000000.
+        ["FavoriteBadgeColor"] = "#FEF3C7",
+        ["FavoriteBadgeTextColor"] = "#92400E",
+        ["CodeBlockBackgroundColor"] = "#F1F5F9",
         ["FolderColor"] = "#2D6CDF",
         ["FavoriteFolderColor"] = "#8B5CF6",
         ["ItemHoverColor"] = "#FFF3CD",
         ["ItemSelectedColor"] = "#FFE69C",
         ["AvatarBackgroundColor"] = "#FFF3CD",
-        ["AvatarTextColor"] = "#8A6D00",
+        // Текст аватара (аудит UI P0-1): #6B5410 на #FFF3CD — ≈ 6.5:1 (WCAG AA).
+        ["AvatarTextColor"] = "#6B5410",
         ["SecondaryButtonBackgroundColor"] = "#FFF3CD",
         ["SecondaryButtonHoverColor"] = "#FFE69C",
         ["SecondaryButtonPressedColor"] = "#FFD54D",
         ["TreeHoverColor"] = "#FFF9E6",
         ["TreeSelectedColor"] = "#FFD54D",
+        // Дорожка переключателя в выключенном положении (issue #26): светлая #CBD5E1.
+        ["SettingsToggleTrackColor"] = "#CBD5E1",
+        // «Зебра» таблиц (issue #26): едва заметная slate-100 на белых карточках.
+        ["ZebraRowColor"] = "#F1F5F9",
         ["ScrollTrackBrush"] = "#E8EDF3",
         ["ScrollThumbBrush"] = "#B6C2D2",
         ["ScrollThumbHoverBrush"] = "#94A3B8",
@@ -373,23 +443,53 @@ public class ColorScheme
         ["SidebarSelectedColor"] = "#FFB300",
         ["ContentBackgroundColor"] = "#0F172A",
         ["CardBackgroundColor"] = "#1E293B",
+        ["InputBackgroundColor"] = "#273548",
         ["BorderColor"] = "#334155",
         ["TextPrimaryColor"] = "#F1F5F9",
         ["TextSecondaryColor"] = "#CBD5E1",
         ["TextOnAccentColor"] = "#FFFFFF",
-        ["ButtonTextColor"] = "#000000",
+        // Аудит UI P2b: текст на вторичных кнопках — основной светлый текст темы,
+        // а не чёрный (на тёмной заливке чёрный нечитаем).
+        ["ButtonTextColor"] = "#F1F5F9",
+        // Подпись поля формы (issue #61): равна первичному тексту тёмной темы.
+        ["FormLabelBrush"] = "#F1F5F9",
+        // Семантические статусы (аудит UI 1.0.1.10, п. 2.1): осветлённые варианты
+        // для контраста на тёмном фоне.
+        ["SuccessColor"] = "#22C55E",
+        ["WarningColor"] = "#F59E0B",
+        ["ErrorColor"] = "#EF4444",
+        ["InfoColor"] = "#38BDF8",
+        // Акцентные декоративные кисти (v100112): осветлённые варианты для тёмного фона.
+        ["PurpleAccentBrush"] = "#A78BFA",
+        ["PinkAccentBrush"] = "#F472B6",
+        // Мягкая красная плашка и плашка закрепления (аудит UI, пп. 2.4–2.5).
+        ["DangerSoftBrush"] = "#3F1D1D",
+        ["DangerSoftBorderBrush"] = "#7F1D1D",
+        ["PinnedBadgeBrush"] = "#4C1D95",
+        ["PinnedBadgeTextBrush"] = "#DDD6FE",
         ["FavoriteColor"] = "#FBBF24",
+        ["FavoriteTextColor"] = "#1C1917",
+        // Бейдж «Избранное» и фон блока кода markdown (аудит UI P2b).
+        ["FavoriteBadgeColor"] = "#78350F",
+        ["FavoriteBadgeTextColor"] = "#FDE68A",
+        ["CodeBlockBackgroundColor"] = "#0B1220",
         ["FolderColor"] = "#3B82F6",
         ["FavoriteFolderColor"] = "#8B5CF6",
         ["ItemHoverColor"] = "#334155",
         ["ItemSelectedColor"] = "#1E3A5F",
         ["AvatarBackgroundColor"] = "#1E3A5F",
         ["AvatarTextColor"] = "#FFB300",
-        ["SecondaryButtonBackgroundColor"] = "#FFF3CD",
-        ["SecondaryButtonHoverColor"] = "#FFE69C",
-        ["SecondaryButtonPressedColor"] = "#FFD54D",
+        // Аудит UI P2b: вторичная кнопка в тёмной теме — из палитры темы
+        // (CardBackground/ItemHover), а не светло-жёлтая (#FFF3CD/#FFE69C).
+        ["SecondaryButtonBackgroundColor"] = "#1E293B",
+        ["SecondaryButtonHoverColor"] = "#334155",
+        ["SecondaryButtonPressedColor"] = "#475569",
         ["TreeHoverColor"] = "#334155",
         ["TreeSelectedColor"] = "#B45309",
+        // Дорожка переключателя в выключенном положении (issue #26): тёмная #475569.
+        ["SettingsToggleTrackColor"] = "#475569",
+        // «Зебра» таблиц (issue #26): приглушённая slate-700 в тёмной теме.
+        ["ZebraRowColor"] = "#334155",
         ["ScrollTrackBrush"] = "#16202E",
         ["ScrollThumbBrush"] = "#3B4A5F",
         ["ScrollThumbHoverBrush"] = "#52657F",
@@ -430,12 +530,29 @@ public class ColorScheme
                 ["SidebarSelectedColor"] = C(0.55, 0.9),
                 ["ContentBackgroundColor"] = C(0.12, 0.40),
                 ["CardBackgroundColor"] = C(0.18, 0.40),
+                ["InputBackgroundColor"] = C(0.22, 0.40),
                 ["BorderColor"] = C(0.28, 0.35),
                 ["TextPrimaryColor"] = "#F1F5F9",
+                // Подпись поля формы (issue #61): в генерируемых схемах тоже присутствует
+                // и повторяет первичный текст — контрастна и на карточке, и на поле ввода.
+                ["FormLabelBrush"] = "#F1F5F9",
+                // Семантические статусы (аудит UI, п. 2.1): фиксированные значения,
+                // чтобы генератор не смешивал статусы с оттенком акцента схемы.
+                ["SuccessColor"] = "#22C55E",
+                ["WarningColor"] = "#F59E0B",
+                ["ErrorColor"] = "#EF4444",
+                ["InfoColor"] = "#38BDF8",
+                ["PurpleAccentBrush"] = "#A78BFA",
+                ["PinkAccentBrush"] = "#F472B6",
+                ["DangerSoftBrush"] = "#3F1D1D",
+                ["DangerSoftBorderBrush"] = "#7F1D1D",
+                ["PinnedBadgeBrush"] = "#4C1D95",
+                ["PinnedBadgeTextBrush"] = "#DDD6FE",
                 ["TextSecondaryColor"] = C(0.80, 0.30),
                 ["TextOnAccentColor"] = "#000000",
                 ["ButtonTextColor"] = "#000000",
                 ["FavoriteColor"] = C(0.60, 0.90),
+                ["FavoriteTextColor"] = "#1C1917",
                 ["FolderColor"] = C(0.60, 0.80),
                 ["FavoriteFolderColor"] = C(0.60, 0.60),
                 ["ItemHoverColor"] = C(0.25, 0.40),
@@ -464,12 +581,28 @@ public class ColorScheme
             ["SidebarSelectedColor"] = C(0.52, 0.90),
             ["ContentBackgroundColor"] = C(0.93, 0.35),
             ["CardBackgroundColor"] = C(0.99, 0.15),
+            ["InputBackgroundColor"] = C(0.95, 0.25),
             ["BorderColor"] = C(0.88, 0.30),
             ["TextPrimaryColor"] = "#000000",
+            // Подпись поля формы (issue #61): в генерируемых схемах повторяет первичный текст.
+            ["FormLabelBrush"] = "#000000",
+            // Семантические статусы (аудит UI, п. 2.1): фиксированные значения,
+            // чтобы генератор не смешивал статусы с оттенком акцента схемы.
+            ["SuccessColor"] = "#16A34A",
+            ["WarningColor"] = "#D97706",
+            ["ErrorColor"] = "#DC2626",
+            ["InfoColor"] = "#0EA5E9",
+            ["PurpleAccentBrush"] = "#7C3AED",
+            ["PinkAccentBrush"] = "#EC4899",
+            ["DangerSoftBrush"] = "#FEF2F2",
+            ["DangerSoftBorderBrush"] = "#FECACA",
+            ["PinnedBadgeBrush"] = "#EDE9FE",
+            ["PinnedBadgeTextBrush"] = "#5B21B6",
             ["TextSecondaryColor"] = C(0.45, 0.40),
             ["TextOnAccentColor"] = "#FFFFFF",
             ["ButtonTextColor"] = "#000000",
             ["FavoriteColor"] = C(0.50, 0.90),
+            ["FavoriteTextColor"] = "#1C1917",
             ["FolderColor"] = C(0.50, 0.80),
             ["FavoriteFolderColor"] = C(0.55, 0.60),
             ["ItemHoverColor"] = C(0.94, 0.50),
@@ -540,11 +673,248 @@ public class ColorScheme
 
     /// <summary>
     /// Возвращает цвет текста (#FFFFFF или #000000) с максимальным контрастом на заданном
-    /// фоне (#RRGGBB): для тёмного фона — белый, для светлого — чёрный. Порог выбирается
-    /// по относительной яркости (0.5), как в существующих превью темы.
+    /// фоне (#RRGGBB): для тёмного фона — белый, для светлого — чёрный. Оба варианта
+    /// считаются по WCAG, берётся лучший: для средних оттенков (например зелёный акцент
+    /// #16A34A) чёрный контрастнее белого, хотя его яркость и ниже порога 0.5 (issue #26).
     /// </summary>
     public static string ContrastTextHex(string backgroundHex)
-        => RelativeLuminance(backgroundHex) > 0.5 ? "#000000" : "#FFFFFF";
+    {
+        var bg = RelativeLuminance(backgroundHex);
+        var blackContrast = (bg + 0.05) / 0.05;
+        var whiteContrast = 1.05 / (bg + 0.05);
+        return whiteContrast > blackContrast ? "#FFFFFF" : "#000000";
+    }
+
+    /// <summary>
+    /// Issue #107 п.2: выбор цвета текста на акцентном фоне. Пользовательский цвет
+    /// «Текст на акцентном фоне» (TextOnAccentColor палитры схемы) имеет приоритет,
+    /// если его контраст к фактическому акценту ≥ 3:1; иначе — WCAG-фолбэк
+    /// (<see cref="ContrastTextHex"/>), сохраняющий исправление issue #26 для
+    /// тёмных пользовательских акцентов. <paramref name="customHex"/> = null/пустое
+    /// означает «пользователь цвет не задал» — сразу фолбэк. Чистая функция,
+    /// покрыта юнит-тестами.
+    /// </summary>
+    public static string ResolveTextOnAccentHex(string? customHex, string accentHex)
+    {
+        if (!string.IsNullOrWhiteSpace(customHex) && !string.IsNullOrWhiteSpace(accentHex)
+            && ContrastRatio(customHex, accentHex) >= 3.0)
+            return customHex;
+        return ContrastTextHex(accentHex);
+    }
+
+    /// <summary>
+    /// Доля акцента темы в фоне выбранного пункта навигации (аудит UI P1-1):
+    /// 14 % — в рекомендованном диапазоне 12–16 %, поэтому подложка остаётся
+    /// мягкой, но однозначно связанной с акцентом.
+    /// </summary>
+    public const double NavSelectedAccentWeight = 0.14;
+
+    /// <summary>
+    /// Смешивает два цвета #RRGGBB: <paramref name="foregroundWeight"/> — доля
+    /// <paramref name="foregroundHex"/> (0..1), остальное берётся из
+    /// <paramref name="backgroundHex"/>. Чистая функция без UI-зависимостей.
+    /// </summary>
+    public static string BlendHex(string foregroundHex, string backgroundHex, double foregroundWeight)
+    {
+        var weight = Math.Clamp(foregroundWeight, 0.0, 1.0);
+        var (fr, fg, fb) = ParseRgb(foregroundHex);
+        var (br, bg, bb) = ParseRgb(backgroundHex);
+        byte Mix(byte f, byte b) => (byte)Math.Round(f * weight + b * (1.0 - weight));
+        return $"#{Mix(fr, br):X2}{Mix(fg, bg):X2}{Mix(fb, bb):X2}";
+    }
+
+    /// <summary>
+    /// Фон выбранного пункта навигации (аудит UI P1-1): акцент темы, подмешанный
+    /// к фону содержимого. Никаких фиксированных янтарных значений — цвет следует
+    /// за акцентом любой встроенной или пользовательской схемы.
+    /// </summary>
+    public static string NavSelectedBackgroundHex(string accentHex, string backgroundHex,
+        double accentWeight = NavSelectedAccentWeight)
+        => BlendHex(accentHex, backgroundHex, accentWeight);
+
+    /// <summary>
+    /// Контрастный текст на фоне выбранного пункта навигации (WCAG): чёрный или
+    /// белый — что даёт больший контраст. Для любого фона это не ниже ≈ 4.58:1,
+    /// поэтому требование ≥ 4.5:1 выполняется и для пользовательских акцентов.
+    /// </summary>
+    public static string NavSelectedTextHex(string accentHex, string backgroundHex,
+        double accentWeight = NavSelectedAccentWeight)
+        => ContrastTextHex(NavSelectedBackgroundHex(accentHex, backgroundHex, accentWeight));
+
+    // ---- Строка группы (аудит UI P1-2): пастельный фон вместо сплошной заливки ----
+
+    /// <summary>
+    /// Доля цвета группы в фоне строки группы по умолчанию (issue #145):
+    /// 30 % — значение настройки «Доля цвета папки» при первом запуске.
+    /// Аудит UI P1-2 начинал с 14 %, но такой фон выглядел почти бесцветным;
+    /// 30 % сохраняет пастельность (цвет остаётся смесью с фоном темы, а не
+    /// сплошной заливкой), но папка уверенно узнаётся в светлой и тёмной теме.
+    /// </summary>
+    public const double GroupRowTintWeight = 0.30;
+
+    /// <summary>
+    /// Доля цвета группы в фоне строки при наведении по умолчанию (issue #145):
+    /// 45 % — значение настройки «Доля цвета папки при наведении» при первом запуске.
+    /// </summary>
+    public const double GroupRowHoverTintWeight = 0.45;
+
+    /// <summary>Значение по умолчанию настройки «Доля цвета папки», проценты (issue #145).</summary>
+    public const int DefaultGroupRowTintPercent = 30;
+
+    /// <summary>Значение по умолчанию настройки «Доля цвета папки при наведении», проценты (issue #145).</summary>
+    public const int DefaultGroupRowHoverTintPercent = 45;
+
+    /// <summary>
+    /// Нормализует HEX-цвет к виду #RRGGBB: поддерживает #RGB, #RRGGBB и #AARRGGBB
+    /// (альфа отбрасывается — пастель считается по непрозрачному оттенку, как в
+    /// схемах Glass с полупрозрачными фонами). Некорректное значение заменяется
+    /// <paramref name="fallbackHex"/>.
+    /// </summary>
+    public static string NormalizeRgbHex(string? hex, string fallbackHex = "#2D6CDF")
+    {
+        if (TryNormalizeRgbHex(hex, out var normalized))
+            return normalized;
+        if (TryNormalizeRgbHex(fallbackHex, out var fallback))
+            return fallback;
+        return "#2D6CDF";
+    }
+
+    /// <summary>Разбирает HEX-цвет (см. <see cref="NormalizeRgbHex"/>) без рекурсии.</summary>
+    private static bool TryNormalizeRgbHex(string? hex, out string normalized)
+    {
+        normalized = string.Empty;
+        var raw = (hex ?? string.Empty).Trim().TrimStart('#');
+        if (raw.Length == 3)
+            raw = string.Concat(raw[0], raw[0], raw[1], raw[1], raw[2], raw[2]);
+        else if (raw.Length == 8)
+            raw = raw.Substring(2); // #AARRGGBB → #RRGGBB
+        if (raw.Length != 6)
+            return false;
+        for (var i = 0; i < raw.Length; i++)
+        {
+            if (!Uri.IsHexDigit(raw[i]))
+                return false;
+        }
+        normalized = "#" + raw.ToUpperInvariant();
+        return true;
+    }
+
+    /// <summary>
+    /// Фон строки группы (аудит UI P1-2): цвет группы, подмешанный к фону темы
+    /// (<paramref name="surfaceHex"/> — ContentBackground/CardBackground) в пропорции
+    /// <paramref name="weight"/>. Чистая функция без UI-зависимостей: одинаковый
+    /// результат в WPF и Avalonia, покрыта юнит-тестами.
+    /// </summary>
+    public static string GroupRowBackgroundHex(string groupHex, string surfaceHex,
+        double weight = GroupRowTintWeight)
+        => BlendHex(
+            NormalizeRgbHex(groupHex),
+            NormalizeRgbHex(surfaceHex, "#F1F5F9"),
+            weight);
+
+    /// <summary>
+    /// Фон строки группы при наведении: тот же цвет группы, но с большей долей
+    /// (<see cref="GroupRowHoverTintWeight"/>), чтобы hover был заметен без
+    /// превращения строки в сплошную заливку.
+    /// </summary>
+    public static string GroupRowHoverBackgroundHex(string groupHex, string surfaceHex)
+        => GroupRowBackgroundHex(groupHex, surfaceHex, GroupRowHoverTintWeight);
+
+    /// <summary>
+    /// Цвет текста строки группы (аудит UI P1-2): сначала берётся TextPrimary темы —
+    /// он читаем на пастельном фоне. Если контраст к фактическому фону строки ниже
+    /// <paramref name="minContrast"/> (пользовательская схема с необычным TextPrimary
+    /// или очень светлый/тёмный оттенок группы), возвращается чёрный/белый с
+    /// максимальным контрастом — это гарантирует ≥ 4.5:1 (фактически ≥ 4.58:1).
+    /// </summary>
+    public static string GroupRowTextHex(string groupHex, string surfaceHex, string? textPrimaryHex,
+        double weight = GroupRowTintWeight, double minContrast = 4.5)
+    {
+        var background = GroupRowBackgroundHex(groupHex, surfaceHex, weight);
+        if (!string.IsNullOrWhiteSpace(textPrimaryHex))
+        {
+            var text = NormalizeRgbHex(textPrimaryHex, "#000000");
+            if (ContrastRatio(text, background) >= minContrast)
+                return text;
+        }
+        return ContrastTextHex(background);
+    }
+
+    /// <summary>
+    /// Цвет вертикальной полосы-идентификатора строки группы: исходный цвет группы
+    /// без смешения (полоса 3 px сохраняет узнаваемость выбранного пользователем
+    /// цвета — аудит UI P1-2).
+    /// </summary>
+    public static string GroupRowStripeHex(string groupHex)
+        => NormalizeRgbHex(groupHex);
+
+    // ---- Точный RGB-HSV (единый источник для пикеров обеих платформ) ----
+    // Раньше WPF и Avalonia конвертировали цвет собственными преобразованиями,
+    // а каналы «усекались» при приведении к байту: из-за потери точности при
+    // масштабировании в HSV и усечении выбранный в настройках цвет (например
+    // #13522C) открывался в диалоге выбора цвета слегка другим (#12512B)
+    // (issue #26). Здесь единый путь с округлением до ближайшего байта:
+    // RGB - HSV - RGB возвращает ровно исходный цвет.
+
+    /// <summary>Преобразует каналы RGB в HSV: H в градусах (0..360), S и V в 0..1.</summary>
+    public static (double H, double S, double V) RgbToHsv(byte r, byte g, byte b)
+    {
+        double rd = r / 255.0, gd = g / 255.0, bd = b / 255.0;
+        double max = Math.Max(rd, Math.Max(gd, bd));
+        double min = Math.Min(rd, Math.Min(gd, bd));
+        double d = max - min;
+
+        double h;
+        if (d < 1e-9)
+            h = 0;
+        else if (Math.Abs(max - rd) < 1e-9)
+            h = 60 * (((gd - bd) / d) % 6);
+        else if (Math.Abs(max - gd) < 1e-9)
+            h = 60 * ((bd - rd) / d + 2);
+        else
+            h = 60 * ((rd - gd) / d + 4);
+        if (h < 0)
+            h += 360;
+
+        double s = max < 1e-9 ? 0 : d / max;
+        return (h, s, max);
+    }
+
+    /// <summary>Преобразует HSV (H в градусах, S и V в 0..1) в каналы RGB.
+    /// Каналы округляются до ближайшего байта (Math.Round), а не усекаются:
+    /// округление делает обход RGB-HSV-RGB точным.</summary>
+    public static (byte R, byte G, byte B) HsvToRgb(double h, double s, double v)
+    {
+        h = ((h % 360.0) + 360.0) % 360.0;
+        var hi = (int)Math.Floor(h / 60.0) % 6;
+        var f = h / 60.0 - Math.Floor(h / 60.0);
+        var p = v * (1 - s);
+        var q = v * (1 - f * s);
+        var t = v * (1 - (1 - f) * s);
+
+        static byte Byte(double x) => (byte)Math.Clamp(Math.Round(x * 255.0), 0.0, 255.0);
+
+        return hi switch
+        {
+            0 => (Byte(v), Byte(t), Byte(p)),
+            1 => (Byte(q), Byte(v), Byte(p)),
+            2 => (Byte(p), Byte(v), Byte(t)),
+            3 => (Byte(p), Byte(q), Byte(v)),
+            4 => (Byte(t), Byte(p), Byte(v)),
+            _ => (Byte(v), Byte(p), Byte(q))
+        };
+    }
+
+    /// <summary>Возвращает #RRGGBB «эталонным» обходом RGB-HSV-RGB с округлением
+    /// каналов. Пикеры (Windows и Linux) построены на нём, поэтому показанный
+    /// в настройках HEX совпадает с тем, что открывается в диалоге выбора цвета.</summary>
+    public static string RoundTripHsvToHex(string hex)
+    {
+        var (r, g, b) = ParseRgb(hex);
+        var (h, s, v) = RgbToHsv(r, g, b);
+        var (rr, gg, bb) = HsvToRgb(h, s, v);
+        return $"#{rr:X2}{gg:X2}{bb:X2}";
+    }
 
     private static void RgbToHsl(byte r, byte g, byte b, out double h, out double s, out double l)
     {

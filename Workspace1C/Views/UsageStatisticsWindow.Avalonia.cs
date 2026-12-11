@@ -39,8 +39,9 @@ namespace Workspace1C
         public UsageStatisticsWindow(IEnumerable<Infobase> infobases)
         {
             Title = LocalizationManager.T("Stats.Title");
-            Width = 1080;
-            Height = 640;
+            // Issue #119 (T3): целевой стартовый размер из таблицы 1.4 (паритет с WPF).
+            Width = 1000;
+            Height = 620;
             MinWidth = 820;
             MinHeight = 480;
             FontSize = 13;
@@ -102,21 +103,22 @@ namespace Workspace1C
                 Text = LocalizationManager.T("Stats.WeekdayDistribution"),
                 FontSize = 12,
                 FontWeight = FontWeight.SemiBold,
-                Foreground = new SolidColorBrush(Color.Parse("#94A3B8")),
                 Margin = new Thickness(0, 0, 0, 6)
             };
+            // Issue #61: заголовок секции — кисть темы, а не фиксированный серый.
+            ThemeBrushes.Bind(barsTitle, TextBlock.ForegroundProperty, "FormLabelBrush");
             var barsHost = new ItemsControl { ItemsSource = _vm.DayOfWeekBars };
             barsHost.ItemTemplate = new FuncDataTemplate<string>((text, _) => new TextBlock
             {
                 Text = text,
-                FontFamily = new FontFamily("Consolas"),
-                FontSize = 12,
+                FontFamily = new FontFamily(ThemeManager.DefaultMonospaceFontFamily),
+                FontSize = ThemeManager.FontSizeSecondary,
                 Margin = new Thickness(0, 1)
             });
             var barsPanel = new StackPanel { Children = { barsTitle, barsHost } };
             var barsBox = new Border
             {
-                Background = new SolidColorBrush(Color.Parse("#1E293B")),
+                Background = Themes.ThemeBrushes.Get("CardBackgroundColorBrush", "#FFFFFF"),
                 Padding = new Thickness(12, 8),
                 Margin = new Thickness(0, 12, 0, 0),
                 Child = barsPanel

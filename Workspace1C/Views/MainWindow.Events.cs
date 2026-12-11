@@ -61,24 +61,81 @@ namespace Workspace1C
         }
 
         /// <summary>
+        /// Issue #171: состояние окна, которое нужно подтвердить после появления HWND
+        /// и после показа окна (см. <see cref="EnsureSavedWindowState"/>).
+        /// </summary>
+        private WindowRestoreState _pendingWindowState = WindowRestoreState.None;
+
+        /// <summary>
+        /// Issue #188: снимок restore-bounds (размер/позиция до разворота) на момент
+        /// перехода окна в <c>Maximized</c>. <c>RestoreBounds</c> после программного
+        /// разворота до первого показа мог «загрязниться» maximized-размерами, а снимок
+        /// сохраняет нормальный размер, к которому окно вернётся при восстановлении.
+        /// </summary>
+        private WindowLayoutBounds? _lastRestoreBounds;
+
+        /// <summary>
+        /// Issue #188: нужно ли повторно подтвердить <c>Maximized</c> на
+        /// <see cref="System.Windows.Threading.DispatcherPriority.ApplicationIdle"/> после
+        /// показа окна. Ограничитель рабочей области или пересчёт размещения могли
+        /// сбросить состояние в <c>Normal</c> уже после <c>Loaded</c>.
+        /// </summary>
+        private bool _maximizedReconfirmPending;
+
+        /// <summary>
         /// Восстанавливает сохранённые размер, позицию и состояние окна приложения.
+        /// <para>
+        /// Issue #171: решение «применять ли сохранённый <c>WindowState</c> и какие границы
+        /// восстанавливать» принимает чистая политика
+        /// <see cref="WindowStateRestorePolicy"/> (одинаково для WPF и Avalonia). Состояние
+        /// применяется ПОСЛЕ границ и дополнительно подтверждается после создания HWND и
+        /// после показа окна: при <c>WindowStartupLocation=Manual</c> WPF пересчитывает
+        /// размещение окна при показе и мог сбросить развёрнутое состояние в <c>Normal</c> —
+        /// окно открывалось «размером как развёрнутое», но не развёрнутым.
+        /// </para>
         /// </summary>
         private void ApplySavedWindowLayout()
         {
-            var width = _viewModel.SavedWindowWidth;
-            var height = _viewModel.SavedWindowHeight;
-
-            // Если запоминание окна отключено — не восстанавливаем положение и размер.
+            // Если запоминание окна отключено — не восстанавливаем положение, размер и состояние.
             if (!_viewModel.RememberWindowLayout)
             {
                 WindowStartupLocation = WindowStartupLocation.CenterScreen;
                 return;
             }
 
-            if (width > 0 && height > 0)
+            var saved = new WindowLayoutBounds(
+                _viewModel.SavedWindowWidth,
+                _viewModel.SavedWindowHeight,
+                _viewModel.SavedWindowLeft,
+                _viewModel.SavedWindowTop);
+            var plan = WindowStateRestorePolicy.PlanRestore(_viewModel.SavedWindowState);
+            // Issue #188: диагностика (no-op без флага CM_WINDOWSTATE) — что именно
+            // решено применить и с какими сохранёнными границами.
+            WindowStateTrace.Log(
+                "applySaved",
+                WindowState.ToString(),
+                new WindowLayoutBounds(ActualWidth, ActualHeight, Left, Top),
+                null,
+                IsLoaded,
+                $"saved={WindowStateRestorePolicy.ToStateName(plan.State)} applyBounds={plan.ApplyBounds} " +
+                $"savedBounds={saved.Width:0.###}x{saved.Height:0.###}@{saved.Left:0.###},{saved.Top:0.###}");
+
+            if (plan.ApplyBounds && WindowStateRestorePolicy.IsValidBounds(saved))
             {
-                var left = _viewModel.SavedWindowLeft;
-                var top = _viewModel.SavedWindowTop;
+                var width = saved.Width;
+                var height = saved.Height;
+                // issue #71 (RizvanShikhammatov: скриншот 455×822; 7OH: «Я даже меньше
+                // скажу»): восстановленные из профиля размеры НЕ должны сужать окно ниже
+                // минимально допустимых — профиль мог сохранить размер из старой версии
+                // или с маленького монитора, и окно открывалось «сжатым». Зажимаем
+                // восстановленный размер к MinWidth/MinHeight.
+                if (double.IsFinite(MinWidth) && MinWidth > 0)
+                    width = Math.Max(width, MinWidth);
+                if (double.IsFinite(MinHeight) && MinHeight > 0)
+                    height = Math.Max(height, MinHeight);
+
+                var left = saved.Left;
+                var top = saved.Top;
                 if (left == 0 && top == 0)
                 {
                     // Если позиция не сохранена — центрируем окно.
@@ -119,13 +176,185 @@ namespace Workspace1C
                 Width = width;
                 Height = height;
             }
-
-            // Восстанавливаем развёрнутое состояние окна.
-            if (Enum.TryParse<WindowState>(_viewModel.SavedWindowState, out var state) &&
-                state != WindowState.Minimized)
+            else
             {
-                WindowState = state;
+                // Границы не сохранены или невалидны — окно открывается по центру.
+                WindowStartupLocation = WindowStartupLocation.CenterScreen;
             }
+
+            // Issue #171: состояние — ПОСЛЕ границ. Для Maximized применённые размер и
+            // позиция играют роль restore-bounds (размер, к которому окно вернётся при
+            // восстановлении), поэтому они не затирают состояние. Свёрнутое состояние
+            // не восстанавливается (PlanRestore возвращает None).
+            _pendingWindowState = plan.State;
+
+            // Issue #188: сохранённые границы развёрнутого окна — это restore-bounds.
+            // Запоминаем их как снимок: если RestoreBounds в процессе показа
+            // «загрязнится» maximized-размерами, при закрытии будет использован он.
+            _lastRestoreBounds =
+                plan.State == WindowRestoreState.Maximized
+                && WindowStateRestorePolicy.IsValidBounds(saved)
+                    ? saved
+                    : null;
+
+            EnsureSavedWindowState(finalAttempt: false);
+        }
+
+        /// <summary>
+        /// Issue #188: рабочая область текущего монитора в DIP — для проверки, не
+        /// являются ли фактические границы окна maximized-размерами. Позиция и размеры
+        /// приводятся к DIP, потому что <c>ActualWidth/Left</c> окна заданы в DIP, а
+        /// <c>Screen.WorkingArea</c> — в физических пикселях.
+        /// </summary>
+        private WindowLayoutBounds GetCurrentWorkAreaBounds()
+        {
+            try
+            {
+                var dpi = VisualTreeHelper.GetDpi(this);
+                var scaleX = dpi.DpiScaleX > 0 ? dpi.DpiScaleX : 1.0;
+                var scaleY = dpi.DpiScaleY > 0 ? dpi.DpiScaleY : 1.0;
+
+                Forms.Screen? screen = null;
+                try
+                {
+                    var hwnd = new System.Windows.Interop.WindowInteropHelper(this).Handle;
+                    screen = hwnd != IntPtr.Zero
+                        ? Forms.Screen.FromHandle(hwnd)
+                        : Forms.Screen.FromPoint(new Drawing.Point(
+                            (int)Math.Round(Left), (int)Math.Round(Top)));
+                }
+                catch
+                {
+                    screen = null;
+                }
+
+                if (screen is not null)
+                {
+                    var wa = screen.WorkingArea;
+                    return new WindowLayoutBounds(
+                        wa.Width / scaleX, wa.Height / scaleY,
+                        wa.Left / scaleX, wa.Top / scaleY);
+                }
+            }
+            catch
+            {
+                // Рабочая область — вспомогательная информация для политики сохранения.
+            }
+
+            var area = SystemParameters.WorkArea;
+            return new WindowLayoutBounds(area.Width, area.Height, area.Left, area.Top);
+        }
+
+        /// <summary>
+        /// Issue #171: подтверждает сохранённое состояние окна после того, как платформа
+        /// завершила размещение окна. Вызывается при создании HWND (SourceInitialized) и
+        /// на Loaded: к этому моменту окно уже показано, и сброс состояния ограничителем
+        /// рабочей области/пересчётом размещения больше не произойдёт.
+        /// </summary>
+        /// <param name="finalAttempt">
+        /// Истина для последней попытки (после показа окна): снимает ожидание восстановления.
+        /// </param>
+        private void EnsureSavedWindowState(bool finalAttempt)
+        {
+            var state = _pendingWindowState;
+            // Issue #188: фиксируем состояние до/после подтверждения (no-op без флага).
+            WindowStateTrace.Log(
+                "ensureState",
+                WindowState.ToString(),
+                new WindowLayoutBounds(ActualWidth, ActualHeight, Left, Top),
+                new WindowLayoutBounds(RestoreBounds.Width, RestoreBounds.Height, RestoreBounds.Left, RestoreBounds.Top),
+                IsLoaded,
+                $"pending={state} final={finalAttempt}");
+
+            if (state == WindowRestoreState.None)
+                return;
+
+            try
+            {
+                if (WindowState != WindowState.Minimized)
+                {
+                    var target = state == WindowRestoreState.Maximized
+                        ? WindowState.Maximized
+                        : WindowState.Normal;
+                    if (WindowState != target)
+                        WindowState = target;
+                }
+            }
+            catch
+            {
+                // Геометрия окна — вспомогательная возможность: сбой не должен мешать запуску.
+            }
+
+            // Issue #188: состояние применено программно — глиф кнопки приводим к нему
+            // сразу, не полагаясь на событие StateChanged (оно могло не прийти до показа
+            // окна, из-за чего в заголовке оставался 🗖 при развёрнутом окне).
+            SyncWindowControlGlyphs();
+
+            if (finalAttempt)
+            {
+                // Issue #188: после Loaded ограничитель рабочей области/пересчёт
+                // размещения может ещё раз сбросить Maximized в Normal (ApplicationIdle
+                // наступает позже). Подтверждаем состояние одноразово, не зацикливаясь.
+                if (state == WindowRestoreState.Maximized)
+                {
+                    _maximizedReconfirmPending = true;
+                    Dispatcher.BeginInvoke(
+                        new Action(ReconfirmMaximizedState),
+                        System.Windows.Threading.DispatcherPriority.ApplicationIdle);
+                }
+
+                _pendingWindowState = WindowRestoreState.None;
+            }
+        }
+
+        /// <summary>
+        /// Issue #188: одноразовое подтверждение <c>Maximized</c> на ApplicationIdle после
+        /// показа окна. Если состояние сбросилось в <c>Normal</c>, разворачиваем снова —
+        /// иначе закрытое развёрнутым окно открывалось бы «размером как развёрнутое»,
+        /// но в <c>Normal</c>.
+        /// </summary>
+        private void ReconfirmMaximizedState()
+        {
+            if (!_maximizedReconfirmPending)
+                return;
+            _maximizedReconfirmPending = false;
+
+            try
+            {
+                // Issue #188: решение принимает чистая политика. Совпадение фактических
+                // границ с рабочей областью подтверждает сценарий «окно выглядит
+                // развёрнутым, но WindowState == Normal»; потеря сохранённого Maximized
+                // возвращается и тогда, когда применены restore-bounds (окно меньше
+                // рабочей области). Свёрнутое окно не трогаем.
+                var actual = new WindowLayoutBounds(ActualWidth, ActualHeight, Left, Top);
+                var boundsMatchWorkArea = WindowStateRestorePolicy.IsMaximizedSizedBounds(
+                    actual, GetCurrentWorkAreaBounds(), tolerance: 2);
+
+                if (WindowStateRestorePolicy.ShouldReapplyMaximizedAfterStartup(
+                        _viewModel?.SavedWindowState,
+                        WindowState.ToString(),
+                        boundsMatchWorkArea))
+                {
+                    WindowStateTrace.Log(
+                        "reconfirmMaximized",
+                        WindowState.ToString(),
+                        actual,
+                        new WindowLayoutBounds(
+                            RestoreBounds.Width, RestoreBounds.Height,
+                            RestoreBounds.Left, RestoreBounds.Top),
+                        IsLoaded,
+                        $"restoreLostMaximized boundsMatch={boundsMatchWorkArea}");
+                    WindowState = WindowState.Maximized;
+                }
+            }
+            catch
+            {
+                // Геометрия окна — вспомогательная возможность: сбой не должен мешать запуску.
+            }
+
+            // Issue #188: после подтверждения Maximized рисуем 🗗 даже если событие
+            // StateChanged не пришло (повторная установка того же состояния его не будит).
+            SyncWindowControlGlyphs();
         }
 
         /// <summary>
@@ -145,7 +374,9 @@ namespace Workspace1C
 
             // Гарантированно сохраняем все настройки (включая компактный режим) при закрытии,
             // даже если переключатель не был задействован через сеттер.
-            _viewModel.SaveSettings();
+            // issue #182: сначала сбрасываем отложенное (debounce) сохранение — иначе
+            // последняя выбранная строка могла ещё не попасть в settings.json.
+            _viewModel.FlushPendingSettingsSave();
 
             if (!_viewModel.RememberWindowLayout)
             {
@@ -153,17 +384,64 @@ namespace Workspace1C
                 // чтобы при следующем запуске окно не открывалось в старом месте/размере.
                 _viewModel.SaveWindowLayout(0, 0, 0, 0, string.Empty);
             }
-            else if (WindowState == WindowState.Normal)
+            else
             {
-                // Сохраняем только в обычном состоянии, чтобы не сохранить развёрнутое окно как размер по умолчанию.
-                // Берём фактический размер (ActualWidth/ActualHeight): Width/Height равны NaN,
-                // пока размер окна не задан явно (например, на первом запуске нового профиля),
-                // а NaN/бесконечность не сериализуются в JSON и роняли сохранение настроек.
-                SaveValidatedWindowLayout(ActualWidth, ActualHeight, Left, Top, WindowState.ToString());
-            }
-            else if (WindowState == WindowState.Maximized)
-            {
-                SaveValidatedWindowLayout(RestoreBounds.Width, RestoreBounds.Height, RestoreBounds.Left, RestoreBounds.Top, WindowState.ToString());
+                // Issue #188: диагностика перед сохранением (no-op без флага).
+                WindowStateTrace.Log(
+                    "closing",
+                    WindowState.ToString(),
+                    new WindowLayoutBounds(ActualWidth, ActualHeight, Left, Top),
+                    new WindowLayoutBounds(RestoreBounds.Width, RestoreBounds.Height, RestoreBounds.Left, RestoreBounds.Top),
+                    IsLoaded,
+                    "beforeSave");
+
+                // Issue #171: что сохранять — решает чистая политика (одинаково с Avalonia).
+                // Свёрнутое окно макет не перезаписывает; обычное сохраняется фактическими
+                // размерами; развёрнутое — состоянием Maximized с restore-bounds, а если
+                // restore-bounds недоступны (окно развёрнуто с самого старта) — ранее
+                // сохранёнными границами. Раньше невалидные границы отменяли сохранение
+                // целиком, и на диск оставалось прежнее состояние Normal — из-за этого
+                // окно открывалось «размером как развёрнутое, но в состоянии Normal».
+                // Width/Height равны NaN, пока размер окна не задан явно (например, на
+                // первом запуске нового профиля), а NaN/бесконечность не сериализуются
+                // в JSON и роняли сохранение настроек — политика такие значения отбрасывает.
+                var savePlan = WindowStateRestorePolicy.PlanSave(
+                    WindowState.ToString(),
+                    new WindowLayoutBounds(ActualWidth, ActualHeight, Left, Top),
+                    new WindowLayoutBounds(
+                        RestoreBounds.Width, RestoreBounds.Height,
+                        RestoreBounds.Left, RestoreBounds.Top),
+                    new WindowLayoutBounds(
+                        _viewModel.SavedWindowWidth, _viewModel.SavedWindowHeight,
+                        _viewModel.SavedWindowLeft, _viewModel.SavedWindowTop),
+                    // Issue #188: снимок restore-bounds, рабочая область и минимальные
+                    // размеры — чтобы при Normal с maximized-размерами сохранить
+                    // нормальный размер, а не «развёрнутый».
+                    _lastRestoreBounds,
+                    GetCurrentWorkAreaBounds(),
+                    tolerance: 2,
+                    minWidth: MinWidth,
+                    minHeight: MinHeight);
+
+                // Issue #188: результат решения политики сохранения (no-op без флага).
+                WindowStateTrace.Log(
+                    "closingPlan",
+                    WindowState.ToString(),
+                    null,
+                    null,
+                    IsLoaded,
+                    $"save={savePlan.Save} state={WindowStateRestorePolicy.ToStateName(savePlan.State)} " +
+                    $"boundsValid={savePlan.BoundsValid}");
+
+                if (savePlan.Save)
+                {
+                    // Нет валидных границ — пишем нули («размер не сохранён»), но состояние
+                    // фиксируем всегда: именно его потеря и была причиной дефекта.
+                    var bounds = savePlan.BoundsValid ? savePlan.Bounds : default;
+                    _viewModel.SaveWindowLayout(
+                        bounds.Width, bounds.Height, bounds.Left, bounds.Top,
+                        WindowStateRestorePolicy.ToStateName(savePlan.State));
+                }
             }
 
             if (!_forceClose && _viewModel.CloseToTray)
@@ -190,25 +468,6 @@ namespace Workspace1C
         }
 
         /// <summary>
-        /// Сохраняет геометрию окна, отбрасывая невалидные значения.
-        /// Width/Height (и RestoreBounds на первом запуске профиля) могут быть NaN,
-        /// нулём или бесконечностью — такие числа не сериализуются в JSON и роняли бы
-        /// сохранение настроек. В этом случае раскладку не перезаписываем, оставляя
-        /// прежние значения (прочие настройки сохраняются отдельно через SaveSettings).
-        /// </summary>
-        private void SaveValidatedWindowLayout(double width, double height, double left, double top, string state)
-        {
-            if (double.IsNaN(width) || double.IsInfinity(width) || width <= 0 ||
-                double.IsNaN(height) || double.IsInfinity(height) || height <= 0 ||
-                double.IsNaN(left) || double.IsInfinity(left) ||
-                double.IsNaN(top) || double.IsInfinity(top))
-            {
-                return;
-            }
-            _viewModel.SaveWindowLayout(width, height, left, top, state);
-        }
-
-        /// <summary>
         /// Обработчик кнопки «Выход» в правой панели.
         /// Всегда полностью завершает работу приложения, игнорируя настройку
         /// «Закрывать в трей» (в отличие от обычного закрытия окна).
@@ -228,9 +487,11 @@ namespace Workspace1C
         /// <summary>Переключатель компактного режима на верхней панели: применяет сразу и сохраняет.</summary>
         private void OnCompactMode_Toggled(object sender, RoutedEventArgs e)
         {
-            if (CompactModeButton is null || _viewModel is null)
+            // Навигация 1.0.1.99: переключатель компактного режима перенесён
+            // в «Ещё» → «Блокировка» → «Компактный режим».
+            if (_viewModel is null)
                 return;
-            _viewModel.ApplyCompactMode(CompactModeButton.IsChecked == true);
+            _viewModel.ApplyCompactMode(!_viewModel.CompactMode);
         }
 
         /// <summary>
@@ -260,6 +521,15 @@ namespace Workspace1C
             if (e.PropertyName == nameof(MainViewModel.CompactMode))
             {
                 QueueHeaderAlign();
+                // Issue #130: в компактном режиме линии сетки чуть контрастнее.
+                RefreshGridLines();
+                // Issue #194 (1.0.1.147): ThemeManager.ApplyCompact (и, значит,
+                // ThemeManager.IsCompactMode) выполняется ПОСЛЕ установки свойства
+                // CompactMode, поэтому пересчёт геометрии кнопок шапки из политики
+                // откладываем до Loaded-приоритета — к этому моменту IsCompactMode уже
+                // актуален.
+                Dispatcher.BeginInvoke(new Action(ApplyTitleBarButtonMetrics),
+                    System.Windows.Threading.DispatcherPriority.Loaded);
             }
             else if (e.PropertyName == nameof(MainViewModel.SearchText))
             {
@@ -276,10 +546,45 @@ namespace Workspace1C
                 // заголовок и все уже созданные строки баз.
                 Dispatcher.BeginInvoke(new Action(ApplyColumnOrder), System.Windows.Threading.DispatcherPriority.Loaded);
             }
+            else if (e.PropertyName == nameof(MainViewModel.SavedTheme))
+            {
+                // Issue #130: смена темы заменяет ресурс BorderBrushColor. Линии сетки
+                // перерисовываем ПОСЛЕ применения ресурсов темы — иначе они остаются
+                // с кистью, захваченной до переключения (после тёмной темы — чёрные,
+                // лечилось только повторным переключением тёмной темы и компактности).
+                RefreshGridLinesAfterThemeChange();
+            }
             else if (e.PropertyName == nameof(MainViewModel.ShowTags))
             {
                 Dispatcher.BeginInvoke(new Action(RefreshTagRowVisibility), System.Windows.Threading.DispatcherPriority.Loaded);
             }
+        }
+
+        // Признак того, что перерисовка линий сетки после смены темы уже стоит
+        // в очереди диспетчера (issue #130): тема может уведомить несколькими
+        // событиями подряд (вариант темы, полноценная тема, предпросмотр).
+        private bool _gridLinesThemeRefreshQueued;
+
+        /// <summary>
+        /// Перерисовка линий сетки после смены темы (issue #130). Ресурс
+        /// <c>BorderBrushColor</c> заменяется при применении темы, поэтому линии
+        /// пересоздаются уже с новой кистью. Выполняется отложенно на
+        /// <see cref="System.Windows.Threading.DispatcherPriority.Loaded"/>, когда
+        /// ресурсы темы гарантированно применены, — по образцу
+        /// <see cref="QueueHeaderAlign"/> и <see cref="ApplyColumnOrder"/>.
+        /// Без этого после переключения тёмной темы линии оставались чёрными до
+        /// повторного переключения тумблеров темы и компактности.
+        /// </summary>
+        private void RefreshGridLinesAfterThemeChange()
+        {
+            if (_gridLinesThemeRefreshQueued)
+                return;
+            _gridLinesThemeRefreshQueued = true;
+            Dispatcher.BeginInvoke(new Action(() =>
+            {
+                _gridLinesThemeRefreshQueued = false;
+                RefreshGridLines();
+            }), System.Windows.Threading.DispatcherPriority.Loaded);
         }
 
         /// <summary>
@@ -290,10 +595,42 @@ namespace Workspace1C
         /// </summary>
         private void OnWindowLoaded(object sender, RoutedEventArgs e)
         {
+            // Issue #188: окно показано — фиксируем фактическую геометрию (no-op без флага).
+            WindowStateTrace.Log(
+                "loaded",
+                WindowState.ToString(),
+                new WindowLayoutBounds(ActualWidth, ActualHeight, Left, Top),
+                new WindowLayoutBounds(RestoreBounds.Width, RestoreBounds.Height, RestoreBounds.Left, RestoreBounds.Top),
+                IsLoaded);
+
+            // Единый горизонтальный промежуток между кнопками шапки (issue #179,
+            // уточнение 7OH 1.0.1.136): та же метрика, что у дочерних окон.
+            // WPF StackPanel не имеет Spacing, поэтому зазор задаётся Margin'ом.
+            if (FindName("TitleBarButtonsPanel") is System.Windows.Controls.Panel titleButtons)
+                WindowChromeHelper.ApplyWindowButtonSpacing(
+                    titleButtons, Themes.ThemeManager.IsCompactMode);
+
+            // Issue #171: окно уже показано — окончательно подтверждаем сохранённое
+            // состояние (Maximized/Normal), чтобы ограничитель рабочей области или
+            // пересчёт размещения не оставили окно «размером как развёрнутое» в Normal.
+            EnsureSavedWindowState(finalAttempt: true);
+            // Issue #188: Loaded — последняя гарантированная точка, когда разметка
+            // заголовка уже готова: синхронизируем нарисованный глиф с состоянием.
+            SyncWindowControlGlyphs();
+
             AttachTreeScrollHandler();
             // Внешний общий ScrollViewer и вынесенная вертикальная полоса (issue #309):
             // подписки на изменение вьюпорта/значения и отступ полосы под заголовком.
             AttachListScrollHandler();
+
+            // Issue #130: единый слой вертикальных линий зависит от высоты области
+            // списка и масштаба DPI. Пересчитываем его после изменения размеров и
+            // при смене DPI: толщина линии — один физический пиксель (1 / dpiScale),
+            // иначе на 125/150 % линия занимает две колонки пикселей.
+            if (ListContentGrid is not null)
+                ListContentGrid.SizeChanged += (_, _) => RefreshGridLinesOverlay();
+            DpiChanged += (_, _) => RefreshGridLines();
+
             if (MainTree is not null)
             {
                 MainTree.Loaded += (_, __) => AttachTreeScrollHandler();
@@ -339,6 +676,12 @@ namespace Workspace1C
                 QueueHeaderAlign();
             }
 
+            // Issue #194 (1.0.1.147): после применения компактного режима пересчитываем
+            // геометрию кнопок шапки из общей политики — она не зависит от того, заменён
+            // ли Style кнопок (UpdateTitleBarAppearance), поэтому компактные метрики
+            // больше не теряются.
+            ApplyTitleBarButtonMetrics();
+
             // Финальная стабилизация после полной материализации строк дерева: ApplicationIdle
             // (и повторные проходы стабилизирующего цикла) гарантируют, что строки уже
             // реализованы и замер выравнивания корректен (тот же приём, что в
@@ -351,6 +694,9 @@ namespace Workspace1C
             // Монитор запущенных баз (индикатор «зелёная точка»): первый опрос
             // сразу, далее раз в 10 секунд, пока окно открыто.
             _viewModel.StartRunningBasesMonitor();
+
+            // Общие списки баз отдела (1.0.0.69): синхронизация при запуске и по интервалу.
+            _viewModel.StartSharedListsAutoSync();
         }
 
         /// <summary>
@@ -482,6 +828,47 @@ namespace Workspace1C
         }
 
         /// <summary>
+        /// Issue #120: выбор окна при нескольких запущенных экземплярах
+        /// 1С:Предприятия — контекстное меню у строки (двойной щелчок при
+        /// запущенном Предприятии); переход к выбранному окну.
+        /// <para>
+        /// Issue #120 (v1.0.1.55, 7OH): меню открывается У МЕСТА двойного щелчка
+        /// (<see cref="PlacementMode.MousePoint"/> — раньше Placement=Bottom уводило
+        /// меню «фиг знает куда» за пределы окна) и в стиле текущей темы
+        /// (ModernContextMenu, как у всех контекстных меню программы).
+        /// </para>
+        /// </summary>
+        private void OpenRunningWindowPicker(FrameworkElement placementTarget,
+            System.Collections.Generic.IReadOnlyList<RunningWindowInfo> windows)
+        {
+            try
+            {
+                var menu = new ContextMenu
+                {
+                    Style = FindResource("ModernContextMenu") as Style
+                };
+                foreach (var window in windows)
+                {
+                    var captured = window;
+                    var item = new MenuItem
+                    {
+                        Header = RunningWindowPlanner.FormatWindowTitle(captured)
+                    };
+                    item.Click += (_, _) => _viewModel.ActivateWindowByHandle(captured.Handle);
+                    menu.Items.Add(item);
+                }
+
+                menu.PlacementTarget = placementTarget;
+                menu.Placement = PlacementMode.MousePoint;
+                menu.IsOpen = true;
+            }
+            catch
+            {
+                // Показ меню выбора не должен ломать интерфейс.
+            }
+        }
+
+        /// <summary>
         /// Выполняет «двойной клик» по базе (issue #328): действие по настройке
         /// (функция №28 StartManager) — «1С:Предприятие», «Конфигуратор» или
         /// «Ничего». Общая точка для двойного клика мышью и клавиши Enter.
@@ -491,26 +878,139 @@ namespace Workspace1C
             if (infobase is null)
                 return;
 
-            // Отбор «Только запущенные» (issue #339): вместо глобальной настройки
-            // двойной клик/Enter активируют окно уже запущенной базы.
+            // Отбор «Только запущенные» / вкладка «Запущенные» (issue #339): двойной
+            // клик/Enter активируют окно уже запущенной базы. Issue #120 (v1.0.1.55,
+            // 7OH): при нескольких запущенных приложениях базы (Предприятие и/или
+            // Конфигуратор) — предлагается выбор окна, а не активация «по очереди».
+            // Issue #153: флаг принадлежит КОНКРЕТНОЙ записи — у второй записи с тем же
+            // подключением, но другой учётной записью, он не выставлен, поэтому клик
+            // уходит в обычный запуск под её учётными данными.
             if (_viewModel.IsListModeRunning && infobase.IsRunning)
             {
-                _viewModel.ActivateRunningInfobase(infobase);
+                ActivateAllWindowsOrNothing(infobase, nothingAction: false);
                 return;
             }
 
             var dblAction = _viewModel.ResolveDoubleClickAction(infobase);
+
+            // Issue #120 (v1.0.1.55, 7OH): при действии «Ничего», если база сейчас
+            // запущена (Предприятие и/или Конфигуратор), двойной щелчок предлагает
+            // выбор окна. Issue #120 (v1.0.1.58, RafaIS): меню выбора — только при
+            // отключённой колонке «Действия»; при включённой колонке двойной клик
+            // с «Ничего» ничего не делает (не путает — запуск кнопками).
             if (dblAction == Workspace1C.Models.DoubleClickAction.None)
+            {
+                if (infobase.IsRunning)
+                    ActivateAllWindowsOrNothing(infobase, nothingAction: true);
                 return;
+            }
+
+            // Issue #120 (v1.0.1.55): действие «Активировать окно» — переход к
+            // открытому окну Предприятия/Конфигуратора (одно — напрямую, несколько —
+            // выбор окна; окон нет — ничего). Меню выбора — только при отключённой
+            // колонке «Действия» (issue #120 v1.0.1.58, RafaIS).
+            if (dblAction == Workspace1C.Models.DoubleClickAction.ActivateWindow)
+            {
+                ActivateAllWindowsOrNothing(infobase, nothingAction: false);
+                return;
+            }
+
             if (dblAction == Workspace1C.Models.DoubleClickAction.Configurator
                 && _viewModel.LaunchConfiguratorCommand.CanExecute(null))
             {
+                // Issue #120: запуск Конфигуратора сам активирует открытое окно
+                // (MainViewModel.LaunchCoreAsync → TryActivateConfiguratorWindow) —
+                // при запущенном Конфигураторе новая сессия не открывается.
                 _viewModel.LaunchConfiguratorCommand.Execute(null);
             }
             else if (_viewModel.LaunchEnterpriseCommand.CanExecute(null))
             {
+                // Issue #120 (v1.0.1.54): при запущенном Предприятии двойной щелчок
+                // сначала активирует уже открытое окно; новый экземпляр запускается
+                // только если запущенного нет (окна не найдены).
+                if (infobase.IsEnterpriseRunning)
+                {
+                    ActivateRunningEnterpriseOrLaunch(infobase);
+                    return;
+                }
                 _viewModel.LaunchEnterpriseCommand.Execute(null);
             }
+        }
+
+        /// <summary>
+        /// Issue #120 (v1.0.1.55): двойной щелчок при действии «Ничего»/«Активировать
+        /// окно» (и двойной клик на вкладке «Запущенные», 7OH): перечисляются ВСЕ
+        /// открытые окна базы — и Предприятие, и Конфигуратор. Одно окно активируется
+        /// напрямую, несколько — меню выбора у курсора («Предприятие/Конфигуратор +
+        /// время запуска»), окон нет — ничего не происходит (действие «Ничего»).
+        /// Перечисление окон идёт вне UI-потока.
+        /// </summary>
+        private void ActivateAllWindowsOrNothing(Infobase infobase, bool nothingAction)
+        {
+            // Issue #153: активация окна допустима только для запущенной записи.
+            // Иначе у второй записи с тем же подключением (другая учётная запись)
+            // действие «Активировать окно» поднимало бы чужое окно вместо запуска.
+            if (!infobase.IsRunning)
+                return;
+
+            // Issue #120 (v1.0.1.58, RafaIS): правило показа меню выбора окна —
+            // только при отключённой колонке «Действия» (см. PlanAllWindowsDoubleClick);
+            // «Ничего» при включённой колонке — ничего, «Активировать окно»/вкладка
+            // «Запущенные» — первое окно.
+            var showActionsColumn = _viewModel.ShowActionsColumn;
+            System.Threading.Tasks.Task.Run(() => _viewModel.GetRunningWindowsSafeAll(infobase))
+                .ContinueWith(t =>
+                {
+                    var windows = t.Result;
+                    switch (RunningWindowPlanner.PlanAllWindowsDoubleClick(
+                                windows.Count, showActionsColumn, nothingAction))
+                    {
+                        case RunningWindowAction.ActivateSingle:
+                            _viewModel.ActivateWindowByHandle(windows[0].Handle);
+                            break;
+                        case RunningWindowAction.ShowPicker:
+                            OpenRunningWindowPicker(this, windows);
+                            break;
+                    }
+                }, System.Threading.Tasks.TaskScheduler.FromCurrentSynchronizationContext());
+        }
+
+        /// <summary>
+        /// Issue #120 (v1.0.1.54): двойной щелчок при запущенном Предприятии —
+        /// активация открытого окна вместо запуска нового экземпляра. Одно окно —
+        /// активируется напрямую; несколько — меню выбора; окон нет (флаг монитора
+        /// устарел, matcher процессов не распознал клиент, WMI недоступен) —
+        /// fallback на обычный запуск + запись в журнал (диагностика «клик не
+        /// работает»). Перечисление окон идёт через обход процессов — вне UI-потока.
+        /// </summary>
+        private void ActivateRunningEnterpriseOrLaunch(Infobase infobase)
+        {
+            System.Threading.Tasks.Task.Run(() =>
+            {
+                var windows = _viewModel.GetRunningWindowsSafe(infobase, RunningKind.Enterprise);
+                if (windows.Count == 0)
+                    _viewModel.LogRunningWindowMiss(infobase, RunningKind.Enterprise);
+                return windows;
+            })
+            .ContinueWith(t =>
+            {
+                var windows = t.Result;
+                // Issue #120 (v1.0.1.58, RafaIS): меню выбора окна при двойном щелчке —
+                // только при отключённой колонке «Действия»; при включённой — первое окно.
+                switch (RunningWindowPlanner.PlanEnterpriseDoubleClick(
+                            windows.Count, _viewModel.ShowActionsColumn))
+                {
+                    case RunningWindowAction.ActivateSingle:
+                        _viewModel.ActivateWindowByHandle(windows[0].Handle);
+                        break;
+                    case RunningWindowAction.ShowPicker:
+                        OpenRunningWindowPicker(this, windows);
+                        break;
+                    default:
+                        _viewModel.LaunchEnterpriseCommand.Execute(null);
+                        break;
+                }
+            }, System.Threading.Tasks.TaskScheduler.FromCurrentSynchronizationContext());
         }
 
         /// <summary>
@@ -679,6 +1179,12 @@ namespace Workspace1C
                 return;
             }
 
+            // Issue #112: ПКМ по дереву отменяет «призрак» перетаскивания — payload,
+            // запомненный в ЛКМ-MouseDown, не должен переживать контекстное меню
+            // и срабатывать drop-ом после закрытия меню/снятия фильтра.
+            _draggedData = null;
+            _dragStartPoint = default;
+
             // Если клик попал по строке базы или группы, выделяем её. Модификаторы
             // Ctrl/Shift намеренно игнорируются: они меняют мультивыделение только
             // при ЛЕВОМ клике (OnInfobaseTree_PreviewMouseLeftButtonDown), а правый
@@ -700,6 +1206,16 @@ namespace Workspace1C
                     _viewModel.SelectedInfobase = null;
                     _viewModel.SelectedGroupNode = groupNode;
                     break;
+                // Issue #113: служебный узел «Без группы» (Group == null, маркер NoGroup)
+                // тоже выделяется по ПКМ — иначе меню строится по предыдущему контексту
+                // (группе или базе), а команды применяются не к тому элементу.
+                case GroupNodeViewModel noGroupNode
+                        when noGroupNode.Group is null &&
+                             string.Equals(noGroupNode.Marker, GroupNodeViewModel.NoGroupMarker, StringComparison.Ordinal):
+                    treeViewItem.IsSelected = true;
+                    _viewModel.SelectedInfobase = null;
+                    _viewModel.SelectedGroupNode = noGroupNode;
+                    break;
             }
         }
 
@@ -711,6 +1227,20 @@ namespace Workspace1C
         /// перехватываются, чтобы они продолжали работать.
         /// </summary>
         private void OnInfobaseTree_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+        {
+            // issue #96: защитная обёртка клик-конвейера. При исключении — полный стек,
+            // версия, ОС, имя обработчика и Id базы в журнал + содержательный диалог
+            // (вместо голого «Ошибка интерфейса»); приложение продолжает работу.
+            // Поведение без исключения не меняется (регресс #340/#326/#97 обязателен).
+            UiExceptionGuard.Guard(
+                nameof(OnInfobaseTree_PreviewMouseLeftButtonDown),
+                () => OnInfobaseTree_PreviewMouseLeftButtonDownCore(sender, e),
+                () => $"ClickCount={e.ClickCount}, " +
+                      $"selected={_viewModel?.SelectedInfobase?.Id ?? "null"}, " +
+                      $"modifiers={Keyboard.Modifiers}");
+        }
+
+        private void OnInfobaseTree_PreviewMouseLeftButtonDownCore(object sender, MouseButtonEventArgs e)
         {
             // issue #340 (новая стратегия): клик, которым закрыли контекстное меню, после
             // освобождения захвата попапа WPF повторно доставляет в дерево «хвост» того же
@@ -981,6 +1511,16 @@ namespace Workspace1C
         /// </summary>
         private void OnInfobaseTree_PreviewMouseLeftButtonUp(object sender, MouseButtonEventArgs e)
         {
+            // issue #96: та же защитная обёртка, что и для MouseDown (см. выше).
+            UiExceptionGuard.Guard(
+                nameof(OnInfobaseTree_PreviewMouseLeftButtonUp),
+                () => OnInfobaseTree_PreviewMouseLeftButtonUpCore(sender, e),
+                () => $"selected={_viewModel?.SelectedInfobase?.Id ?? "null"}, " +
+                      $"modifiers={Keyboard.Modifiers}");
+        }
+
+        private void OnInfobaseTree_PreviewMouseLeftButtonUpCore(object sender, MouseButtonEventArgs e)
+        {
             // B-1 (0.3.9.311): БЕЗУСЛОВНАЯ запись MouseUp по дереву — те же поля, что
             // у MouseDown (координаты, цель, модификаторы, состояние снимка). Прежняя
             // запись писалась только при сбросе снимка и не оставляла следа для
@@ -1061,10 +1601,13 @@ namespace Workspace1C
 
         // ======================= Пакетные операции (0.3.9.90) =======================
 
-        /// <summary>Назначить теги всем базам мультивыделения (issue #315).</summary>
+        /// <summary>
+        /// Назначить теги всем целевым базам — мультивыделению либо выбранной группе
+        /// (issue #315; группа — issue #137: guard раньше считал только мультивыделение).
+        /// </summary>
         private void OnBatchAssignTag_Click(object sender, RoutedEventArgs e)
         {
-            if (_viewModel is null || _viewModel.BatchSelectedCount == 0)
+            if (_viewModel is null || _viewModel.BatchOperationTargetCountIncludingGroup == 0)
                 return;
             var dlg = new TagPickWindow(_viewModel.AvailableTags)
             {
@@ -1078,10 +1621,13 @@ namespace Workspace1C
             _viewModel.ClearBatchSelection();
         }
 
-        /// <summary>Переместить все базы мультивыделения в выбранную группу.</summary>
+        /// <summary>
+        /// Переместить целевые базы (мультивыделение либо выбранную группу) в другую
+        /// группу (issue #137: для группы пункт молча ничего не делал).
+        /// </summary>
         private void OnBatchMoveToGroup_Click(object sender, RoutedEventArgs e)
         {
-            if (_viewModel is null || _viewModel.BatchSelectedCount == 0)
+            if (_viewModel is null || _viewModel.BatchOperationTargetCountIncludingGroup == 0)
                 return;
             var picker = new GroupPickerWindow(
                 _viewModel.Groups,
@@ -1095,37 +1641,126 @@ namespace Workspace1C
             _viewModel.ClearBatchSelection();
         }
 
-        /// <summary>Добавить все базы мультивыделения в избранное.</summary>
+        /// <summary>
+        /// Добавить целевые базы (мультивыделение либо группу) в избранное
+        /// (issue #137: для группы пункт молча ничего не делал).
+        /// </summary>
         private void OnBatchAddFavorites_Click(object sender, RoutedEventArgs e)
         {
-            if (_viewModel is null || _viewModel.BatchSelectedCount == 0)
+            if (_viewModel is null || _viewModel.BatchOperationTargetCountIncludingGroup == 0)
                 return;
             _viewModel.AddBatchToFavorites();
+            _viewModel.ClearBatchSelection();
+        }
+
+        /// <summary>
+        /// Групповой запуск «Предприятие» по выделенным базам/группе
+        /// (issue #85, v1.0.1.43): подтверждение, последовательный запуск, сводка.
+        /// </summary>
+        private void OnBatchRunEnterprise_Click(object sender, RoutedEventArgs e)
+        {
+            if (_viewModel is null || _viewModel.BatchOperationTargetCountIncludingGroup == 0)
+                return;
+            _viewModel.ExecuteBatchLaunchEnterpriseForSelected();
+            _viewModel.ClearBatchSelection();
+        }
+
+        /// <summary>
+        /// Групповой запуск «Конфигуратор» по выделенным базам/группе
+        /// (issue #85, v1.0.1.43): подтверждение, последовательный запуск, сводка.
+        /// </summary>
+        private void OnBatchRunConfigurator_Click(object sender, RoutedEventArgs e)
+        {
+            if (_viewModel is null || _viewModel.BatchOperationTargetCountIncludingGroup == 0)
+                return;
+            _viewModel.ExecuteBatchLaunchConfiguratorForSelected();
             _viewModel.ClearBatchSelection();
         }
 
         /// <summary>Выполнить сценарий резервирования для всех баз мультивыделения.</summary>
         private async void OnBatchRunBackup_Click(object sender, RoutedEventArgs e)
         {
-            if (_viewModel is null || _viewModel.BatchSelectedCount == 0)
+            // v100120: async void — исключение не должно уходить в глобальный обработчик
+            // без контекста операции (аудит async void, шаблон RelayCommand.Execute).
+            try
+            {
+                if (_viewModel is null || _viewModel.BatchOperationTargetCountIncludingGroup == 0)
+                    return;
+                await _viewModel.RunBatchBackupAsync();
+                _viewModel.ClearBatchSelection();
+            }
+            catch (Exception ex)
+            {
+                try { AppServices.TryGetService<Services.IAppLogger>()?.Error("Ошибка массового резервирования", ex); } catch { /* лог не роняет обработчик */ }
+            }
+        }
+
+        /// <summary>Массовая выгрузка выделенных баз/группы в DT/CF с шаблоном имени (issue #92; группа — issue #85).</summary>
+        private void OnBatchDumpDtCf_Click(object sender, RoutedEventArgs e)
+        {
+            if (_viewModel is null || _viewModel.BatchOperationTargetCountIncludingGroup == 0)
                 return;
-            await _viewModel.RunBatchBackupAsync();
+            _viewModel.ExecuteBatchDumpForSelected();
             _viewModel.ClearBatchSelection();
         }
 
-        /// <summary>Проверить доступность баз мультивыделения.</summary>
+        /// <summary>Массовая загрузка конфигурации из .cf по выделенным базам/группе (issue #92; группа — issue #85).</summary>
+        private void OnBatchLoadCf_Click(object sender, RoutedEventArgs e)
+        {
+            if (_viewModel is null || _viewModel.BatchOperationTargetCountIncludingGroup == 0)
+                return;
+            _viewModel.ExecuteBatchLoadCfForSelected();
+            _viewModel.ClearBatchSelection();
+        }
+
+        /// <summary>Пакетная блокировка сеансов выделенных баз/группы (issue #85, v1.0.1.32).</summary>
+        private void OnBatchLockSessions_Click(object sender, RoutedEventArgs e)
+        {
+            if (_viewModel is null || _viewModel.BatchOperationTargetCountIncludingGroup == 0)
+                return;
+            _viewModel.ExecuteBatchLockSessionsForSelected();
+            _viewModel.ClearBatchSelection();
+        }
+
+        /// <summary>Пакетная разблокировка сеансов выделенных баз/группы (issue #85, v1.0.1.32).</summary>
+        private void OnBatchUnlockSessions_Click(object sender, RoutedEventArgs e)
+        {
+            if (_viewModel is null || _viewModel.BatchOperationTargetCountIncludingGroup == 0)
+                return;
+            _viewModel.ExecuteBatchUnlockSessionsForSelected();
+            _viewModel.ClearBatchSelection();
+        }
+
+        /// <summary>
+        /// Массовая загрузка cf через Конфигуратор по выделенным базам/группе
+        /// (issue #106, автор aepkugesi): опции перед загрузкой (выгрузка .dt,
+        /// завершение сеансов, блокировка начала сеансов, блокировка регламентных
+        /// заданий), загрузка — /LoadCfg + /UpdateDBCfg.
+        /// </summary>
+        private void OnBatchMassLoadCf_Click(object sender, RoutedEventArgs e)
+        {
+            if (_viewModel is null || _viewModel.BatchOperationTargetCountIncludingGroup == 0)
+                return;
+            _viewModel.ExecuteMassLoadCfForSelected();
+            _viewModel.ClearBatchSelection();
+        }
+
+        /// <summary>Проверить доступность целевых баз — мультивыделения либо группы.</summary>
         private void OnBatchCheckAvailability_Click(object sender, RoutedEventArgs e)
         {
-            if (_viewModel is null || _viewModel.BatchSelectedCount == 0)
+            if (_viewModel is null || _viewModel.BatchOperationTargetCountIncludingGroup == 0)
                 return;
             _viewModel.CheckBatchAvailability();
             _viewModel.ClearBatchSelection();
         }
 
-        /// <summary>Удалить все базы мультивыделения (общее окно подтверждения по каждой).</summary>
+        /// <summary>
+        /// Удалить целевые базы — мультивыделение либо группу (по каждой базе отдельное
+        /// окно подтверждения с её именем).
+        /// </summary>
         private void OnBatchDelete_Click(object sender, RoutedEventArgs e)
         {
-            if (_viewModel is null || _viewModel.BatchSelectedCount == 0)
+            if (_viewModel is null || _viewModel.BatchOperationTargetCountIncludingGroup == 0)
                 return;
             _viewModel.DeleteBatch();
             _viewModel.ClearBatchSelection();
@@ -1138,7 +1773,7 @@ namespace Workspace1C
         /// </summary>
         private void OnBatchConnectionReplace_Click(object sender, RoutedEventArgs e)
         {
-            if (_viewModel is null || _viewModel.BatchSelectedCount == 0)
+            if (_viewModel is null || _viewModel.BatchOperationTargetCountIncludingGroup == 0)
                 return;
             var candidates = _viewModel.GetConnectionReplaceCandidates(ConnectionReplaceScope.BatchSelected);
             if (candidates.Count == 0)
@@ -1172,6 +1807,30 @@ namespace Workspace1C
                 onUndone: _viewModel.UndoLastConnectionReplace);
             var win = new ConnectionReplaceWindow(vm) { Owner = this };
             win.ShowDialog();
+        }
+
+        /// <summary>
+        /// «Сменить платформу» («Для выделенных (N)…», issue #54, переработка): открывает
+        /// отдельное окно выбора версии платформы из установленных; по «ОК» заменяет её
+        /// выделенным базам через <see cref="ConnectionReplacementPlanner.ApplyPlatform"/> и
+        /// мост MainViewModel (та же undo-история и персистентность, что у замены строк).
+        /// После закрытия окна выделение снимается (как у остальных пакетных операций).
+        /// </summary>
+        private void OnBatchChangePlatform_Click(object sender, RoutedEventArgs e)
+        {
+            if (_viewModel is null || _viewModel.BatchOperationTargetCountIncludingGroup == 0)
+                return;
+            var candidates = _viewModel.GetConnectionReplaceCandidates(ConnectionReplaceScope.BatchSelected);
+            if (candidates.Count == 0)
+                return;
+            var vm = new PlatformChangeViewModel(
+                candidates,
+                installedPlatformVersions: _viewModel.InstalledPlatformVersions,
+                installedPlatformInfos: PlatformVersionService.FindInstalledVersionInfos(_viewModel.AdditionalPlatformSearchPaths),
+                onApplied: _viewModel.ApplyConnectionReplace);
+            var win = new PlatformChangeWindow(vm) { Owner = this };
+            win.ShowDialog();
+            _viewModel.ClearBatchSelection();
         }
 
         /// <summary>

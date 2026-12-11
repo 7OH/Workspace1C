@@ -43,32 +43,41 @@ public partial class MainViewModel
     /// <summary>Выполняет сценарий: одиночный — сразу, несколько — выбор в окне.</summary>
     private async void ExecuteRunScriptForSelected()
     {
-        var infobase = SelectedInfobase;
-        if (infobase is null)
+        // v100120: фоновый async void — исключение не должно уходить в глобальный
+        // обработчик без контекста операции (аудит async void, шаблон RelayCommand.Execute).
+        try
         {
-            _dialogs.ShowWarning(LocalizationManager.T("Script.NoBaseSelected"), LocalizationManager.T("Script.RunTitle"));
-            return;
-        }
+            var infobase = SelectedInfobase;
+            if (infobase is null)
+            {
+                _dialogs.ShowWarning(LocalizationManager.T("Script.NoBaseSelected"), LocalizationManager.T("Script.RunTitle"));
+                return;
+            }
 
-        var store = AppServices.GetRequiredService<IScriptScenarioStore>();
-        var scenarios = store.LoadAll();
-        if (scenarios.Count == 0)
+            var store = AppServices.GetRequiredService<IScriptScenarioStore>();
+            var scenarios = store.LoadAll();
+            if (scenarios.Count == 0)
+            {
+                _dialogs.ShowInfo(LocalizationManager.T("Script.NoneConfigured"), LocalizationManager.T("Script.RunTitle"));
+                return;
+            }
+
+            if (scenarios.Count == 1)
+            {
+                await RunScriptAsync(infobase, scenarios[0]);
+                return;
+            }
+
+            var win = new Workspace1C.ScriptPickWindow(infobase, this);
+            // Настоящая модальность (issue #291): владелец — главное окно, как в
+            // ExecuteShowScriptsSettings.
+            win.Owner = System.Windows.Application.Current.MainWindow;
+            win.ShowDialog();
+        }
+        catch (Exception ex)
         {
-            _dialogs.ShowInfo(LocalizationManager.T("Script.NoneConfigured"), LocalizationManager.T("Script.RunTitle"));
-            return;
+            try { AppServices.TryGetService<Services.IAppLogger>()?.Error("Ошибка запуска сценария скрипта", ex); } catch { /* лог не роняет команду */ }
         }
-
-        if (scenarios.Count == 1)
-        {
-            await RunScriptAsync(infobase, scenarios[0]);
-            return;
-        }
-
-        var win = new Workspace1C.ScriptPickWindow(infobase, this);
-        // Настоящая модальность (issue #291): владелец — главное окно, как в
-        // ExecuteShowScriptsSettings.
-        win.Owner = System.Windows.Application.Current.MainWindow;
-        win.ShowDialog();
     }
 
     /// <summary>
@@ -81,7 +90,13 @@ public partial class MainViewModel
         if (infobase is null || scenario is null)
             return;
 
-        var values = ScriptParameterResolver.BuildValueMap(infobase);
+        // Логин/пароль, которые реально подставятся при запуске базы: у базы без
+        // собственной авторизации это общая авторизация (issue #57) — сценарий должен
+        // «понимать все свойства базы», в т.ч. логин (issue #67). Контекст платформы
+        // даёт токены %full_launch_*%, %full_exe_name%, %platform_version% (issue #67).
+        var values = ScriptParameterResolver.BuildValueMap(
+            infobase, ResolveEffectiveScriptCredentials(infobase),
+            ScriptLaunchContextResolver.Resolve(infobase));
         // Шелл сценария передаётся в сборку тела: для PowerShell разделитель
         // между «cd …» и командой — «;» вместо «&&» (issue #308, замечание @7OH).
         var commandBody = ScriptParameterResolver.BuildCommandLine(
@@ -152,6 +167,29 @@ public partial class MainViewModel
         }
 
         await Task.CompletedTask;
+    }
+
+    /// <summary>
+    /// Логин/пароль, которые реально подставятся при запуске базы в режиме
+    /// «1С:Предприятие» (собственная авторизация базы/режима или общая — issue #57).
+    /// Для сценариев (issue #67): чтобы подстановка %connection.user%/%connection.password%
+    /// соответствовала фактическому запуску. null — авторизация не в виде
+    /// «Логин+Пароль» (аутентификация ОС/запрос от платформы).
+    /// </summary>
+    private static (string? User, string? Password)? ResolveEffectiveScriptCredentials(Infobase infobase)
+    {
+        if (infobase is null)
+            return null;
+
+        Workspace1C.Services.InfobaseAuthResolver.Resolve(
+            infobase, Workspace1C.Services.OneCLaunchMode.Enterprise,
+            out var authMode, out var authUser, out var authPassword,
+            Workspace1C.Services.OneCLauncher.CommonEnterpriseAuthorization,
+            Workspace1C.Services.OneCLauncher.CommonConfiguratorAuthorization,
+            Workspace1C.Services.OneCLauncher.CommonAuthorization);
+        return authMode == Workspace1C.Models.AuthenticationMode.Credentials
+            ? (authUser, authPassword)
+            : null;
     }
 }
 #endif

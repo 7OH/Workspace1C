@@ -87,7 +87,7 @@
                     Background="{DynamicResource ItemHoverBrush}" Padding="12,5" Margin="14,0,8,0"
                     Click="OnConnect_Click">
                 <StackPanel Orientation="Horizontal">
-                    <TextBlock Text="🔌" Margin="0,0,6,0" VerticalAlignment="Center"/>
+                    <Path Data="{DynamicResource IconLink}" Width="16" Height="16" Stretch="Uniform" Fill="{DynamicResource TextPrimaryBrush}" Margin="0,0,6,0" VerticalAlignment="Center"/>
                     <TextBlock Text="{loc:Loc ClusterImport.Connect}" VerticalAlignment="Center"/>
                 </StackPanel>
             </Button>
@@ -119,7 +119,7 @@
                     Background="{DynamicResource ItemHoverBrush}" Padding="12,5" Margin="10,0,0,0"
                     Click="OnLoadBases_Click">
                 <StackPanel Orientation="Horizontal">
-                    <TextBlock Text="⟳" Margin="0,0,6,0" VerticalAlignment="Center"/>
+                    <Path Data="{DynamicResource IconRefresh}" Width="16" Height="16" Stretch="Uniform" Fill="{DynamicResource TextPrimaryBrush}" Margin="0,0,6,0" VerticalAlignment="Center"/>
                     <TextBlock Text="{loc:Loc ClusterImport.LoadBases}" VerticalAlignment="Center"/>
                 </StackPanel>
             </Button>
@@ -137,7 +137,7 @@
                   Background="{DynamicResource CardBackgroundBrush}"
                   BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1">
             <DataGrid.CellStyle>
-                <Style TargetType="DataGridCell">
+                <Style TargetType="DataGridCell" BasedOn="{StaticResource {x:Type DataGridCell}}">
                     <Setter Property="VerticalContentAlignment" Value="Center"/>
                     <Setter Property="BorderThickness" Value="0"/>
                     <Setter Property="Padding" Value="0"/>
@@ -167,14 +167,19 @@
         </DataGrid>
 
         <!-- Сводка перед подтверждением + переключатель группировки по кластеру. -->
-        <StackPanel Grid.Row="4" Orientation="Horizontal" Margin="0,8,0,0">
-            <TextBlock x:Name="SummaryText" VerticalAlignment="Center" FontWeight="SemiBold"/>
-            <CheckBox x:Name="GroupByClusterCheck" VerticalAlignment="Center" Margin="18,0,0,0"
-                      Content="{loc:Loc ClusterImport.GroupByCluster}"
-                      IsChecked="{Binding UseClusterGrouping}"
-                      Checked="OnGroupByCluster_Toggled" Unchecked="OnGroupByCluster_Toggled"/>
-            <TextBlock x:Name="DuplicateSummaryText" VerticalAlignment="Center" Margin="14,0,0,0"
-                       FontSize="12" Foreground="{DynamicResource TextSecondaryBrush}"/>
+        <StackPanel Grid.Row="4" Margin="0,8,0,0">
+            <StackPanel Orientation="Horizontal">
+                <TextBlock x:Name="SummaryText" VerticalAlignment="Center" FontWeight="SemiBold"/>
+                <CheckBox x:Name="GroupByClusterCheck" VerticalAlignment="Center" Margin="18,0,0,0"
+                          Content="{loc:Loc ClusterImport.GroupByCluster}"
+                          IsChecked="{Binding UseClusterGrouping}"
+                          Checked="OnGroupByCluster_Toggled" Unchecked="OnGroupByCluster_Toggled"/>
+                <TextBlock x:Name="DuplicateSummaryText" VerticalAlignment="Center" Margin="14,0,0,0"
+                           FontSize="12" Foreground="{DynamicResource TextSecondaryBrush}"/>
+            </StackPanel>
+            <!-- Причина недоступности «Импортировать»/«Мигрировать» (issue #41, 1.0.0.61). -->
+            <TextBlock x:Name="ActionHintText" Margin="0,6,0,0" FontSize="12" TextWrapping="Wrap"
+                       Foreground="{DynamicResource TextSecondaryBrush}" Visibility="Collapsed"/>
         </StackPanel>
 
         <!-- Действия: выделить все / снять все, импортировать, закрыть. -->
@@ -195,20 +200,22 @@
                     <TextBlock Text="{loc:Loc Selection.None}" VerticalAlignment="Center"/>
                 </StackPanel>
             </Button>
-            <Button x:Name="ImportButton" Style="{StaticResource ModernButton}"
-                    Background="#06B6D4" Foreground="White" Padding="16,5" Margin="18,0,8,0"
+            <!-- Единый контракт кнопок (issue #26): «Импортировать» — акцентная
+                 ModernButton (без жёсткой циановой заливки и белого текста),
+                 «Закрыть» — вторичная SecondaryButton. -->
+            <Button x:Name="ImportButton" Style="{StaticResource PrimaryButton}"
+                    Padding="16,5" Margin="18,0,8,0"
                     Click="OnImport_Click">
                 <StackPanel Orientation="Horizontal">
-                    <TextBlock Text="⇩" Margin="0,0,6,0" VerticalAlignment="Center" Foreground="White"/>
-                    <TextBlock Text="{loc:Loc ClusterImport.ImportButton}" VerticalAlignment="Center" Foreground="White"/>
+                    <TextBlock Text="⇩" Margin="0,0,6,0" VerticalAlignment="Center"/>
+                    <TextBlock Text="{loc:Loc ClusterImport.ImportButton}" VerticalAlignment="Center"/>
                 </StackPanel>
             </Button>
-            <Button x:Name="CloseButton" Style="{StaticResource ModernButton}" IsCancel="True"
-                    Background="{DynamicResource ItemHoverBrush}" Padding="12,5"
-                    Foreground="{DynamicResource TextPrimaryBrush}"
+            <Button x:Name="CloseButton" Style="{StaticResource SecondaryButton}" IsCancel="True"
+                    Padding="12,5" Margin="18,0,0,0"
                     Click="OnClose_Click">
                 <StackPanel Orientation="Horizontal">
-                    <TextBlock Text="✖" Margin="0,0,6,0" VerticalAlignment="Center"/>
+                    <Path Data="{DynamicResource IconClose}" Width="16" Height="16" Stretch="Uniform" Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" Margin="0,0,6,0" VerticalAlignment="Center"/>
                     <TextBlock Text="{loc:Loc Common.Close}" VerticalAlignment="Center"/>
                 </StackPanel>
             </Button>
@@ -217,8 +224,8 @@
         <!-- Индикатор занятости и сообщение об ошибке. -->
         <StackPanel Grid.Row="6" Margin="0,10,0,0">
             <ProgressBar x:Name="ProgressBar" Height="4" IsIndeterminate="True"
-                         Visibility="Collapsed" Foreground="#06B6D4"/>
-            <TextBlock x:Name="ErrorText" FontSize="12" Foreground="#DC2626" TextWrapping="Wrap"
+                         Visibility="Collapsed" Foreground="{DynamicResource InfoBrush}"/>
+            <TextBlock x:Name="ErrorText" FontSize="12" Foreground="{DynamicResource ErrorBrush}" TextWrapping="Wrap"
                        Margin="0,6,0,0" Text="{Binding ErrorMessage}"/>
         </StackPanel>
     </Grid>

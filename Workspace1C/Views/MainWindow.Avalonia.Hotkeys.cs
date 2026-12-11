@@ -146,6 +146,13 @@ namespace Workspace1C
             // не должен удалять базу. Ему отдельный обработчик ниже.
             AddHotkey(_vm.HotkeyEnterprise, _vm.LaunchEnterpriseCommand);
             AddHotkey(_vm.HotkeyConfigurator, _vm.LaunchConfiguratorCommand);
+            // Производные хоткеи запуска (issue #48): Ctrl+хоткей — «с выбором параметров»,
+            // Shift+хоткей — «с аутентификацией». Пусты, если основной назначен
+            // с Shift/Ctrl или вообще не задан — тогда ничего не регистрируется.
+            AddHotkey(_vm.HotkeyEnterpriseWithParams, _vm.LaunchEnterpriseWithParamsCommand);
+            AddHotkey(_vm.HotkeyEnterpriseWithAuth, _vm.LaunchEnterpriseWithAuthCommand);
+            AddHotkey(_vm.HotkeyConfiguratorWithParams, _vm.LaunchConfiguratorWithParamsCommand);
+            AddHotkey(_vm.HotkeyConfiguratorWithAuth, _vm.LaunchConfiguratorWithAuthCommand);
             AddHotkey(_vm.HotkeyEdit, _vm.EditInfobaseCommand);
             AddHotkey(_vm.HotkeyAdd, _vm.AddInfobaseCommand);
             AddHotkey(_vm.HotkeyFavorite, _vm.ToggleFavoriteCommand);
@@ -198,6 +205,8 @@ namespace Workspace1C
             // проверка целостности файловой ИБ (chdbfl) и консоль администрирования серверов 1С.
             AddHotkey(_vm.HotkeyCheckIntegrity, _vm.CheckIntegrityCommand);
             AddHotkey(_vm.HotkeyServerConsole, _vm.OpenServerConsoleCommand);
+            // Инспектор процессов 1С (issue #134, доработка ArtyoZ): Ctrl+Alt+I.
+            AddHotkey(_vm.HotkeyProcessInspector, _vm.ProcessInspectorCommand);
             // Управление службами (issue #11): Ctrl+Shift+S по умолчанию.
             AddHotkey(_vm.HotkeyServices, _vm.ShowServicesCommand);
             // Меню служб (issue #11, пункт 6): настраиваемый хоткей, по умолчанию Ctrl+Shift+Alt+S.
@@ -208,6 +217,17 @@ namespace Workspace1C
                 {
                     Gesture = servicesMenuGesture,
                     Command = new ViewModels.RelayCommand(_ => ShowServicesMenu())
+                });
+            }
+            // «Собрать диагностику» (issue #99, v1.0.1.23): настраиваемый хоткей, по
+            // умолчанию пусто — тот же сбор ZIP, что пункт «Утилиты» → «Информация».
+            if (Controls.HotkeyBox.TryParse(_vm.HotkeyCollectDiagnostics, out var collectDiagnosticsGesture)
+                && collectDiagnosticsGesture is not null)
+            {
+                KeyBindings.Add(new KeyBinding
+                {
+                    Gesture = collectDiagnosticsGesture,
+                    Command = new ViewModels.RelayCommand(_ => _ = OnCollectDiagnosticsMenuClickAsync())
                 });
             }
             // Сохранение копии экрана (функция №30 StartManager): сочетание настраивается в настройках.
@@ -279,7 +299,7 @@ namespace Workspace1C
             if (e.Handled || e.Key != Key.Escape || e.KeyModifiers != KeyModifiers.None)
                 return;
 
-            if (ToolTipCloserAvalonia.CloseAll() || CloseOpenToolTips() || CloseOpenPopups())
+            if (ToolTipCloserAvalonia.CloseAll(suppressReopen: true) || CloseOpenToolTips(suppressReopen: true) || CloseOpenPopups())
             {
                 ToolTipCloserAvalonia.TraceLog("MainWindow.OnPreviewKeyDownCloseToolTips: первый ESC закрыл подсказки");
                 e.Handled = true;
@@ -475,10 +495,25 @@ namespace Workspace1C
             // Фокус в диалог не переносим: первым элементом обхода в безрамочном окне
             // оказывается кнопка «Свернуть» собственной полосы заголовка, и рамка
             // фокуса вставала бы на неё.
+            // Issue #160: закрываем ровно один — самый верхний — диалог. Если верхнее
+            // окно само содержит открытый дочерний диалог (настройки → редактор),
+            // CloseOnEscape закроет именно дочерний, а не весь стек окон.
             if (e.Key == Key.Escape && e.KeyModifiers == KeyModifiers.None
                 && TopmostModalDialog() is { } dialog)
             {
-                dialog.CloseAsCancel();
+                dialog.CloseOnEscape();
+                e.Handled = true;
+                return;
+            }
+
+            // issue #207: Esc в поле поиска с непустым текстом очищает запрос, окно в трей
+            // не уводим. Проверка «фокус в поле + непустой текст» — иначе Esc работает как
+            // раньше (закрытие подсказок/попапов, уход в трей).
+            if (e.Key == Key.Escape && e.KeyModifiers == KeyModifiers.None
+                && _searchBox.IsFocused
+                && !string.IsNullOrEmpty(_searchBox.Text))
+            {
+                _vm.ClearSearchCommand.Execute(null);
                 e.Handled = true;
                 return;
             }
@@ -490,7 +525,7 @@ namespace Workspace1C
             // ToolTipCloserAvalonia.CloseAll (issue #270); собственные CloseOpenToolTips/
             // CloseOpenPopups оставлены резервом для совместимости с текущим поведением.
             if (e.Key == Key.Escape && e.KeyModifiers == KeyModifiers.None
-                && (ToolTipCloserAvalonia.CloseAll() || CloseOpenToolTips() || CloseOpenPopups()))
+                && (ToolTipCloserAvalonia.CloseAll(suppressReopen: true) || CloseOpenToolTips(suppressReopen: true) || CloseOpenPopups()))
             {
                 e.Handled = true;
                 return;
@@ -629,7 +664,9 @@ namespace Workspace1C
                     {
                         Header = item.Text,
                         Command = new ViewModels.RelayCommand(_ => _vm?.ShowServicesCommand.Execute(null)),
-                        Icon = MenuGlyph("⚙", "#6B7280")
+                        // Аудит UI P0-5: цвет из темы, не жёсткий #6B7280.
+                        // P1a: шестерёнка — векторная иконка активного набора, не текстовый глиф.
+                        Icon = MenuIcon("IconSettings", "@TextSecondaryBrush")
                     }.Styled(Themes.ControlThemes.ModernMenuItem);
 
                 case ServiceMenuItemKind.ServiceSubmenu:
@@ -648,12 +685,12 @@ namespace Workspace1C
                         IsEnabled = item.IsEnabled
                     }.Styled(Themes.ControlThemes.ModernMenuItem);
                     // Иконки (замечание 7OH 19.10): служба — кружок статуса; группа —
-                    // папка с кружком статуса справа-снизу (как в трее); «Все сервисы» — ☰.
+                    // папка с кружком статуса справа-снизу (как в трее); «Все сервисы» — меню.
                     node.Icon = item.Kind switch
                     {
                         ServiceMenuItemKind.ServiceSubmenu => StatusCircle(item.StatusColorHex),
                         ServiceMenuItemKind.GroupSubmenu => MenuGroupIcon(item.StatusColorHex),
-                        _ => MenuGlyph("☰", "#7C3AED")
+                        _ => MenuIconGlyph("IconMenu", "@PurpleAccentBrush")
                     };
                     if (item.Kind == ServiceMenuItemKind.ServiceSubmenu
                         && !string.IsNullOrEmpty(item.StatusText))
@@ -698,9 +735,13 @@ namespace Workspace1C
             Text = text,
             VerticalAlignment = Avalonia.Layout.VerticalAlignment.Center,
             HorizontalAlignment = Avalonia.Layout.HorizontalAlignment.Center,
-            FontSize = 16,
-            Foreground = new SolidColorBrush(Color.Parse(colorHex))
+            FontSize = UiMetrics.IconControl,
+            Foreground = Themes.ThemeBrushes.FromSpec(colorHex)
         };
+
+        /// <summary>Векторная иконка пункта меню по ключу <c>Icon*</c> (P1b).</summary>
+        private static Control MenuIconGlyph(string iconKey, string colorHex)
+            => IconHelper.MakeIcon(iconKey, UiMetrics.IconControl, Themes.ThemeBrushes.FromSpec(colorHex));
 
         /// <summary>Кружок статуса службы в пункте меню (цвет StatusColorHex).</summary>
         private static Control StatusCircle(string colorHex)
@@ -715,26 +756,25 @@ namespace Workspace1C
             if (!string.IsNullOrWhiteSpace(colorHex))
             {
                 try { circle.Background = new SolidColorBrush(Color.Parse(colorHex)); }
-                catch { circle.Background = Brushes.Gray; }
+                catch { circle.Background = Themes.ThemeBrushes.Get("TextSecondaryBrush", "#64748B"); }
+            }
+            else
+            {
+                // Без статуса — тематизированная нейтральная кисть (аудит UI) вместо Brushes.Gray.
+                circle.Background = Themes.ThemeBrushes.Get("TextSecondaryBrush", "#64748B");
             }
             return circle;
         }
 
         /// <summary>
-        /// Иконка группы служб в пункте меню — «микс» (замечание 7OH 19.10): папка 📦 +
+        /// Иконка группы служб в пункте меню — «микс» (замечание 7OH 19.10): папка +
         /// кружок статуса группы справа-снизу (цвет StatusColorHex), как в трее.
         /// </summary>
         private static Control MenuGroupIcon(string statusColorHex)
         {
             var grid = new Grid { Width = 20, Height = 20 };
-            grid.Children.Add(new TextBlock
-            {
-                Text = "📦",
-                FontSize = 16,
-                Foreground = new SolidColorBrush(Color.Parse("#7C3AED")),
-                HorizontalAlignment = Avalonia.Layout.HorizontalAlignment.Center,
-                VerticalAlignment = Avalonia.Layout.VerticalAlignment.Center
-            });
+            grid.Children.Add(IconHelper.MakeIcon("IconPackage", UiMetrics.IconControl,
+                Themes.ThemeBrushes.Get("PurpleAccentBrush", "#7C3AED")));
             if (!string.IsNullOrWhiteSpace(statusColorHex))
             {
                 grid.Children.Add(new Border
@@ -746,7 +786,7 @@ namespace Workspace1C
                     HorizontalAlignment = Avalonia.Layout.HorizontalAlignment.Right,
                     VerticalAlignment = Avalonia.Layout.VerticalAlignment.Bottom,
                     Margin = new Thickness(0, 0, 1, 1),
-                    BorderBrush = Brushes.White,
+                    BorderBrush = Themes.ThemeBrushes.Get("CardBackgroundBrush", "#FFFFFF"),
                     BorderThickness = new Thickness(1)
                 });
             }
@@ -811,8 +851,10 @@ namespace Workspace1C
         /// Закрывает открытую всплывающую подсказку (ToolTip) главного окна.
         /// Используется при нажатии ESC (issue #261): первый ESC должен скрыть подсказку,
         /// а не сворачивать/закрывать окно. Возвращает true, если была закрыта хотя бы одна.
+        /// <paramref name="suppressReopen"/> включает подавление повторного открытия только
+        /// в ESC-путях (issue #131).
         /// </summary>
-        private bool CloseOpenToolTips()
+        private bool CloseOpenToolTips(bool suppressReopen = false)
         {
             var closed = false;
 
@@ -827,9 +869,9 @@ namespace Workspace1C
                 {
                     ToolTip.SetIsOpen(owner, false);
                     closed = true;
-                    // Подавляем повторное автоматическое открытие подсказки (issue #261):
-                    // иначе при наведённом курсоре тултип тут же откроется снова.
-                    SuppressToolTipOwner(owner);
+                    // Подавляем повторное автоматическое открытие подсказки только для ESC
+                    // (issues #261, #131): при обычной потере фокуса подсказка открывается снова.
+                    SuppressToolTipOwner(owner, suppressReopen);
                 }
             }
             if (closed)
@@ -858,7 +900,7 @@ namespace Workspace1C
                         {
                             ToolTip.SetIsOpen(control, false);
                             closed = true;
-                            SuppressToolTipOwner(control);
+                            SuppressToolTipOwner(control, suppressReopen);
                         }
                     }
                 }
@@ -872,7 +914,7 @@ namespace Workspace1C
                 {
                     ToolTip.SetIsOpen(control, false);
                     closed = true;
-                    SuppressToolTipOwner(control);
+                    SuppressToolTipOwner(control, suppressReopen);
                 }
 
                 foreach (var child in node.GetVisualChildren())
@@ -1011,7 +1053,17 @@ namespace Workspace1C
         {
             if (_vm is null || _vm.IsCustomActionRunning)
                 return;
-            await _vm.ExecuteCustomActionAsync(action, context);
+            // v100114: вызов идёт как fire-and-forget (`_ = …`) по хоткею — ошибка
+            // кастомного действия не должна ронять приложение.
+            try
+            {
+                await _vm.ExecuteCustomActionAsync(action, context);
+            }
+            catch (Exception ex)
+            {
+                AppServices.GetRequiredService<Services.IAppLogger>().Error(
+                    "Ошибка кастомного действия по горячей клавише: " + ex.Message);
+            }
         }
 
         /// <summary>

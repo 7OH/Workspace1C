@@ -68,11 +68,14 @@ namespace Workspace1C
         /// <summary>
         /// Ширина фиксированной колонки «Действия» в заголовке и в строке базы.
         /// Компактным режимом не сжимается: остальные колонки списка тоже берут
-        /// ширину из настроек как есть (MainWindow.xaml:529), а кнопки действий
-        /// в сжатой колонке налезали на «Сервер/База».
+        /// ширину из настроек как есть (MainWindow.xaml:529). Issue #121 (v1.0.1.54):
+        /// сохранённая ширина клампится к минимуму колонки, по умолчанию 120 вместо
+        /// прежних 170 — колонку можно сузить под три круглые кнопки-чипа.
         /// </summary>
         private double ActionsColumnWidth
-            => _vm is { ActionsColumnWidth: > 0 } vm ? vm.ActionsColumnWidth : 170;
+            => _vm is { ActionsColumnWidth: > 0 } vm
+                ? Math.Max(Models.AppSettings.ActionsColumnMinWidth, vm.ActionsColumnWidth)
+                : 120;
 
         /// <summary>
         /// Номер колонки с именем: место кнопок групп, компенсатор, звезда, булавка.
@@ -97,13 +100,14 @@ namespace Workspace1C
         private const double MinColumnWidth = 40;
 
         /// <summary>
-        /// Минимальная ширина колонки «Действия» при перетаскивании разделителя: под общий
-        /// предел в 40 точек в неё не помещаются три кнопки-иконки (запуск, конфигуратор,
-        /// очистка кеша), и часть действий становится недоступна. В WPF тот же предел
-        /// держит обработчик перетаскивания, а не разметка: MinWidth у колонки не задан
-        /// намеренно, чтобы скрытая колонка схлопывалась в ноль.
+        /// Минимальная ширина колонки «Действия» при перетаскивании разделителя (issue #121,
+        /// v1.0.1.54): под три круглые кнопки-чипа — общий минимум
+        /// <see cref="Models.AppSettings.ActionsColumnMinWidth"/>, тот же, что в WPF и при
+        /// клампе сохранённой ширины. Раньше 120 не давали колонке сузиться. Под общий
+        /// предел в 40 точек колонка не опускается: в него три кнопки не помещаются, и
+        /// часть действий стала бы недоступна.
         /// </summary>
-        private const double ActionsColumnMinWidth = 120;
+        private static double ActionsColumnMinWidth => Models.AppSettings.ActionsColumnMinWidth;
 
         /// <summary>Ширина зоны захвата разделителя колонок.</summary>
         private const double ResizeGripWidth = 8;
@@ -255,10 +259,11 @@ namespace Workspace1C
                 // обязан совпадать с отступом строки, иначе заголовки разъедутся
                 // со значениями; в разметке он нулевой в обоих местах.
                 Padding = new Thickness(0, 2),
-                // Высоту шапке задавали кнопки блока групп; после их переноса
-                // в панель команд её держит минимум из разметки
-                // (MainWindow.xaml:639: MinHeight 36 и прозрачность 0.95).
-                MinHeight = 36,
+                // Аудит UI, P0-3: фиксированная высота шапки под две строки подписи.
+                // Заголовок переносится по словам, а не обрезается, поэтому высота
+                // должна вмещать две строки 12 px (раньше было MinHeight 36 под одну).
+                Height = ColumnHeaderMetrics.HeaderHeight,
+                MinHeight = ColumnHeaderMetrics.HeaderHeight,
                 Opacity = 0.95,
                 BorderThickness = new Thickness(0, 0, 0, 1),
                 Child = _columnHeaderRow
@@ -382,9 +387,323 @@ namespace Workspace1C
                 _columnHeaderRow.Children.Add(BuildResizeGrip("Actions", actionsColumn));
             }
 
+            // Issue #130: вертикальные линии сетки теперь рисует единый оверлей
+            // поверх заголовка и строк (одна линия на границу, без линий внутри
+            // каждой сетки). Здесь только просим его пересчитать после пересборки
+            // колонок; окончательные позиции добирает AlignHeaderToRows.
+            RefreshGridLinesOverlay();
+
             UpdateListMinWidth();
 
             QueueHeaderAlign();
+        }
+
+        /// <summary>
+        /// Метка декоративных линий сетки (issue #130) в сетках Avalonia: позволяет
+        /// отличить их от ячеек и убрать перед перерисовкой.
+        /// </summary>
+        private static readonly object GridLineMarker = new();
+
+        private static bool IsGridLineElement(Control control)
+            => ReferenceEquals(control.Tag, GridLineMarker);
+
+        /// <summary>
+        /// Текущий масштаб DPI окна (Avalonia). Толщина линии считается от него:
+        /// один физический пиксель = <c>1 / scale</c> DIP (issue #130, замечание 7OH
+        /// о «двух линиях» на 125/150 %).
+        /// </summary>
+        private double GridLinesScale
+        {
+            get
+            {
+                var scaling = TopLevel.GetTopLevel(this)?.RenderScaling ?? 1.0;
+                return scaling > 0 ? scaling : 1.0;
+            }
+        }
+
+        /// <summary>
+        /// Горизонтальная линия сетки (issue #130) по нижней границе строки базы или
+        /// строки группы. Вертикальные линии в строках больше не рисуются: их ведёт
+        /// единый оверлей <c>_gridLinesOverlay</c> — иначе правая граница одной ячейки
+        /// и левая граница следующей давали «две линии в колонке». Толщина — один
+        /// физический пиксель. <paramref name="horizontalInset"/> компенсирует Padding
+        /// (и толщину рамки) контейнера строки группы, чтобы линия доходила до границ
+        /// области списка и совпадала по толщине/цвету с линией строки базы.
+        /// Цвет — из темы (<c>BorderColorBrush</c>), мышь линия не перехватывает.
+        /// </summary>
+        private void ApplyHorizontalGridLine(Grid grid, double horizontalInset = 0)
+        {
+            if (_vm is null)
+                return;
+
+            for (var i = grid.Children.Count - 1; i >= 0; i--)
+                if (grid.Children[i] is Control existing && IsGridLineElement(existing))
+                    grid.Children.RemoveAt(i);
+
+            if (!_vm.ShowHorizontalGridLines)
+                return;
+
+            var rows = Math.Max(1, grid.RowDefinitions.Count);
+            var line = new Border
+            {
+                Height = GridLinesPlanner.ResolveLineThickness(GridLinesScale),
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                VerticalAlignment = VerticalAlignment.Bottom,
+                Opacity = GridLinesPlanner.ResolveOpacity(_vm.CompactMode),
+                IsHitTestVisible = false,
+                Tag = GridLineMarker
+            };
+            if (horizontalInset > 0)
+                line.Margin = new Thickness(-horizontalInset, 0, -horizontalInset, 0);
+            ThemeBrushes.Bind(line, Border.BackgroundProperty, "BorderColorBrush");
+            Grid.SetColumn(line, 0);
+            Grid.SetColumnSpan(line, Math.Max(1, grid.ColumnDefinitions.Count));
+            Grid.SetRow(line, rows - 1);
+            line.ZIndex = 1;
+            grid.Children.Add(line);
+        }
+
+        /// <summary>
+        /// Перерисовывает линии сетки (issue #130): горизонтальные — во всех уже
+        /// созданных строках баз и группах, вертикальные — в едином оверлее.
+        /// Вызывается после смены темы, компактности и выравнивания заголовка:
+        /// кисти линий привязаны к ресурсу <c>BorderColorBrush</c>, но пересоздание
+        /// гарантирует, что цвет взят из уже применённой темы (паритет с WPF).
+        /// Обе настройки выключены — планировщик не вернёт линий, разметка не меняется.
+        /// </summary>
+        private void RefreshGridLines()
+        {
+            if (_vm is null || _tree is null)
+            {
+                RefreshGridLinesOverlay();
+                return;
+            }
+
+            foreach (var card in _tree.GetVisualDescendants().OfType<InfobaseRowCard>())
+                if (card.Child is Grid grid)
+                    ApplyHorizontalGridLine(grid);
+
+            // Строка группы лежит внутри Border с Padding 8/6 и рамкой 2: отрицательный
+            // отступ возвращает линию к границам строки, как у строк баз.
+            var groupInset = 2 + (UiMetrics.Compact ? 6 : 8);
+            foreach (var grid in _tree.GetVisualDescendants().OfType<Grid>())
+                if (grid.Name == GroupRowGridName)
+                    ApplyHorizontalGridLine(grid, groupInset);
+
+            RefreshGridLinesOverlay();
+        }
+
+        // Признак того, что перерисовка линий сетки уже стоит в очереди UI-потока
+        // (issue #130, 7OH). Разворот/сворачивание группы и пересборка дерева приходят
+        // пачками событий — склеиваем их в один пересчёт после раскладки.
+        private bool _gridLinesRefreshQueued;
+
+        /// <summary>
+        /// Обработчик routed-событий <c>TreeViewItem.Expanded/Collapsed</c> (issue #130).
+        /// Хранится полем, чтобы при закрытии окна снять ту же подписку
+        /// (<c>RemoveHandler</c>).
+        /// </summary>
+        private EventHandler<Avalonia.Interactivity.RoutedEventArgs>? _gridLinesGroupExpansionHandler;
+
+        /// <summary>
+        /// Разворот/сворачивание группы (issue #130, 7OH): высоту вертикальных линий
+        /// пересчитываем после раскладки — обработчик события видит ещё старые координаты.
+        /// <para>
+        /// issue #182: раскрытие/сворачивание пересоздаёт контейнеры строк, и подсветка
+        /// выбранной строки может слететь. Возвращаем её по модели после раскладки;
+        /// выбор модели при этом не очищается.
+        /// </para>
+        /// </summary>
+        private void OnMainTreeGroupExpansionChanged(object? sender, Avalonia.Interactivity.RoutedEventArgs e)
+        {
+            QueueGridLinesRefresh();
+            ScheduleSelectionReapply("group-expansion");
+        }
+
+        /// <summary>
+        /// Снимает подписки на Expanded/Collapsed при закрытии окна (issue #130):
+        /// обработчики ссылаются на окно, и без явной отписки они удерживали бы его
+        /// вместе с деревом после закрытия.
+        /// </summary>
+        private void DetachGridLinesTreeHandlers()
+        {
+            if (_tree is null || _gridLinesGroupExpansionHandler is null)
+                return;
+            _tree.RemoveHandler(TreeViewItem.ExpandedEvent, _gridLinesGroupExpansionHandler);
+            _tree.RemoveHandler(TreeViewItem.CollapsedEvent, _gridLinesGroupExpansionHandler);
+            _gridLinesGroupExpansionHandler = null;
+        }
+
+        /// <summary>
+        /// Ставит перерисовку линий сетки в очередь UI-потока на
+        /// <see cref="DispatcherPriority.Loaded"/> (issue #130, замечание 7OH).
+        /// После разворота/сворачивания группы и пересборки дерева набор строк и их
+        /// низы меняются только в проходе раскладки: синхронный пересчёт в обработчике
+        /// Expanded/Collapsed видит ещё старые координаты, и линии оставались высотой
+        /// развёрнутого дерева — «уходили в самый низ». Повторные вызовы до выполнения
+        /// объединяются в один пересчёт.
+        /// </summary>
+        private void QueueGridLinesRefresh()
+        {
+            if (_gridLinesRefreshQueued)
+                return;
+            _gridLinesRefreshQueued = true;
+            Dispatcher.UIThread.Post(() =>
+            {
+                _gridLinesRefreshQueued = false;
+                RefreshGridLines();
+            }, DispatcherPriority.Loaded);
+        }
+
+        /// <summary>
+        /// Единый слой вертикальных линий сетки (issue #130). Позиции считает чистый
+        /// <see cref="GridLinesPlanner.ResolveVerticalOffsets"/> по фактическим ширинам
+        /// колонок заголовка — единственного источника истины. Оверлей лежит поверх
+        /// заголовка и строк, поэтому Padding и отступ уровня строки группы больше не
+        /// сдвигают линии, а по всей высоте списка стоит ровно одна линия на границу.
+        /// Толщина — один физический пиксель, при смене DPI пересчитывается.
+        /// </summary>
+        private void RefreshGridLinesOverlay()
+        {
+            // Issue #130: при включённых вертикальных линиях декоративные линии
+            // разделителей заголовка скрываются — иначе в шапке рядом с линией
+            // оверлея видна вторая, более тусклая линия (7OH: «в колонках 2 линии»).
+            var showVertical = _vm?.ShowVerticalGridLines == true;
+            ApplyHeaderSeparatorVisibility(showSeparators: !showVertical);
+
+            if (_gridLinesOverlay is null)
+                return;
+
+            _gridLinesOverlay.Children.Clear();
+            if (_vm is null || _columnHeaderRow is null || !showVertical)
+                return;
+
+            var definitions = _columnHeaderRow.ColumnDefinitions;
+            var widths = new List<double>(definitions.Count);
+            var visible = new List<bool>(definitions.Count);
+            // Линии начинаются после колонки имени: ведущие колонки — часть блока
+            // названия, линии внутри них резали бы подпись и значки.
+            for (var i = 0; i < definitions.Count; i++)
+            {
+                widths.Add(definitions[i].ActualWidth);
+                visible.Add(i >= NameHeaderColumn
+                    && (!definitions[i].Width.IsAbsolute || definitions[i].Width.Value > 0.5));
+            }
+
+            var scale = GridLinesScale;
+            var offsets = GridLinesPlanner.ResolveVerticalOffsets(
+                widths, visible, _vm.ShowVerticalGridLines, scale);
+            if (offsets.Count == 0)
+                return;
+
+            // Issue #130 (7OH): высота линий — низ последней реализованной строки,
+            // а не вся высота оверлея: после последней строки линий быть не должно.
+            // Пустой список заканчивается низом заголовка, при неготовой разметке —
+            // безопасный fallback на прежнюю высоту оверлея.
+            var availableHeight = _gridLinesOverlay.Bounds.Height > 0
+                ? _gridLinesOverlay.Bounds.Height
+                : _listContent?.Bounds.Height ?? 0;
+            var height = GridLinesPlanner.ResolveVerticalExtent(
+                GetGridLinesHeaderBottom(),
+                GetGridLinesRowBottoms(),
+                availableHeight,
+                scale);
+            if (height <= 0)
+                return;
+
+            var thickness = GridLinesPlanner.ResolveLineThickness(scale);
+            var opacity = GridLinesPlanner.ResolveOpacity(_vm.CompactMode);
+
+            foreach (var offset in offsets)
+            {
+                var line = new Border
+                {
+                    Width = thickness,
+                    Height = height,
+                    Opacity = opacity,
+                    IsHitTestVisible = false,
+                    Tag = GridLineMarker
+                };
+                ThemeBrushes.Bind(line, Border.BackgroundProperty, "BorderColorBrush");
+                Canvas.SetLeft(line, offset);
+                Canvas.SetTop(line, 0);
+                line.ZIndex = 1;
+                _gridLinesOverlay.Children.Add(line);
+            }
+        }
+
+        /// <summary>
+        /// Низ заголовка в координатах оверлея сетки (issue #130): линии начинаются
+        /// от низа заголовка, поэтому пустой список заканчивается ровно на нём.
+        /// <c>null</c> — заголовок ещё не в визуальном дереве/не измерен.
+        /// </summary>
+        private double? GetGridLinesHeaderBottom()
+        {
+            if (_gridLinesOverlay is null)
+                return null;
+            Control? header = (Control?)_columnHeader ?? _columnHeaderRow;
+            if (header is null || header.Bounds.Height <= 0)
+                return null;
+            var point = header.TranslatePoint(new Point(0, header.Bounds.Height), _gridLinesOverlay);
+            return point?.Y;
+        }
+
+        /// <summary>
+        /// Низы уже реализованных и ВИДИМЫХ строк списка (базы и группы) в координатах
+        /// оверлея (issue #130). У TreeView в Avalonia нет виртуализации — реализованы все
+        /// строки, но максимум низа всё равно даёт последнюю строку, а строки выше
+        /// вьюпорта дают отрицательные координаты и на результат не влияют.
+        /// Строки внутри свёрнутой группы остаются в визуальном дереве с координатами
+        /// развёрнутого состояния, но <see cref="Visual.IsEffectivelyVisible"/> у них false —
+        /// их низы отбрасываются чистым <see cref="GridLinesPlanner.FilterVisibleRowBottoms"/>,
+        /// иначе после сворачивания группы линии сохраняли высоту развёрнутого дерева
+        /// и «уходили в самый низ» (issue #130, 7OH).
+        /// </summary>
+        private IReadOnlyList<double>? GetGridLinesRowBottoms()
+        {
+            if (_gridLinesOverlay is null || _tree is null)
+                return null;
+
+            var bottoms = new List<double>();
+            var visible = new List<bool>();
+            foreach (var card in _tree.GetVisualDescendants().OfType<InfobaseRowCard>())
+            {
+                if (card.Child is not Grid grid || grid.Bounds.Height <= 0)
+                    continue;
+                var point = grid.TranslatePoint(new Point(0, grid.Bounds.Height), _gridLinesOverlay);
+                if (point is null)
+                    continue;
+                bottoms.Add(point.Value.Y);
+                visible.Add(grid.IsEffectivelyVisible);
+            }
+            foreach (var grid in _tree.GetVisualDescendants().OfType<Grid>())
+            {
+                if (grid.Name != GroupRowGridName || grid.Bounds.Height <= 0)
+                    continue;
+                var point = grid.TranslatePoint(new Point(0, grid.Bounds.Height), _gridLinesOverlay);
+                if (point is null)
+                    continue;
+                bottoms.Add(point.Value.Y);
+                visible.Add(grid.IsEffectivelyVisible);
+            }
+            return GridLinesPlanner.FilterVisibleRowBottoms(bottoms, visible);
+        }
+
+        /// <summary>
+        /// Показывает/скрывает декоративные линии разделителей заголовка (issue #130).
+        /// При включённых вертикальных линиях сетки единственным источником линий
+        /// остаётся оверлей, а зона захвата разделителя продолжает работать —
+        /// у неё прозрачный фон. При выключенной сетке разделители выглядят как раньше.
+        /// </summary>
+        private void ApplyHeaderSeparatorVisibility(bool showSeparators)
+        {
+            if (_columnHeaderRow is null)
+                return;
+
+            var opacity = showSeparators ? 0.55 : 0.0;
+            foreach (var child in _columnHeaderRow.Children)
+                if (child is Border { Tag: string, Child: Border line })
+                    line.Opacity = opacity;
         }
 
         /// <summary>
@@ -425,20 +744,12 @@ namespace Workspace1C
         }
 
         /// <summary>Открывает редактор структуры меню «Утилиты» напрямую (issue #374):
-        /// по ПКМ на кнопке «Утилиты» — минуя окно настроек и контекстное меню.</summary>
+        /// по ПКМ на кнопке «Утилиты» — минуя окно настроек и контекстное меню.
+        /// Issue #159: открытие идёт через <see cref="UtilitiesMenuEditorWindow.ShowEditor"/> —
+        /// исключение не теряется в пустом <c>catch</c>, а пишется в журнал и показывается
+        /// пользователю; модальный показ синхронный, как в окне настроек и в WPF.</summary>
         private void OpenUtilitiesMenuEditorDirectly()
-        {
-            try
-            {
-                var store = AppServices.TryGetService<IUtilitiesMenuLayoutStore>();
-                var win = new UtilitiesMenuEditorWindow(store);
-                win.ShowDialog(this);
-            }
-            catch
-            {
-                // Не критично: редактор не открылся — настройка останется прежней.
-            }
-        }
+            => UtilitiesMenuEditorWindow.ShowEditor(this);
 
         /// <summary>
         /// Блок кнопок над списком: развернуть и свернуть все группы и две
@@ -506,7 +817,7 @@ namespace Workspace1C
             {
                 // Значок 18, как у этих же кнопок в панели команд разметки
                 // (MainWindow.xaml:499, 506, 513, 520).
-                Content = IconHelper.MakeIcon(iconKey, UiMetrics.Scaled(18), "TextSecondaryBrush"),
+                Content = IconHelper.MakeIcon(iconKey, UiMetrics.Scaled(UiMetrics.IconToolbar), "TextSecondaryBrush"),
                 Padding = new Thickness(UiMetrics.Scaled(8)),
                 MinWidth = 0,
                 MinHeight = 0,
@@ -514,6 +825,7 @@ namespace Workspace1C
             };
             button.Styled(Themes.ControlThemes.IconButton);
             ToolTip.SetTip(button, tooltip);
+            UiAutomation.SetNameFromTip(button);
             button.Bind(Button.CommandProperty, new Binding(commandPath));
             return button;
         }
@@ -606,7 +918,13 @@ namespace Workspace1C
             if (sender is not Border grip || !ReferenceEquals(e.Pointer.Captured, grip))
                 return;
 
-            var minWidth = _resizeKey == "Actions" ? ActionsColumnMinWidth : MinColumnWidth;
+            // Аудит UI, P0-3: минимум по подписи заголовка — как у колонок сетки,
+            // иначе сохранённая ширина расходилась бы с фактической. У «Действий»
+            // дополнительно действует минимум под три кнопки-чипа (issue #121).
+            var headerMinWidth = ColumnHeaderMetrics.MinWidthFor(_resizeKey);
+            var minWidth = _resizeKey == "Actions"
+                ? Math.Max(ActionsColumnMinWidth, headerMinWidth)
+                : Math.Max(MinColumnWidth, headerMinWidth);
             var width = Math.Max(minWidth, _resizeStartWidth + e.GetPosition(this).X - _resizeStartX);
             ApplyColumnWidth(_resizeKey, width);
             _vm?.UpdateColumnWidth(_resizeKey, width, save: false);
@@ -753,7 +1071,9 @@ namespace Workspace1C
         /// </summary>
         private static ListMinWidthCalculator.Column ColumnSpec(ColumnDefinition d)
             => new(
-                d.Width.IsAbsolute ? d.Width.Value : 0,
+                // Аудит UI, P0-3: MinWidth по подписи заголовка реально расширяет
+                // колонку — в сумме для полосы прокрутки берём фактическую ширину.
+                d.Width.IsAbsolute ? Math.Max(d.Width.Value, d.MinWidth) : 0,
                 d.Width.IsAbsolute && d.Width.Value > 0);
 
         /// <summary>
@@ -782,9 +1102,31 @@ namespace Workspace1C
             if (viewport <= 0)
                 return;
 
-            var target = Math.Max(_listMinWidth, viewport);
+            // Явная видимость горизонтальной полосы (issue #21, 1.0.0.62, паритет с WPF):
+            // решение только по сумме колонок и вьюпорту, не по числу строк вкладки —
+            // пока колонки помещаются, полоса отключена и мигнуть не может.
+            var wantedHBar = ListMinWidthCalculator.NeedsHorizontalScroll(_listMinWidth, viewport)
+                ? global::Avalonia.Controls.Primitives.ScrollBarVisibility.Auto
+                : global::Avalonia.Controls.Primitives.ScrollBarVisibility.Disabled;
+            if (ScrollViewer.GetHorizontalScrollBarVisibility(_listScroll) != wantedHBar)
+                ScrollViewer.SetHorizontalScrollBarVisibility(_listScroll, wantedHBar);
 
-            if (Math.Abs(_listContent.Width - target) > 0.5)
+            // Guard «полоса не нужна» (issue #21, паритет с WPF): если фактическая полоса
+            // меньше 1px (доли пикселя от округления последней колонки) и расчётная сумма
+            // колонок помещается во вьюпорт (с допуском 1px) — схлопываем контент до
+            // вьюпорта, полоса исчезает. Условие по _listMinWidth защищает анти-регресс
+            // #255: при колонках, реально не помещающихся, полоса нужна и сохраняется.
+            var scrollable = _listScroll.Extent.Width - _listScroll.Viewport.Width;
+            var target = Math.Max(_listMinWidth, viewport);
+            if (scrollable < 1 && _listMinWidth <= viewport + 1)
+                target = viewport;
+
+            // При схлопывании разница может быть меньше обычного порога 0.5 (например,
+            // 1000.3 → 1000) — записываем принудительно, иначе «зависшая» полоса
+            // не исчезла бы (паритет с WPF, issue #21).
+            var collapseToViewport = scrollable < 1 && _listMinWidth <= viewport + 1
+                && target < _listContent.Width - 0.01;
+            if (collapseToViewport || Math.Abs(_listContent.Width - target) > 0.5)
                 _listContent.Width = target;
         }
 
@@ -876,6 +1218,10 @@ namespace Workspace1C
                 _headerOffsetColumn.Width = new GridLength(offset);
 
             SyncHeaderWidthWithList();
+
+            // Issue #130: компенсатор заголовка изменил позиции колонок — пересчитываем
+            // единый слой вертикальных линий, чтобы он сходился со строками и группами.
+            RefreshGridLinesOverlay();
         }
 
         /// <summary>
@@ -918,30 +1264,40 @@ namespace Workspace1C
         /// </summary>
         private static Control ColumnHeader(string text, string iconKey)
         {
-            var panel = new StackPanel
+            // Аудит UI, P0-3: сетка «иконка + текст» вместо горизонтального StackPanel.
+            // StackPanel меряет детей без ограничения по ширине, поэтому перенос строк
+            // не работал и подпись обрезалась («Послед…»). В сетке текст получает
+            // ширину колонки, переносится на две строки и не обрезается, пока колонка
+            // не уже самого длинного слова (это держит MinWidth колонки).
+            var grid = new Grid
             {
-                Orientation = Orientation.Horizontal,
-                Spacing = 5,
                 VerticalAlignment = VerticalAlignment.Center,
                 // Отступы как в разметке WPF (Margin="6,0,6,4"): без них подпись
-                // встаёт вплотную к соседней, а горизонтальный StackPanel меряет
-                // детей без ограничения по ширине, поэтому сам текст не подрезается.
+                // встаёт вплотную к соседней.
                 Margin = new Thickness(6, 0, 6, 4),
                 ClipToBounds = true
             };
-            panel.Children.Add(IconHelper.MakeIcon(iconKey, UiMetrics.Scaled(13), "TextSecondaryBrush"));
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+            var icon = IconHelper.MakeIcon(iconKey, UiMetrics.Scaled(UiMetrics.IconInline), "TextSecondaryBrush");
+            Grid.SetColumn(icon, 0);
+            grid.Children.Add(icon);
 
             var block = new TextBlock
             {
                 Text = text,
                 FontSize = UiMetrics.ScaledFont(12),
                 FontWeight = FontWeight.SemiBold,
+                TextWrapping = TextWrapping.Wrap,
                 TextTrimming = TextTrimming.CharacterEllipsis,
+                Margin = new Thickness(5, 0, 0, 0),
                 VerticalAlignment = VerticalAlignment.Center
             };
             ThemeBrushes.Bind(block, TextBlock.ForegroundProperty, "TextSecondaryBrush");
-            panel.Children.Add(block);
-            return panel;
+            Grid.SetColumn(block, 1);
+            grid.Children.Add(block);
+            return grid;
         }
 
         /// <summary>
@@ -976,7 +1332,7 @@ namespace Workspace1C
             grid.ColumnDefinitions.Add(new ColumnDefinition
             {
                 Width = NameColumnLength(),
-                MinWidth = MinColumnWidth
+                MinWidth = ColumnHeaderMetrics.NameColumnMinWidth
             });
 
             var columns = ListColumns();
@@ -991,15 +1347,29 @@ namespace Workspace1C
                 if (i == actionsOffset)
                 {
                     actionsIndex = grid.ColumnDefinitions.Count;
-                    grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(actionsWidth) });
+                    grid.ColumnDefinitions.Add(new ColumnDefinition
+                    {
+                        Width = new GridLength(actionsWidth),
+                        // Аудит UI, P0-3: скрытая колонка не держится минимумом.
+                        MinWidth = actionsWidth > 0 ? ColumnHeaderMetrics.MinWidthFor("Actions") : 0
+                    });
                 }
-                grid.ColumnDefinitions.Add(
-                    new ColumnDefinition { Width = new GridLength(columns[i].Width), MinWidth = MinColumnWidth });
+                grid.ColumnDefinitions.Add(new ColumnDefinition
+                {
+                    Width = new GridLength(columns[i].Width),
+                    // Аудит UI, P0-3: минимум по подписи заголовка (самое длинное слово
+                    // с иконкой и отступами) — заголовок переносится, но не обрезается.
+                    MinWidth = ColumnHeaderMetrics.MinWidthFor(columns[i].Key)
+                });
             }
             if (actionsOffset >= columns.Count)
             {
                 actionsIndex = grid.ColumnDefinitions.Count;
-                grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(actionsWidth) });
+                grid.ColumnDefinitions.Add(new ColumnDefinition
+                {
+                    Width = new GridLength(actionsWidth),
+                    MinWidth = actionsWidth > 0 ? ColumnHeaderMetrics.MinWidthFor("Actions") : 0
+                });
             }
             return actionsIndex;
         }

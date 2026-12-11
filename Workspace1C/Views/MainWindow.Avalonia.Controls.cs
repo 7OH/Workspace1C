@@ -14,6 +14,7 @@ using Avalonia.Media;
 using Avalonia.Styling;
 using Avalonia.VisualTree;
 using Workspace1C.Controls;
+using Workspace1C.Localization;
 using Workspace1C.Themes;
 
 namespace Workspace1C
@@ -61,7 +62,10 @@ namespace Workspace1C
                     fit++;
                 }
 
-                var x = Math.Max(0, (finalSize.Width - total) / 2);
+                // Issue #121 (v1.0.1.54): кнопки выровнены по левому краю колонки
+                // «Действия» — центрирование оставляло симметричные пустые поля
+                // в суженной колонке.
+                double x = 0;
                 for (var i = 0; i < Children.Count; i++)
                 {
                     var child = Children[i];
@@ -180,14 +184,18 @@ namespace Workspace1C
             {
                 if (!IsEnabled)
                 {
-                    Opacity = 0.4;
+                    // Аудит UI, P1-3 (1.0.1.90): явное disabled-состояние —
+                    // приглушённая кнопка и обычный курсор, без hover-эффекта.
+                    Opacity = 0.5;
                     Background = _baseBg;
                     BorderBrush = _border;
                     BorderThickness = new Thickness(1);
+                    Cursor = Cursor.Default;
                     return;
                 }
 
                 Opacity = 1.0;
+                Cursor = new Cursor(StandardCursorType.Hand);
                 Background = _pressed ? _pressedBg : (_hovered ? _hoverBg : _baseBg);
                 if (_focused)
                 {
@@ -478,8 +486,10 @@ namespace Workspace1C
             private const double MinimizeStrokeThickness = 2.0;
             private const double CloseStrokeThickness = 1.7;
 
-            /// <summary>Диаметр подложки кнопки (без учёта скругления).</summary>
-            private const double CircleDiameter = 30;
+            // Диаметр подложки, ширина и высота кнопки — только из общих метрик
+            // (issue #179, 1.0.1.130): UiMetrics.WindowButtonCircleDiameter /
+            // WindowButtonWidth. Локальных «магических» чисел (30) здесь больше нет,
+            // поэтому главное окно и диалоги не могут разойтись по геометрии кнопок.
 
             private readonly MainWindow _window;
             private readonly WindowControlKind _kind;
@@ -487,6 +497,11 @@ namespace Workspace1C
             private readonly IDisposable? _stateSub;
 
             private IBrush _hoverBg = Brushes.Transparent;
+
+            /// <summary>Подложка наведения при НЕАКТИВНОМ окне (issue #26): тёмная в тёмной
+            /// теме, чтобы кнопки окна не «светились белым» на тёмной шапке карточки.</summary>
+            private IBrush _inactiveHoverBg = Brushes.Transparent;
+
             private IBrush _closeHoverBg = Brushes.Transparent;
 
             /// <summary>Кисть подложки «свернуть» (Задача 3): у macOS-«светофора» жёлтый круг.</summary>
@@ -497,7 +512,6 @@ namespace Workspace1C
 
             private IBrush _pressedBg = Brushes.Transparent;
             private IBrush _restGlyphBrush = Brushes.Transparent;
-            private IBrush _hoverGlyphBrush = Brushes.Transparent;
             private IBrush _accentGlyphBrush = Brushes.Transparent;
             private IBrush _accentBrush = Brushes.Transparent;
             private bool _hovered;
@@ -506,7 +520,7 @@ namespace Workspace1C
             private bool _onAccent;
 
             /// <summary>Скругление подложки из темы: Fluent — круг, Minimal — мягкий квадрат, Classic — прямоугольник.</summary>
-            private double _cornerRadius = CircleDiameter / 2;
+            private double _cornerRadius = UiMetrics.WindowButtonCircleRadius;
 
             // Части шаблона: задаются при его применении, до этого null (ApplyState
             // вызывается и из конструктора, поэтому все обращения защищены проверкой).
@@ -517,7 +531,7 @@ namespace Workspace1C
 
             // Красная подложка кнопки «закрыть» при нажатии: алый при наведении приходит
             // из темы (WindowButtonCloseHoverBrush), нажатие — темнее. Значок на ней белый.
-            private static readonly IBrush ClosePressedBrush = new SolidColorBrush(Color.Parse("#B91C1C"));
+            private static readonly IBrush ClosePressedBrush = ThemeBrushes.Get("DangerPressedBrush", "#B91C1C"); // fallback
 
             // Тёмный значок «светофора» macOS (Задача 3): почти чёрный под курсором,
             // полупрозрачный в покое — как у настоящих кнопок macOS.
@@ -541,14 +555,22 @@ namespace Workspace1C
                 _window = window;
                 _kind = kind;
 
-                // Ширина и высота далее переопределяются метриками темы
-                // (ApplyWindowButtonTheme); здесь — стартовый размер Fluent.
-                Width = UiMetrics.Scaled(46);
-                Height = UiMetrics.Scaled(34);
+                // Ширина и высота — из общих метрик (issue #179, 1.0.1.130/133):
+                // ширина не зависит от темы, высота кнопки МЕНЬШЕ высоты полосы
+                // заголовка, поэтому кнопка центрируется и не обрезается на DPI.
+                Width = UiMetrics.WindowButtonWidth;
+                Height = UiMetrics.WindowButtonHeight;
                 Padding = new Thickness(0);
                 HorizontalContentAlignment = HorizontalAlignment.Center;
                 VerticalContentAlignment = VerticalAlignment.Center;
                 Cursor = new Cursor(StandardCursorType.Hand);
+
+                // Issue #194.1: кнопки заголовка не должны получать клавиатурный
+                // фокус — иначе Tab/Alt+Tab оставляли акцентное кольцо фокуса на
+                // кнопке окна. Focusable=false убирает кнопку из цепочки фокуса,
+                // FocusAdorner=null подавляет Fluent-рамку фокуса.
+                Focusable = false;
+                FocusAdorner = null;
 
                 // Кастомный шаблон: круглая подложка + ContentPresenter (без Fluent-хрома).
                 // Цвет подложки меняется плавно через BrushTransition, а тактильные
@@ -559,11 +581,11 @@ namespace Workspace1C
                     {
                         new Setter(TemplatedControl.TemplateProperty, new FuncControlTemplate<WindowControlButton>((_, _) =>
                         {
-                            var diameter = UiMetrics.Scaled(CircleDiameter);
+                            var diameter = UiMetrics.WindowButtonCircleDiameter;
                             // Скругление из темы: Fluent — круг, Minimal — мягкий квадрат,
                             // Classic — прямоугольник. Радиус ограничен половиной диаметра,
                             // чтобы подложка не выходила за свои границы.
-                            var radius = UiMetrics.Scaled(Math.Min(_cornerRadius, CircleDiameter / 2));
+                            var radius = Math.Min(_cornerRadius, UiMetrics.WindowButtonCircleRadius);
 
                             _circle = new Border
                             {
@@ -615,12 +637,13 @@ namespace Workspace1C
                     }
                 };
 
-                // Значок в координатном поле 14 на 14 (как в MainWindow.xaml:205-231):
-                // черта толще квадратов, крест чуть толще, концы скруглены.
+                // Значок в едином координатном поле 14 на 14 (как в MainWindow.xaml):
+                // видимый размер глифа — общая метрика WindowButtonGlyphSize, поэтому
+                // промежутки между кнопками одинаковы на WPF и Avalonia (issue #194, п.3).
                 _glyph = new Avalonia.Controls.Shapes.Path
                 {
-                    Width = UiMetrics.Scaled(14),
-                    Height = UiMetrics.Scaled(14),
+                    Width = UiMetrics.WindowButtonGlyphSize,
+                    Height = UiMetrics.WindowButtonGlyphSize,
                     Stretch = Stretch.Uniform,
                     StrokeThickness = _kind switch
                     {
@@ -641,8 +664,12 @@ namespace Workspace1C
                 // цвет подписи под курсором (App.xaml:94-97) и ButtonTextBrush
                 // на акцентной шапке (App.xaml:116-118).
                 ThemeBrushes.Observe(this, "TextSecondaryColorBrush", b => { _restGlyphBrush = b; ApplyState(); });
-                ThemeBrushes.Observe(this, "TextPrimaryColorBrush", b => { _hoverGlyphBrush = b; ApplyState(); });
-                ThemeBrushes.Observe(this, "ButtonTextBrush", b => { _accentGlyphBrush = b; ApplyState(); });
+                // issue #26 (7OH, 2026-10-29): при неактивном окне глиф под курсором
+                // остаётся вторичным (не становится основным/белым — «белые элементы»).
+                // Только на акцентной шапке глиф красится контрастным акценту цветом.
+                // Глиф «на акценте» контрастен фактическому акценту (issue #26):
+                // при тёмном пользовательском акценте белый, при светлом — чёрный.
+                ThemeBrushes.Observe(this, "AccentTextBrush", b => { _accentGlyphBrush = b; ApplyState(); });
                 // Подложка наведения берётся не из схемы, а из стиля кнопок окна:
                 // WindowButtonHoverBrush кладёт ThemeManager по WindowButtonStyle
                 // (Задача 4), поэтому наблюдение ItemHoverBrush здесь не нужно —
@@ -677,13 +704,19 @@ namespace Workspace1C
             {
                 var metrics = WindowButtonThemeMetrics.Current();
                 _hoverBg = metrics.Hover;
+                // issue #26 (7OH, 2026-10-29): при неактивном окне подложка наведения
+                // берётся из отдельной метрики (тёмная в тёмной теме) — белая подсветка
+                // кнопок управления окном на тёмной шапке карточки убрана.
+                _inactiveHoverBg = metrics.InactiveHover;
                 _closeHoverBg = metrics.CloseHover;
                 _minimizeHoverBg = metrics.MinimizeHover;
                 _maximizeHoverBg = metrics.MaximizeHover;
                 _cornerRadius = metrics.CornerRadius;
-                Width = UiMetrics.Scaled(metrics.Size);
-                Height = UiMetrics.Scaled(WindowButtonThemeMetrics.ButtonHeight);
-                var radius = UiMetrics.Scaled(Math.Min(_cornerRadius, CircleDiameter / 2));
+                // Ширина — общая метрика (не из темы, issue #179/1.0.1.130), высота —
+                // высота полосы: кнопка вписана в полосу и не обрезается сверху/снизу.
+                Width = UiMetrics.WindowButtonWidth;
+                Height = UiMetrics.WindowButtonHeight;
+                var radius = Math.Min(_cornerRadius, UiMetrics.WindowButtonCircleRadius);
                 if (_circle is not null)
                     _circle.CornerRadius = new CornerRadius(radius);
                 if (_focusRing is not null)
@@ -718,7 +751,24 @@ namespace Workspace1C
                 return IconHelper.Geometry(key) ?? StreamGeometry.Parse(MinimizeData);
             }
 
-            private void UpdateGlyph() => _glyph.Data = BuildGeometry();
+            private void UpdateGlyph()
+            {
+                _glyph.Data = BuildGeometry();
+
+                // Issue #192: подсказка кнопки 🗗 едина с дочерними окнами —
+                // «Свернуть в окно» в развёрнутом состоянии, «Развернуть» в обычном.
+                // Для Minimized подсказку не меняем (как и глиф): заголовка нет,
+                // и сброс дал бы мигание при сворачивании.
+                if (_kind == WindowControlKind.Maximize &&
+                    _window.WindowState != WindowState.Minimized)
+                {
+                    ToolTip.SetTip(this, LocalizationManager.T(
+                        _window.WindowState == WindowState.Maximized
+                            ? "Window.RestoreInWindow"
+                            : "Window.Maximize"));
+                    UiAutomation.SetNameFromTip(this);
+                }
+            }
 
             private void ApplyState()
             {
@@ -740,7 +790,9 @@ namespace Workspace1C
                 // На акцентной шапке hover-цвет остаётся светлым (ButtonTextBrush),
                 // иначе тёмный значок потерялся бы на акцентной заливке.
                 var restBrush = _onAccent ? _accentGlyphBrush : _restGlyphBrush;
-                var hoverBrush = _onAccent ? _accentGlyphBrush : _hoverGlyphBrush;
+                // issue #26: на акцентной шапке глиф под курсором остаётся контрастным
+                // акценту; при неактивном окне — вторичным (не белым, как TextPrimary).
+                var hoverBrush = _onAccent ? _accentGlyphBrush : _restGlyphBrush;
 
                 if (_kind == WindowControlKind.Close)
                 {
@@ -761,7 +813,11 @@ namespace Workspace1C
                 }
                 else
                 {
-                    Background = _pressed ? _pressedBg : (_hovered ? _hoverBg : Brushes.Transparent);
+                    // issue #26 (7OH, 2026-10-29): при неактивном окне подложка наведения
+                    // берётся из InactiveHover (тёмная в тёмной теме), чтобы кнопки окна
+                    // не «светились белым» на тёмной шапке карточки.
+                    var hoverBg = _onAccent ? _hoverBg : _inactiveHoverBg;
+                    Background = _pressed ? _pressedBg : (_hovered ? hoverBg : Brushes.Transparent);
                     SetGlyphBrush(_hovered || _pressed ? hoverBrush : restBrush);
                 }
 

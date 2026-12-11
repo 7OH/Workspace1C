@@ -5,11 +5,10 @@
         xmlns:loc="clr-namespace:Workspace1C.Localization"
         Title="{loc:Loc Update.NewVersionAvailable}"
         Icon="{StaticResource AppIcon}"
-        SizeToContent="Height"
-        Width="680"
-        MaxWidth="760"
-        MinWidth="640"
-        MinHeight="320"
+        MaxWidth="900"
+        MaxHeight="760"
+        MinWidth="680"
+        MinHeight="160"
         WindowStartupLocation="CenterOwner"
         ResizeMode="NoResize"
         FontFamily="Segoe UI"
@@ -23,8 +22,76 @@
         </Style>
     </Window.Resources>
 
-    <Border Padding="0" CornerRadius="12" Background="{DynamicResource CardBackgroundBrush}">
-        <Grid Margin="20">
+    <!-- Issue #195 (1.0.1.167, H3): скругление окна обновления рисует этот контент
+         (непрозрачная подложка CardBackgroundBrush). Радиус берётся из общего ресурса
+         WindowContentCornerRadius (=WindowSizeMath.DefaultContentCornerRadius, 10), а не
+         из жёстко заданного значения 12 — иначе радиус окна обновления отличался от
+         главного/дочерних окон («разные размеры скруглений»). -->
+    <Border Padding="0" CornerRadius="{DynamicResource WindowContentCornerRadius}" Background="{DynamicResource CardBackgroundBrush}">
+        <DockPanel Margin="20">
+            <WrapPanel x:Name="OfferButtonsPanel" DockPanel.Dock="Bottom" Visibility="{Binding Visibility, ElementName=OfferPanel}" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,20,0,0">
+                <!-- Issue #116 (v1.0.1.58): когда файл обновления уже скачан в фоне
+                     (режим «Загружать с предложением установки»), вместо «Скачать»
+                     показывается «Установить» — она применяет готовый файл по
+                     существующей логике автообновления. Видимость кнопок
+                     переключает код-бихайнд по состоянию UpdateService. -->
+                <Button x:Name="InstallButton" Width="150" Height="34" Padding="0"
+                        Style="{DynamicResource ModernButton}" Margin="0,0,10,0"
+                        Visibility="Collapsed"
+                        Click="OnInstallClick">
+                    <!-- Issue #116 (17.11.2026 14:07): основная кнопка диалога
+                         называется «Обновить» во всех режимах и на всех путях —
+                         в том числе когда файл уже скачан (действие прежнее:
+                         применить готовый файл). -->
+                    <TextBlock x:Name="InstallText" Text="{loc:Loc Update.Update}" VerticalAlignment="Center"
+                               FontWeight="SemiBold" FontSize="13"/>
+                </Button>
+                <Button x:Name="DownloadButton" Width="150" Height="34" Padding="0" IsDefault="True"
+                        Style="{DynamicResource ModernButton}" Margin="0,0,10,0"
+                        Click="OnDownloadClick">
+                    <!-- Issue #116 (1.0.1.82): «Скачать» → «Обновить» — кнопка
+                         запускает загрузку и установку, а не только скачивание. -->
+                    <TextBlock x:Name="DownloadText" Text="{loc:Loc Update.Update}" VerticalAlignment="Center"
+                               FontWeight="SemiBold" FontSize="13"/>
+                </Button>
+                <!-- Issue #107 п.2 (v1.0.1.50): MinWidth вместо Width — кнопка
+                     авторасширяется, «Пропустить эту версию» больше не обрезается
+                     при другом масштабе шрифта/длинных локализациях. -->
+                <Button x:Name="SkipVersionButton" MinWidth="170" Height="34"
+                        Style="{DynamicResource SecondaryButton}" Margin="0,0,10,0"
+                        ToolTip="{loc:Loc Update.SkipHint}"
+                        Click="OnSkipVersionClick">
+                    <TextBlock x:Name="SkipVersionText" Text="{loc:Loc Update.SkipVersion}" VerticalAlignment="Center" FontWeight="SemiBold"/>
+                </Button>
+                <Button x:Name="CancelButton" Width="100" Height="34"
+                        Style="{DynamicResource SecondaryButton}"
+                        Click="OnCancelClick">
+                    <TextBlock x:Name="CancelText" Text="{loc:Loc Update.Cancel}" VerticalAlignment="Center" FontWeight="SemiBold"/>
+                </Button>
+            </WrapPanel>
+            <WrapPanel x:Name="RestartButtonsPanel" DockPanel.Dock="Bottom" Visibility="{Binding Visibility, ElementName=RestartPanel}" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,20,0,0">
+                <Button x:Name="RestartNowButton" Width="230" Height="34" Padding="0" IsDefault="True"
+                        Style="{DynamicResource ModernButton}" Margin="0,0,10,0"
+                        Click="OnRestartNowClick">
+                    <TextBlock x:Name="RestartNowText" Text="{loc:Loc Update.RestartNow}" VerticalAlignment="Center"
+                               FontWeight="SemiBold" FontSize="13"/>
+                </Button>
+                <Button x:Name="UpdateAfterCloseButton" Width="240" Height="34"
+                        Style="{DynamicResource SecondaryButton}"
+                        Click="OnUpdateAfterCloseClick">
+                    <TextBlock x:Name="UpdateAfterCloseText" Text="{loc:Loc Update.UpdateAfterClose}"
+                               VerticalAlignment="Center" FontWeight="SemiBold"/>
+                </Button>
+            </WrapPanel>
+        <!-- Issue #139 (1.0.1.102): по умолчанию прокрутка отключена. Код-бихайнд
+             включает Auto только при реальном переполнении по высоте
+             (UpdateDialogSizePolicy.ShouldShowVerticalScrollBar), поэтому в обычном
+             состоянии справа нет полосы, а панель кнопок всегда видна. -->
+        <ScrollViewer x:Name="ContentScroller"
+                      VerticalScrollBarVisibility="Disabled"
+                      HorizontalScrollBarVisibility="Disabled"
+                      Focusable="False">
+            <Grid>
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="Auto"/>
                 <ColumnDefinition Width="*"/>
@@ -46,61 +113,47 @@
                     <TextBlock x:Name="HeadingText" FontSize="15" FontWeight="Bold" TextWrapping="Wrap"/>
                     <TextBlock x:Name="CurrentVersionText" Margin="0,10,0,0" TextWrapping="Wrap"/>
                     <TextBlock x:Name="NewVersionText" Margin="0,4,0,0" TextWrapping="Wrap"/>
+                    <!-- Issue #155: версия была пропущена, но пользователь открыл
+                         ручную проверку снова — поясняем, что можно обновить или
+                         пропустить повторно. -->
+                    <TextBlock x:Name="SkippedHintText" Margin="0,8,0,0" TextWrapping="Wrap"
+                               Foreground="{DynamicResource AccentBrush}" Visibility="Collapsed"/>
+                    <!-- Issue #116 (1.0.1.82): ссылка «Что нового» открывает стандартный
+                         диалог изменений новой версии. Показывается в ручных режимах,
+                         где блок описания в этом окне скрыт. -->
+                    <TextBlock x:Name="WhatsNewLink" Margin="0,8,0,0" Visibility="Collapsed">
+                        <Hyperlink Click="OnWhatsNewLinkClick">
+                            <Run x:Name="WhatsNewLinkText"/>
+                        </Hyperlink>
+                    </TextBlock>
                     <TextBlock x:Name="WhatsNewLabel" Margin="0,14,0,4" FontWeight="SemiBold"/>
-                    <FlowDocumentScrollViewer x:Name="BodyViewer" MaxHeight="180"
-                                              VerticalScrollBarVisibility="Auto"
-                                              HorizontalScrollBarVisibility="Disabled"
-                                              IsToolBarVisible="False"
-                                              FontSize="12"
-                                              Foreground="{DynamicResource TextSecondaryBrush}"/>
+                    <!-- Issue #139 (1.0.1.103): описание релиза — в рамке-карточке, как
+                         в окне «Что нового». Высота тела увеличена: при прежних 180 DIP
+                         полоса прокрутки появлялась почти всегда, хотя текст почти
+                         помещался. Теперь окно больше (до 900×760), и обычное описание
+                         читается целиком без прокрутки. -->
+                    <Border Background="{DynamicResource CardBackgroundBrush}"
+                            BorderBrush="{DynamicResource BorderBrushColor}"
+                            BorderThickness="1" CornerRadius="6" Padding="10">
+                        <FlowDocumentScrollViewer x:Name="BodyViewer" MaxHeight="420"
+                                                  VerticalScrollBarVisibility="Auto"
+                                                  HorizontalScrollBarVisibility="Disabled"
+                                                  IsToolBarVisible="False"
+                                                  FontSize="12"
+                                                  Foreground="{DynamicResource TextSecondaryBrush}"/>
+                    </Border>
 
-                    <!-- Кнопки: «Скачать» слева, «Отмена» справа -->
-                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,20,0,0">
-                        <Button x:Name="DownloadButton" Width="150" Height="34" Padding="0" IsDefault="True"
-                                Background="#16A34A" BorderThickness="0" Cursor="Hand" Foreground="White"
-                                Margin="0,0,10,0"
-                                Click="OnDownloadClick">
-                            <Button.Template>
-                                <ControlTemplate TargetType="Button">
-                                    <Border x:Name="bd" Background="{TemplateBinding Background}" CornerRadius="8" Padding="18,6">
-                                        <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                                    </Border>
-                                    <ControlTemplate.Triggers>
-                                        <Trigger Property="IsMouseOver" Value="True">
-                                            <Setter TargetName="bd" Property="Background" Value="#15803D"/>
-                                        </Trigger>
-                                        <Trigger Property="IsPressed" Value="True">
-                                            <Setter TargetName="bd" Property="Background" Value="#166534"/>
-                                        </Trigger>
-                                    </ControlTemplate.Triggers>
-                                </ControlTemplate>
-                            </Button.Template>
-                            <TextBlock x:Name="DownloadText" Text="{loc:Loc Update.Download}" VerticalAlignment="Center"
-                                       Foreground="White" FontWeight="Bold" FontSize="13"/>
-                        </Button>
-                        <Button x:Name="CancelButton" Width="100" Height="34"
-                                Background="Transparent" BorderThickness="1.5"
-                                BorderBrush="{DynamicResource BorderBrushColor}"
-                                Cursor="Hand"
-                                Click="OnCancelClick">
-                            <Button.Template>
-                                <ControlTemplate TargetType="Button">
-                                    <Border x:Name="bd" Background="{TemplateBinding Background}"
-                                            BorderBrush="{TemplateBinding BorderBrush}"
-                                            BorderThickness="{TemplateBinding BorderThickness}"
-                                            CornerRadius="8" Padding="14,6">
-                                        <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                                    </Border>
-                                    <ControlTemplate.Triggers>
-                                        <Trigger Property="IsMouseOver" Value="True">
-                                            <Setter TargetName="bd" Property="Background" Value="{DynamicResource ItemHoverBrush}"/>
-                                        </Trigger>
-                                    </ControlTemplate.Triggers>
-                                </ControlTemplate>
-                            </Button.Template>
-                            <TextBlock x:Name="CancelText" Text="{loc:Loc Update.Cancel}" VerticalAlignment="Center" FontWeight="SemiBold"/>
-                        </Button>
-                    </StackPanel>
+                    <!-- Кнопки: «Скачать» слева, «Отмена» справа; между ними —
+                         «Пропустить эту версию» (issue #116): версия не будет
+                         предлагаться до выхода более новой.
+                         Единый контракт кнопок (issue #26): скачивание — ModernButton
+                         (акцентная заливка AccentBrush + контрастный TextOnAccentBrush),
+                         пропуск и отмена — SecondaryButton (карточка + контур + текст темы).
+                         Прежняя жёсткая зелёная кнопка #16A34A с белым текстом убрана.
+                         Issue #139 (1.0.1.84): WrapPanel вместо горизонтального
+                         StackPanel — при узкой ширине кнопки переносятся, а не
+                         обрезаются справа. -->
+
                 </StackPanel>
 
                 <!-- Этап 2: скачивание -->
@@ -117,54 +170,9 @@
                 <StackPanel x:Name="RestartPanel" Visibility="Collapsed">
                     <TextBlock x:Name="RestartHeadingText" FontSize="15" FontWeight="Bold" TextWrapping="Wrap"/>
 
-                    <!-- «Перезапустить сейчас» (основная кнопка) и «Обновить после закрытия» -->
-                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,20,0,0">
-                        <Button x:Name="RestartNowButton" Width="230" Height="34" Padding="0" IsDefault="True"
-                                Background="#16A34A" BorderThickness="0" Cursor="Hand" Foreground="White"
-                                Margin="0,0,10,0"
-                                Click="OnRestartNowClick">
-                            <Button.Template>
-                                <ControlTemplate TargetType="Button">
-                                    <Border x:Name="bd" Background="{TemplateBinding Background}" CornerRadius="8" Padding="18,6">
-                                        <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                                    </Border>
-                                    <ControlTemplate.Triggers>
-                                        <Trigger Property="IsMouseOver" Value="True">
-                                            <Setter TargetName="bd" Property="Background" Value="#15803D"/>
-                                        </Trigger>
-                                        <Trigger Property="IsPressed" Value="True">
-                                            <Setter TargetName="bd" Property="Background" Value="#166534"/>
-                                        </Trigger>
-                                    </ControlTemplate.Triggers>
-                                </ControlTemplate>
-                            </Button.Template>
-                            <TextBlock x:Name="RestartNowText" Text="{loc:Loc Update.RestartNow}" VerticalAlignment="Center"
-                                       Foreground="White" FontWeight="Bold" FontSize="13"/>
-                        </Button>
-                        <Button x:Name="UpdateAfterCloseButton" Width="240" Height="34"
-                                Background="Transparent" BorderThickness="1.5"
-                                BorderBrush="{DynamicResource BorderBrushColor}"
-                                Cursor="Hand"
-                                Click="OnUpdateAfterCloseClick">
-                            <Button.Template>
-                                <ControlTemplate TargetType="Button">
-                                    <Border x:Name="bd" Background="{TemplateBinding Background}"
-                                            BorderBrush="{TemplateBinding BorderBrush}"
-                                            BorderThickness="{TemplateBinding BorderThickness}"
-                                            CornerRadius="8" Padding="14,6">
-                                        <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                                    </Border>
-                                    <ControlTemplate.Triggers>
-                                        <Trigger Property="IsMouseOver" Value="True">
-                                            <Setter TargetName="bd" Property="Background" Value="{DynamicResource ItemHoverBrush}"/>
-                                        </Trigger>
-                                    </ControlTemplate.Triggers>
-                                </ControlTemplate>
-                            </Button.Template>
-                            <TextBlock x:Name="UpdateAfterCloseText" Text="{loc:Loc Update.UpdateAfterClose}"
-                                       VerticalAlignment="Center" FontWeight="SemiBold"/>
-                        </Button>
-                    </StackPanel>
+                    <!-- «Перезапустить сейчас» (основная кнопка) и «Обновить после закрытия».
+                         Issue #139 (1.0.1.84): WrapPanel — кнопки переносятся при узкой ширине. -->
+
                 </StackPanel>
 
                 <!-- Этап 4: завершение (подтверждение применения) -->
@@ -172,25 +180,8 @@
                     <TextBlock x:Name="DoneText" FontSize="13" TextWrapping="Wrap"/>
                     <Button x:Name="DoneCloseButton" Width="100" Height="34" Margin="0,20,0,0"
                             HorizontalAlignment="Right"
-                            Background="Transparent" BorderThickness="1.5"
-                            BorderBrush="{DynamicResource BorderBrushColor}"
-                            Cursor="Hand"
+                            Style="{DynamicResource SecondaryButton}"
                             Click="OnDoneCloseClick">
-                        <Button.Template>
-                            <ControlTemplate TargetType="Button">
-                                <Border x:Name="bd" Background="{TemplateBinding Background}"
-                                        BorderBrush="{TemplateBinding BorderBrush}"
-                                        BorderThickness="{TemplateBinding BorderThickness}"
-                                        CornerRadius="8" Padding="14,6">
-                                    <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                                </Border>
-                                <ControlTemplate.Triggers>
-                                    <Trigger Property="IsMouseOver" Value="True">
-                                        <Setter TargetName="bd" Property="Background" Value="{DynamicResource ItemHoverBrush}"/>
-                                    </Trigger>
-                                </ControlTemplate.Triggers>
-                            </ControlTemplate>
-                        </Button.Template>
                         <TextBlock x:Name="DoneCloseText" Text="{loc:Loc Common.Close}"
                                    VerticalAlignment="Center" FontWeight="SemiBold"/>
                     </Button>
@@ -232,6 +223,8 @@
                 </StackPanel>
 
             </StackPanel>
-        </Grid>
+            </Grid>
+        </ScrollViewer>
+        </DockPanel>
     </Border>
 </Window>

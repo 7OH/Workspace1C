@@ -40,7 +40,8 @@ namespace Workspace1C
             _vm = vm ?? throw new ArgumentNullException(nameof(vm));
 
             Title = LocalizationManager.T("ConnectionReplace.Title");
-            Width = 1060;
+            // Issue #119 (T3): целевой стартовый размер из таблицы 1.4 (паритет с WPF).
+            Width = 1000;
             Height = 620;
             MinWidth = 860;
             MinHeight = 440;
@@ -66,7 +67,7 @@ namespace Workspace1C
             };
             ignoreCaseCheck.IsCheckedChanged += (_, _) => _vm.IgnoreCase = ignoreCaseCheck.IsChecked == true;
 
-            var findButton = BuildActionButton(LocalizationManager.T("ConnectionReplace.FindButton"), "🔍",
+            var findButton = BuildActionButton(LocalizationManager.T("ConnectionReplace.FindButton"), "IconSearch",
                 () => _vm.RefreshPreviewCommand.Execute(null));
 
             // Панель параметров — ДВЕ СТРОКИ (issue #357): на первой только «Найти» и
@@ -96,6 +97,7 @@ namespace Workspace1C
                     findButton
                 }
             };
+
             var paramsPanel = new StackPanel
             {
                 Orientation = Orientation.Vertical,
@@ -122,18 +124,18 @@ namespace Workspace1C
             summary.Bind(TextBlock.TextProperty, new Binding("SummaryText"));
             var result = new TextBlock { FontSize = 12, Opacity = 0.85, TextWrapping = TextWrapping.Wrap };
             result.Bind(TextBlock.TextProperty, new Binding("ResultText"));
+            // Ошибка — на семантической кисти темы (аудит UI, п. 2.9).
             var error = new TextBlock
             {
                 FontSize = 12,
-                Foreground = new SolidColorBrush(Color.Parse("#DC2626")),
                 TextWrapping = TextWrapping.Wrap
             };
+            ThemeBrushes.Bind(error, TextBlock.ForegroundProperty, "ErrorBrush");
             error.Bind(TextBlock.TextProperty, new Binding("ErrorMessage"));
 
             // ---- Кнопки: Заменить (с подтверждением), Отменить, Закрыть. ----
+            // Жёсткая циановая заливка и белый текст убраны: акцент темы (issue #26).
             var applyButton = BuildActionButton(LocalizationManager.T("ConnectionReplace.ApplyButton"), "✓", OnApplyClick);
-            applyButton.Background = new SolidColorBrush(Color.Parse("#06B6D4"));
-            applyButton.Foreground = Brushes.White;
             applyButton.Bind(Button.IsEnabledProperty, new Binding("CanApply"));
 
             var undoButton = BuildActionButton(LocalizationManager.T("ConnectionReplace.UndoButton"), "↩",
@@ -198,6 +200,9 @@ namespace Workspace1C
 
         private static Control Labeled(string textKey, Control input)
         {
+            var label = new TextBlock { Text = LocalizationManager.T(textKey), VerticalAlignment = VerticalAlignment.Center };
+            // Issue #61: подпись поля формы — единая кисть FormLabelBrush.
+            ThemeBrushes.Bind(label, TextBlock.ForegroundProperty, "FormLabelBrush");
             var panel = new StackPanel
             {
                 Orientation = Orientation.Horizontal,
@@ -205,7 +210,7 @@ namespace Workspace1C
                 VerticalAlignment = VerticalAlignment.Center,
                 Children =
                 {
-                    new TextBlock { Text = LocalizationManager.T(textKey), VerticalAlignment = VerticalAlignment.Center },
+                    label,
                     input
                 }
             };
@@ -263,7 +268,7 @@ namespace Workspace1C
                     Spacing = 6,
                     Children =
                     {
-                        new TextBlock { Text = icon, VerticalAlignment = VerticalAlignment.Center },
+                        BuildIconOrGlyph(icon, 14, "TextPrimaryBrush"),
                         new TextBlock { Text = text, VerticalAlignment = VerticalAlignment.Center }
                     }
                 },
@@ -274,6 +279,15 @@ namespace Workspace1C
             button.Click += (_, _) => onClick();
             return button;
         }
+
+        /// <summary>
+        /// Содержимое кнопки: ключ <c>Icon*</c> — векторная иконка набора темы (P1a),
+        /// иначе — текстовый глиф для обратной совместимости с остальными кнопками окна.
+        /// </summary>
+        private static Control BuildIconOrGlyph(string icon, double size, string brushKey)
+            => icon.StartsWith("Icon", StringComparison.Ordinal)
+                ? IconHelper.MakeIcon(icon, size, brushKey)
+                : new TextBlock { Text = icon, VerticalAlignment = VerticalAlignment.Center };
 
         private Button BuildCloseButton()
         {
@@ -307,27 +321,30 @@ namespace Workspace1C
             AddCell(grid, CellText("Infobase.Name"), 0);
             AddCell(grid, new TextBlock
             {
+                // Локализованное имя поля строки подключения (ConnectionReplace.Fields.*).
                 Text = ConnectionReplaceViewModel.FieldDisplayText(row.Field),
                 VerticalAlignment = VerticalAlignment.Center,
                 Margin = new Thickness(8, 0),
                 TextTrimming = TextTrimming.CharacterEllipsis
             }, 1);
             AddCell(grid, CellText("BeforeText"), 2);
-            // «Станет»: зелёный Foreground при реальном изменении (подсветка, как фон ячейки WPF).
-            AddCell(grid, CellText("AfterText", colorHex: row.Changed ? "#16A34A" : null), 3);
+            // «Станет»: семантическая SuccessBrush темы при реальном изменении (аудит UI)
+            // вместо захардкоженного зелёного #16A34A.
+            AddCell(grid, CellText("AfterText", brushKey: row.Changed ? "SuccessBrush" : null), 3);
             return grid;
         }
 
-        private static Control CellText(string property, bool bold = false, string? colorHex = null)
+        private static Control CellText(string property, bool bold = false, string? brushKey = null)
         {
             var text = new TextBlock
             {
                 VerticalAlignment = VerticalAlignment.Center,
                 Margin = new Thickness(8, 0),
                 TextTrimming = TextTrimming.CharacterEllipsis,
-                FontWeight = bold ? FontWeight.SemiBold : FontWeight.Normal,
-                Foreground = colorHex is null ? null : new SolidColorBrush(Color.Parse(colorHex))
+                FontWeight = bold ? FontWeight.SemiBold : FontWeight.Normal
             };
+            if (brushKey is not null)
+                Themes.ThemeBrushes.Bind(text, TextBlock.ForegroundProperty, brushKey);
             text.Bind(TextBlock.TextProperty, new Binding(property));
             return text;
         }

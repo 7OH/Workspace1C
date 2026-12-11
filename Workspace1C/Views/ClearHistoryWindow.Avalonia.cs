@@ -1,4 +1,4 @@
-#if LINUX
+﻿#if LINUX
 using System.Collections.Generic;
 using System.Linq;
 using Avalonia;
@@ -169,7 +169,7 @@ namespace Workspace1C
             {
                 Margin = new Thickness(0, 12, 0, 0),
                 BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(6)
+                CornerRadius = new CornerRadius(8)
             };
             Themes.ThemeBrushes.Bind(listBorder, Border.BackgroundProperty, "CardBackgroundColorBrush");
             Themes.ThemeBrushes.Bind(listBorder, Border.BorderBrushProperty, "BorderColorBrush");
@@ -247,7 +247,8 @@ namespace Workspace1C
                 Height = 36,
                 IsDefault = true
             };
-            _clearButton.Styled(ControlThemes.DialogConfirmButton);
+            // Очистка истории — опасное действие: DangerButton (issue #26).
+            _clearButton.Styled(ControlThemes.DangerButton);
             _clearButton.Click += (_, _) => OnClearClick();
 
             var cancel = BuildCancelActionButton(140);

@@ -7,6 +7,12 @@
     <Application.Styles>
         <FluentTheme />
         <StyleInclude Source="avares://Workspace1C/Themes/ControlDefaults.axaml" />
+        <!-- Пользовательский шрифт интерфейса (аудит UI 1.0.1.10, п. 1.9): окна строятся
+             кодом без литералов FontFamily и следуют ресурсу UiFontFamily, который
+             выставляет ThemeManager.ApplyFontToAllWindows из настроек (FontSettings). -->
+        <Style Selector=":is(Window)">
+            <Setter Property="FontFamily" Value="{DynamicResource UiFontFamily}"/>
+        </Style>
     </Application.Styles>
 
     <Application.Resources>
@@ -32,6 +38,9 @@
             <!-- «Блик» поверх иконок (0.3.12.60): у набора Windows XP ThemeManager.ApplyIconSet
                  подменяет кисть объёмным градиентом, у остальных наборов она прозрачна. -->
             <SolidColorBrush x:Key="IconGlossBrush" Color="Transparent"/>
+            <!-- Единый моноширинный стек (аудит UI P2a): журналы, код, технические
+                 значения. Совпадает с ThemeManager.DefaultMonospaceFontFamily. -->
+            <FontFamily x:Key="UiMonospaceFontFamily">Cascadia Mono, Consolas, DejaVu Sans Mono, Liberation Mono, monospace</FontFamily>
         </ResourceDictionary>
     </Application.Resources>
 </Application>

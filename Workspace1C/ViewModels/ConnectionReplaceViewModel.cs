@@ -275,11 +275,11 @@ public sealed class ConnectionReplaceViewModel : ViewModelBase
     // ===================== Действия =====================
 
     /// <summary>
-    /// «Найти»: строит правило <see cref="ConnectionStringReplaceRule"/> и план через
-    /// <see cref="ConnectionReplacementPlanner.Plan"/> (без мутаций). Пустой искомый текст —
-    /// правило не строится, предпросмотр пуст (CanApply=false). Невалидный regex-паттерн —
-    /// <see cref="ArgumentException"/> превращается в <c>ConnectionReplace.Error.InvalidRegex</c>,
-    /// предпросмотр пуст.
+    /// «Найти»: строит правило замены строки подключения и план через
+    /// <see cref="ConnectionReplacementPlanner.Plan"/> (без мутаций). Пустой искомый
+    /// текст — правило не строится, предпросмотр пуст (CanApply=false). Невалидный
+    /// regex-паттерн — <see cref="ArgumentException"/> превращается в
+    /// <c>ConnectionReplace.Error.InvalidRegex</c>, предпросмотр пуст.
     /// </summary>
     public void RefreshPreview()
     {
@@ -287,16 +287,16 @@ public sealed class ConnectionReplaceViewModel : ViewModelBase
 
         if (string.IsNullOrWhiteSpace(FindText))
         {
-            // Пустой поиск (в т.ч. из пробелов): правило не строится, сообщение об ошибке
-            // не требуется — просто пустой предпросмотр с CanApply=false.
+            // Пустой поиск (в т.ч. из пробелов): правило не строится, сообщение об
+            // ошибке не требуется — пустой предпросмотр с CanApply=false.
             _lastRule = null;
             ApplyUpdate(ClearPreview);
             return;
         }
 
-        var rule = new ConnectionStringReplaceRule(FindText, ReplaceText, SelectedField, SelectedMatchMode, IgnoreCase);
         try
         {
+            var rule = new ConnectionStringReplaceRule(FindText, ReplaceText, SelectedField, SelectedMatchMode, IgnoreCase);
             var plan = ConnectionReplacementPlanner.Plan(_candidates, rule);
             _lastRule = rule;
             ApplyUpdate(() => ApplyPlan(plan));
@@ -315,9 +315,10 @@ public sealed class ConnectionReplaceViewModel : ViewModelBase
     }
 
     /// <summary>
-    /// «Заменить»: применяет правило через <see cref="ConnectionReplacementPlanner.Apply"/>
-    /// (мутирует базы и возвращает записи отката), вызывает колбэк <c>onApplied</c>
-    /// (MainViewModel сохраняет undo-историю), выводит сводку результата
+    /// «Заменить»: применяет правило через <see cref="ConnectionReplacementPlanner.Apply"/>,
+    /// мутирует базы, объединяет записи отката по базе
+    /// (<see cref="ConnectionReplacementPlanner.MergeUndoEntries"/>), вызывает колбэк
+    /// <c>onApplied</c> (MainViewModel сохраняет undo-историю), выводит сводку результата
     /// (<c>ConnectionReplace.Result.AppliedFormat</c>) и разблокирует «Отменить последнюю
     /// замену». Повторное применение без нового предпросмотра запрещено (CanApply=false).
     /// </summary>
@@ -328,7 +329,9 @@ public sealed class ConnectionReplaceViewModel : ViewModelBase
         if (_lastRule is null)
             return;
 
-        var entries = ConnectionReplacementPlanner.Apply(_candidates, _lastRule);
+        var entries = new List<ConnectionReplaceUndoEntry>();
+        entries.AddRange(ConnectionReplacementPlanner.Apply(_candidates, _lastRule));
+        entries = ConnectionReplacementPlanner.MergeUndoEntries(entries).ToList();
         _lastEntries = entries;
         _onApplied?.Invoke(entries);
 
@@ -383,23 +386,30 @@ public sealed class ConnectionReplaceViewModel : ViewModelBase
         ApplyUpdate(ClearPreview);
     }
 
-    private void ApplyPlan(ConnectionReplacePlan plan)
+    private void ApplyPlan(ConnectionReplacePlan? plan)
     {
         PreviewRows.Clear();
-        foreach (var row in plan.Rows)
-            PreviewRows.Add(row);
+        var affected = new HashSet<Infobase>();
+        if (plan is not null)
+        {
+            foreach (var row in plan.Rows)
+            {
+                PreviewRows.Add(row);
+                affected.Add(row.Infobase);
+            }
+        }
 
-        AffectedCount = plan.AffectedCount;
-        NoMatchCount = plan.NoMatchCount;
-        EmptyCount = plan.EmptyConnectionCount;
+        AffectedCount = affected.Count;
+        NoMatchCount = plan?.NoMatchCount ?? 0;
+        EmptyCount = plan?.EmptyConnectionCount ?? 0;
         SummaryText = string.Format(
             LocalizationManager.T("ConnectionReplace.Summary.Format"),
-            plan.Rows.Count,
-            plan.AffectedCount,
-            plan.NoMatchCount,
-            plan.EmptyConnectionCount);
+            PreviewRows.Count,
+            AffectedCount,
+            NoMatchCount,
+            EmptyCount);
         IsPreviewDirty = false;
-        CanApply = plan.AffectedCount > 0;
+        CanApply = AffectedCount > 0;
         ErrorMessage = string.Empty;
     }
 

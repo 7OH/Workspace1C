@@ -2,6 +2,7 @@
 using System;
 using System.IO;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.DependencyInjection;
@@ -93,6 +94,8 @@ namespace Workspace1C
             // Освобождаем файловый lock при завершении процесса и фиксируем факт выхода.
             AppDomain.CurrentDomain.ProcessExit += (_, _) =>
             {
+                // Выход очищает сеансовый ключ шифрования паролей (issue #163).
+                try { Services.Secrets.PasswordSession.Clear(); } catch { /* ignore */ }
                 // Диагностика issue #153: запись о штатном (managed) выходе с кодом возврата.
                 // Если окно закрылось «само», а этой строки в логе нет — процесс завершился
                 // нативным сбоем (SIGSEGV/SIGABRT в рендере/вводе) до какого-либо управляемого
@@ -102,12 +105,15 @@ namespace Workspace1C
                 try { _instanceLock?.Dispose(); } catch { /* ignore */ }
                 // Останавливаем планировщик заданий по расписанию (issue #286).
                 try { AppServices.GetRequiredService<SchedulerService>().Stop(); } catch { /* ignore */ }
+                try { BackgroundFeatures.Stop(); } catch { /* ignore */ }
             };
 
             try
             {
                 // Загружаем настройки до показа окна, чтобы проверить запрет второго экземпляра.
                 AppServices.Configure();
+                // Окно «Лицензия» для шлюза ПРО-функций (docs/pro/PRO-EDITION.md).
+                Workspace1C.LicenseWindow.RegisterGate();
 
                 // Конфиг отладочных флагов trace.json (issue #347 «Сказ о trace.json»):
                 // создаётся при каждом старте рядом с настройками (при первом старте новой
@@ -160,6 +166,44 @@ namespace Workspace1C
                 profileService.EnsureInitialized();
                 LogStartupStage(startupLogger, "Профили инициализированы");
 
+                // Issue #164: настройки активного профиля читаем ДО окна входа — по ним
+                // решается, нужно ли активировать уже работающий экземпляр. Раньше проверка
+                // одиночного экземпляра стояла после LoginWindow.ShowLogin: повторный запуск
+                // ярлыком (в т.ч. из трея) сначала спрашивал пароль профиля, и только потом
+                // обнаруживал работающее приложение и завершался.
+                var startupRepository = AppServices.GetRequiredService<IInfobaseRepository>();
+                AppSettings startupSettings;
+                try
+                {
+                    startupSettings = startupRepository.LoadSettings();
+                }
+                catch
+                {
+                    startupSettings = new AppSettings();
+                }
+
+                // Issue #164: гейт одиночного экземпляра выполняется ДО показа окна входа.
+                // Второй процесс просит работающий экземпляр показать окно (в т.ч. из трея)
+                // и завершается, не спрашивая пароль. Если приложение заблокировано, пароль
+                // по-прежнему запросит уже работающий экземпляр (RestoreFromTray →
+                // ShowAppUnlockDialog). Слушатель активации запускает только первичный экземпляр.
+                if (StartupInstancePolicy.ShouldUseSingleInstanceGate(startupSettings.AllowMultipleInstances))
+                {
+                    var createdNew = TryAcquireSingleInstanceLock();
+                    if (StartupInstancePolicy.ShouldActivateExistingInstance(
+                            startupSettings.AllowMultipleInstances, createdNew))
+                    {
+                        // Уже запущен другой экземпляр — просим его показать окно и выходим.
+                        SignalExistingInstance();
+                        Shutdown();
+                        return;
+                    }
+                    // Слушаем сигнал от повторных запусков, чтобы поднять окно.
+                    StartActivationListener();
+                    SingleInstanceActive = true;
+                }
+                LogStartupStage(startupLogger, "Проверка единственного экземпляра завершена");
+
                 // Любое окно, закрытое до создания главного, гасит приложение: режим
                 // завершения по умолчанию OnLastWindowClose считает его последним,
                 // и запуск падает с «Dispatcher shut down». Поэтому до показа
@@ -173,19 +217,20 @@ namespace Workspace1C
                     startupLifetime.ShutdownMode = ShutdownMode.OnExplicitShutdown;
                 }
 
-                // Если в приложении несколько учётных записей — показываем окно авторизации
-                // по аналогии со списком пользователей 1С. При одной записи входим без запроса.
-                if (profileService.Profiles.Count > 1)
+                // Окно авторизации показываем, если учётных записей несколько (выбор профиля
+                // по аналогии со списком пользователей 1С), а также если единственная запись
+                // защищена паролем (issue #164): без пароля вход невозможен. CurrentProfile
+                // может быть null при повреждённом profiles.json — условие безопасно к null.
+                if (profileService.Profiles.Count > 1 || profileService.CurrentProfile?.HasPassword == true)
                 {
-                    LogStartupStage(startupLogger, "Окно авторизации: профилей более одного");
+                    LogStartupStage(startupLogger, "Окно авторизации: требуется выбор профиля или пароль");
 
-                    // Локализацию поднимаем до показа окна: настройки выбранного профиля
-                    // читаются ниже, а без словаря окно входа показывает ключи
-                    // (Auth.Title, Auth.Login) вместо подписей. Язык берётся из профиля,
-                    // активного с прошлого запуска, и уточняется после выбора.
+                    // Локализацию поднимаем до показа окна: настройки профиля прочитаны
+                    // выше, а без словаря окно входа показывает ключи (Auth.Title,
+                    // Auth.Login) вместо подписей. Язык берётся из профиля, активного
+                    // с прошлого запуска, и уточняется после выбора.
                     try
                     {
-                        var startupSettings = AppServices.GetRequiredService<IInfobaseRepository>().LoadSettings();
                         LocalizationManager.Instance.Initialize(startupSettings.Language, DataDirectory);
                     }
                     catch
@@ -265,20 +310,13 @@ namespace Workspace1C
                 }
                 LogStartupStage(startupLogger, "Локализация инициализирована");
 
-                if (!settings.AllowMultipleInstances)
-                {
-                    if (!TryAcquireSingleInstanceLock())
-                    {
-                        // Уже запущен другой экземпляр — просим его показать окно и выходим.
-                        SignalExistingInstance();
-                        Shutdown();
-                        return;
-                    }
-                    // Слушаем сигнал от повторных запусков, чтобы поднять окно.
-                    StartActivationListener();
-                    SingleInstanceActive = true;
-                }
-                LogStartupStage(startupLogger, "Проверка единственного экземпляра завершена");
+                // Успешный старт после автообновления (issue #89, v1.0.1.24): раз приложение
+                // запустилось и работает, бэкап прежнего бинаря (<exe>.cm-update-backup)
+                // больше не нужен — помощник использует его только для автоотката при
+                // падении нового процесса в первые секунды. Вызывается на каждом старте:
+                // если бэкапа нет (обновления не было или был откат) — ничего не делает.
+                try { Services.UpdateService.CleanupUpdateBackup(); }
+                catch { /* чистка не должна блокировать запуск */ }
 
                 if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
                 {
@@ -298,14 +336,31 @@ namespace Workspace1C
                     // темы: тумблер «Светлая/Тёмная» не меняет FullTheme, и без этого выбора
                     // вариант терялся при перезапуске (в т.ч. после автообновления). Вариант
                     // задаётся до ApplyScheme — тот выбирает палитру по CurrentTheme.
-                    if (ThemeFeatureMap.ResolveDarkVariant(settings.Theme) is bool darkVariant)
+                    // Issue #184: при включённом следовании за режимом ОС стартовый вариант
+                    // берётся из текущего режима ОС, а сохранённый выбор — только фолбэк
+                    // (на Linux OsThemeWatcher — заглушка, поэтому действует сохранённая тема).
+                    if (StartupThemeResolver.ResolveStartupDarkVariant(settings) is bool darkVariant)
                         ThemeManager.ApplyTheme(darkVariant);
                     ThemeManager.ApplyScheme(mergedScheme);
+
+                    // Issue #107: страховка — вариант темы никогда не остаётся Default
+                    // (App.axaml): в этом случае Fluent-контролы резолвили бы цвета
+                    // содержимого по системной теме (на тёмной Linux-системе — белый
+                    // текст кнопок на ярких подложках палитры). ApplyFullTheme уже
+                    // задаёт вариант явно; здесь дохватываем любой ранний выход.
+                    // Дефолт приложения — светлая тема.
+                    if (Application.Current.RequestedThemeVariant == Avalonia.Styling.ThemeVariant.Default)
+                        ThemeManager.ApplyTheme(dark: false);
 
                     // Компактный режим интерфейса (влияет на метрики отступов/иконок,
                     // должен быть установлен до построения главного окна).
                     UiMetrics.Compact = settings.CompactMode;
-                    LogStartupStage(startupLogger, "Тема применена");
+                    // Диагностика (issue #107): фактический вариант, активная тема и
+                    // нормализованный выбор пользователя — в лог старта, чтобы по
+                    // ZIP-диагностике было видно рассогласование варианта/палитры.
+                    LogStartupStage(startupLogger,
+                        $"Тема применена (variant={Application.Current.RequestedThemeVariant}, " +
+                        $"theme={ThemeManager.CurrentTheme}, fullTheme={fullTheme})");
 
                     var mainWindow = AppServices.GetRequiredService<MainWindow>();
                     LogStartupStage(startupLogger, "Главное окно построено");
@@ -321,6 +376,14 @@ namespace Workspace1C
                     // (дерево групп, кнопки, поля ввода, правая панель, статус-бар).
                     ThemeManager.ApplyFont(mainWindow,
                         settings.FontFamily, settings.FontSize, settings.FontWeight, settings.FontStyle);
+
+                    // Ресурс UiFontFamily (аудит UI 1.0.1.10, п. 1.9): все окна следуют
+                    // ему через стиль в App.axaml, поэтому диалоги открываются с
+                    // пользовательским шрифтом без литералов в разметке.
+                    var uiFamily = string.IsNullOrWhiteSpace(settings.FontFamily)
+                        ? ThemeManager.DefaultFontFamily
+                        : settings.FontFamily;
+                    Application.Current.Resources["UiFontFamily"] = new Avalonia.Media.FontFamily(uiFamily);
                     // Меню, подсказки и выпадающие списки живут в отдельных корнях
                     // и шрифт окна не наследуют, поэтому им он ставится стилем.
                     ThemeManager.ApplyFontToPopups(
@@ -337,20 +400,26 @@ namespace Workspace1C
                     // новой версии, когда интерфейс готов и каналы уведомлений настроены.
                     NotifyPendingUpdate();
 
-                    // Фоновая проверка обновлений (Linux/Avalonia): запускаем после показа
-                    // главного окна, чтобы не задерживать старт. Если пользователь отключил
-                    // проверку в настройках — пропускаем. При обнаружении новой версии всегда
-                    // показывается единый диалог с вопросом о применении обновления.
-                    var updateService = AppServices.GetRequiredService<UpdateService>();
-                    // Флаг ставится всегда, а не только вместе с фоновой проверкой: тот же
-                    // экземпляр службы обслуживает кнопку «Проверить обновления» во вкладке
-                    // «О программе». Пока присваивание стояло внутри условия, у выключивших
-                    // проверку при запуске оставалось значение по умолчанию (true), и ручная
-                    // проверка молча скачивала и ставила новую версию с перезапуском, минуя
-                    // вопрос о согласии и вопрос о моменте перезапуска.
-                    updateService.ApplyAutoUpdatePolicy(settings.AutoUpdateEnabled);
+                    // Диалог «Что нового» после обновления (v100112, F3): при смене версии
+                    // с прошлого запуска показываем краткую сводку изменений релиза.
+                    ShowWhatsNewDialog(settings, mainWindow);
 
-                    if (settings.CheckForUpdatesOnStartup)
+                    // Фоновая проверка обновлений (Linux/Avalonia): запускаем после показа
+                    // главного окна, чтобы не задерживать старт. Режим обновления задаётся
+                    // единой настройкой (issue #116) вместо пары флагов
+                    // CheckForUpdatesOnStartup/AutoUpdateEnabled: при режимах
+                    // InstallOnStartup/DownloadAskInstall/NotifyOnly проверка запускается,
+                    // при Manual — проверка только вручную. Режим ставится всегда, а не
+                    // только вместе с фоновой проверкой: тот же экземпляр службы обслуживает
+                    // кнопку «Проверить обновления» во вкладке «О программе» и подвале
+                    // главного окна.
+                    var updateService = AppServices.GetRequiredService<UpdateService>();
+                    var updateMode = settings.GetUpdateMode();
+                    updateService.ApplyUpdateMode(updateMode);
+                    // issue #116 п.2 (v1.0.1.49): периодичность фоновой проверки обновлений.
+                    updateService.ApplyInterval(settings.UpdateCheckIntervalMinutes);
+
+                    if (updateMode != AppUpdateMode.Manual)
                         CheckForUpdatesInBackground(updateService);
 
                     // Задания по расписанию (issue #286): запускаем планировщик после
@@ -360,6 +429,8 @@ namespace Workspace1C
                     {
                         var scheduler = AppServices.GetRequiredService<SchedulerService>();
                         scheduler.Start();
+                        // Фоновые функции 1.0.0.69 (мониторинг, Telegram-бот, общий список баз).
+                        BackgroundFeatures.Start();
                         // Догоняющее выполнение пропущенных заданий (функция №7): задания,
                         // чьё плановое время наступило, пока приложение было выключено,
                         // выполняются сразу — один раз (если включено в настройках).
@@ -408,25 +479,93 @@ namespace Workspace1C
         /// (Telegram/email/system) при событии <see cref="NotificationEvent.Update"/>,
         /// поэтому уважает фильтр «Уведомлять о новых версиях». Ошибки не роняют старт.
         /// </summary>
-        private static void NotifyPendingUpdate()
+        private static async void NotifyPendingUpdate()
         {
             try
             {
-                var marker = AppServices.GetRequiredService<PendingUpdateStore>();
-                var markerVersion = marker.ReadAndClear();
-                if (!PendingUpdateStore.ShouldNotify(markerVersion, VersionInfo.Display()))
+                var store = AppServices.GetRequiredService<PendingUpdateStore>();
+                var marker = store.ReadMarkerAndClear();
+                // Issue #116: ручное обновление («Обновить»/«Установить») не требует
+                // уведомления после перезапуска — пользователь сам его запустил.
+                if (marker is null || !PendingUpdateStore.ShouldNotifyForMarker(marker, VersionInfo.Display()))
                     return;
+
+                // Описание изменений (issue #44): из маркера, а если его записала прежняя
+                // версия приложения без описания — из GitHub Releases по тегу (с таймаутом,
+                // при недоступности сети уведомление уходит без описания).
+                var notes = marker.ReleaseNotes;
+                var url = marker.ReleaseUrl;
+                if (string.IsNullOrWhiteSpace(notes))
+                {
+                    try
+                    {
+                        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+                        var fetched = await AppServices.GetRequiredService<GitHubReleaseService>()
+                            .GetReleaseNotesByTagAsync(marker.Version, cts.Token).ConfigureAwait(true);
+                        if (fetched is { } f)
+                        {
+                            notes = f.Body;
+                            if (string.IsNullOrWhiteSpace(url))
+                                url = f.HtmlUrl;
+                        }
+                    }
+                    catch
+                    {
+                        // Без описания — как раньше.
+                    }
+                }
 
                 var notifications = AppServices.GetRequiredService<INotificationService>();
                 notifications.Show(
                     LocalizationManager.T("App.Title"),
-                    string.Format(LocalizationManager.T("Notify.UpdateInstalled"), markerVersion),
+                    UpdateNotificationText.BuildInstalledMessage(marker.Version, notes, url),
                     NotificationKind.Success,
                     NotificationEvent.Update);
             }
             catch
             {
                 // Уведомление не должно блокировать запуск приложения.
+            }
+        }
+
+        /// <summary>
+        /// Диалог «Что нового» после обновления (v100112, F3): если версия изменилась
+        /// с прошлого запуска (<see cref="WhatsNewService.ShouldShow"/>) — компактный
+        /// диалог со сводкой изменений релиза. Версия помечается показанной ДО открытия
+        /// диалога (сбой не должен показывать его повторно); галка «Показывать при
+        /// запуске» применяется к настройкам после закрытия. Ошибки не роняют старт.
+        /// </summary>
+        private void ShowWhatsNewDialog(Models.AppSettings settings, Avalonia.Controls.Window owner)
+        {
+            try
+            {
+                if (!WhatsNewService.ShouldShow(settings))
+                    return;
+                WhatsNewService.MarkShown(settings);
+                try
+                {
+                    AppServices.GetRequiredService<IInfobaseRepository>().SaveSettings(settings);
+                }
+                catch
+                {
+                    // Сохранение настройки — вспомогательное: диалог важнее.
+                }
+
+                var dialog = new WhatsNewWindow(settings);
+                dialog.ShowDialogSync(owner);
+                dialog.ApplyShowOnStart();
+                try
+                {
+                    AppServices.GetRequiredService<IInfobaseRepository>().SaveSettings(settings);
+                }
+                catch
+                {
+                    // Сбой сохранения не должен ронять старт приложения.
+                }
+            }
+            catch
+            {
+                // Диалог не должен блокировать запуск приложения.
             }
         }
 
@@ -467,10 +606,15 @@ namespace Workspace1C
             try
             {
                 var elapsed = _startupWatch.ElapsedMilliseconds;
-                var message = $"[startup {elapsed} мс] {stage}";
-                if (logger is not null)
+                var message = $"[CM_MAIN_WINDOW][startup {elapsed} мс] {stage}";
+                // issue #80 «Настройка логирования»: этапы запуска — направление
+                // CM_MAIN_WINDOW; INFO-записи пишутся в журнал только при включённых
+                // категории и общем выключателе CM_ON (по умолчанию всё выключено).
+                // В консоль (CLI-режим, ранний старт до логгера) пишем всегда.
+                if (logger is not null &&
+                    Workspace1C.Services.TraceFlags.IsLogCategoryEnabled(Workspace1C.Services.LogCategory.MainWindow))
                     logger.Info(message);
-                else
+                else if (logger is null)
                     Console.WriteLine(message);
             }
             catch { /* диагностика не должна блокировать запуск */ }
@@ -520,7 +664,10 @@ namespace Workspace1C
                 var token = _activateCts.Token;
                 var activatePath = Path.Combine(DataDirectory, ActivateFileName);
 
-                Task.Run(() =>
+                // Task.Delay вместо Thread.Sleep (аудит производительности): фоновый
+                // поток не занят «спячкой» между опросами файла-сигнала. Поток не UI —
+                // это Task.Run-наблюдатель.
+                Task.Run(async () =>
                 {
                     while (!token.IsCancellationRequested)
                     {
@@ -533,7 +680,14 @@ namespace Workspace1C
                             }
                         }
                         catch { /* ignore transient errors */ }
-                        Thread.Sleep(300);
+                        try
+                        {
+                            await Task.Delay(300, token).ConfigureAwait(false);
+                        }
+                        catch (OperationCanceledException)
+                        {
+                            break; // штатная остановка наблюдателя.
+                        }
                     }
                 }, token);
             }
@@ -547,6 +701,15 @@ namespace Workspace1C
         {
             try
             {
+                // Issue #164: активация из трея идёт тем же путём, что и по значку
+                // в трее (ShowAndActivate): при заблокированном приложении он
+                // запрашивает пароль (issue #294), иначе просто показывает окно.
+                if (_desktopLifetime?.MainWindow is MainWindow mw)
+                {
+                    mw.ShowAndActivate();
+                    return;
+                }
+
                 if (_desktopLifetime?.MainWindow is not Window win)
                     return;
                 if (!win.IsVisible)
@@ -582,14 +745,64 @@ namespace Workspace1C
 
                 // Дублируем в штатный журнал приложения (app.log), если логгер уже доступен:
                 // в нём фатальная ошибка видна рядом с обычными событиями и облегчает разбор.
+                // issue #96: в запись добавляются версия приложения и ОС — полный стек идёт
+                // вместе с текстом (ex.ToString()), обрезки нет.
                 try
                 {
                     var logger = AppServices.Services?.GetService<IAppLogger>();
-                    logger?.Error($"{title}: {ex.Message}", ex);
+                    var os = RuntimeInformation.OSDescription;
+                    logger?.Error(
+                        $"{title} | Версия: {VersionInfo.Display()} | ОС: {os} | " +
+                        $"Время: {DateTime.Now:yyyy-MM-dd HH:mm:ss}{Environment.NewLine}{ex}", ex);
                 }
                 catch { /* ignore */ }
+
+                // issue #96: показ диалога ошибки пользователю. Раньше на Linux ошибка
+                // уходила только в stderr/errors.log — окно «Ошибка интерфейса» не появлялось
+                // вовсе (комментарий «Этап 3»). Диалог показывается ТОЛЬКО когда главное окно
+                // уже показано: на раннем этапе запуска окон нет и модальный показ невозможен.
+                try
+                {
+                    var mainWindow = _desktopLifetime?.MainWindow;
+                    if (mainWindow is { IsVisible: true })
+                    {
+                        // Тестовый прогон (UiDialogs.SuppressModalDialogs): ошибка уже
+                        // записана в errors.log/журнал, реальное окно не показываем.
+                        if (UiDialogs.SuppressModalDialogs)
+                        {
+                            UiDialogs.TraceSuppressed("App.Fatal", title);
+                            return;
+                        }
+                        var dialogs = AppServices.TryGetService<IDialogService>();
+                        dialogs?.ShowError(
+                            BuildFatalDialogText(title, ex),
+                            TOr("App.Fatal.Title", "Workspace 1C — ошибка"));
+                    }
+                }
+                catch { /* диалог не должен маскировать исходную ошибку */ }
             }
             catch { /* ignore */ }
+        }
+
+        /// <summary>Текст диалога фатальной ошибки (issue #96): тип, сообщение, стек (обрезанный
+        /// для читаемости) и путь к журналу, чтобы пользователь мог приложить полный отчёт.</summary>
+        private static string BuildFatalDialogText(string title, Exception ex)
+        {
+            var sb = new System.Text.StringBuilder();
+            sb.AppendLine(title);
+            sb.AppendLine();
+            sb.AppendLine(ex.Message);
+            sb.AppendLine();
+            sb.AppendLine(ex.GetType().FullName);
+            var stack = ex.StackTrace ?? "";
+            if (stack.Length > 1200)
+                stack = stack[..1200] + "…";
+            sb.AppendLine(stack);
+            sb.AppendLine();
+            sb.AppendLine(string.Format(
+                TOr("App.Fatal.LogPath", "Полный отчёт (журнал приложения): {0}"),
+                PlatformPaths.LogDirectory));
+            return sb.ToString();
         }
 
         /// <summary>

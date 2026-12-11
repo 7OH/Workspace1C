@@ -62,6 +62,26 @@ namespace Workspace1C
             _onCustomLaunchParametersChanged = onCustomLaunchParametersChanged;
             InitializeComponent();
 
+            // issue #71 (последний комментарий RizvanShikhammatov «нельзя ли запоминать
+            // размеры этого окна?»): восстановление сохранённых размеров окна (до показа);
+            // сохранение — при закрытии (OnWindowClosed). Зажим к MinWidth/MinHeight —
+            // ниже и общий (WM_GETMINMAXINFO/WindowChromeHelper).
+            RestoreSavedWindowSize();
+
+            // issue #71 (комментарий 7OH «Я всё ещё могу сжать настройки почти до нуля»):
+            // те же гарантии минимальных размеров, что и у окна «Настройки» — окно не
+            // сжимается мышью ниже MinWidth/MinHeight ни на одной платформе.
+            SizeChanged += (_, e) =>
+            {
+                if (MinWidth > 0 && e.NewSize.Width < MinWidth)
+                {
+                    Width = MinWidth;
+                    return;
+                }
+                if (MinHeight > 0 && e.NewSize.Height < MinHeight)
+                    Height = MinHeight;
+            };
+
             // ESC сначала закрывает открытые всплывающие подсказки, а только потом окно (issue #270).
             ToolTipCloser.Register();
             PreviewKeyDown += OnToolTipEscPreviewKeyDown;
@@ -175,9 +195,48 @@ namespace Workspace1C
         /// <summary>Отписка от событий при закрытии окна — не держать ссылки (issue #36).</summary>
         private void OnWindowClosed(object? sender, EventArgs e)
         {
+            // issue #71: запоминание размера окна «Настройка информационной базы».
+            SaveWindowSize();
             _viewModel.PropertyChanged -= OnViewModelPropertyChanged;
             LocalizationManager.Instance.LanguageChanged -= OnLanguageChanged;
             Closed -= OnWindowClosed;
+        }
+
+        // ---- Запоминание размеров окна «Настройка информационной базы» (issue #71) ----
+
+        /// <summary>
+        /// Восстанавливает сохранённые размеры окна: 0 в настройках — стартовый размер
+        /// из XAML; иначе зажим к MinWidth/MinHeight. Чтение через репозиторий настроек
+        /// (окно не имеет MainViewModel).
+        /// </summary>
+        private void RestoreSavedWindowSize()
+        {
+            var settings = _linkRepository.LoadSettings();
+            var width = WindowSizeStore.ApplyMin(settings.ConnectionSettingsWindowWidth, MinWidth);
+            var height = WindowSizeStore.ApplyMin(settings.ConnectionSettingsWindowHeight, MinHeight);
+            // issue #93: старые сохранённые высоты (окно было 800/минимум 780)
+            // зажимаются к новой стартовой высоте — окно Свойств откроется компактным.
+            if (height > 680) height = 680;
+            if (width > 0) Width = width;
+            if (height > 0) Height = height;
+        }
+
+        /// <summary>
+        /// Сохраняет фактические размеры окна при закрытии (issue #71): только в обычном
+        /// состоянии окна и не ниже минимумов. Пишется через репозиторий (мутация
+        /// LoadSettings → SaveSettings): сохранение настроек главным окном эти поля
+        /// не перезаписывает (кэш размеров — файл настроек).
+        /// </summary>
+        private void SaveWindowSize()
+        {
+            if (WindowState != WindowState.Normal)
+                return;
+            if (!(ActualWidth >= MinWidth && ActualHeight >= MinHeight))
+                return;
+            var settings = _linkRepository.LoadSettings();
+            WindowSizeStore.SaveSize(settings, WindowSizeStore.StoredWindowKind.ConnectionSettings,
+                ActualWidth, ActualHeight);
+            _linkRepository.SaveSettings(settings);
         }
 
         /// <summary>Добавляет тег из поля ввода (кнопка «Добавить») — issue #283.</summary>
@@ -208,7 +267,7 @@ namespace Workspace1C
         {
             if (e.Key == Key.Escape &&
                 Keyboard.Modifiers == ModifierKeys.None &&
-                ToolTipCloser.CloseAll())
+                ToolTipCloser.CloseAll(suppressReopen: true))
             {
                 e.Handled = true;
             }
@@ -226,13 +285,17 @@ namespace Workspace1C
                 LocalizationManager.T("Connection.DblClickGlobal"),
                 LocalizationManager.T("Connection.DefaultLaunchEnterprise"),
                 LocalizationManager.T("Connection.DefaultLaunchConfigurator"),
-                LocalizationManager.T("Connection.DblClickNone")
+                LocalizationManager.T("Connection.DblClickNone"),
+                // Issue #120 (v1.0.1.55): действие «Активировать окно» — переход к
+                // открытому окну Предприятия/Конфигуратора (7OH, обсуждение issue).
+                LocalizationManager.T("Connection.DblClickActivate")
             };
             DoubleClickActionCombo.SelectedIndex = (_viewModel.DoubleClickAction ?? string.Empty).Trim() switch
             {
                 Models.DoubleClickAction.Enterprise => 1,
                 Models.DoubleClickAction.Configurator => 2,
                 Models.DoubleClickAction.None => 3,
+                Models.DoubleClickAction.ActivateWindow => 4,
                 _ => 0
             };
         }
@@ -247,6 +310,7 @@ namespace Workspace1C
                 1 => Models.DoubleClickAction.Enterprise,
                 2 => Models.DoubleClickAction.Configurator,
                 3 => Models.DoubleClickAction.None,
+                4 => Models.DoubleClickAction.ActivateWindow,
                 _ => Models.DoubleClickAction.Default
             };
         }
@@ -577,6 +641,16 @@ namespace Workspace1C
             var platformVersion = ConfigurationInfoService.LastUsedPlatformVersion;
             if (!string.IsNullOrWhiteSpace(platformVersion))
                 sb.AppendLine().AppendLine($"Версия платформы базы: {platformVersion}");
+
+            // Хост и разрядность безопасного пути (issue #154): при отказе видно, искали ли
+            // коннектор в 64-битном или 32-битном PowerShell. Подсказка о регистрации нужна
+            // только когда COM реально использовался.
+            var host = ConfigurationInfoService.LastUsedHost;
+            if (!string.IsNullOrWhiteSpace(host))
+                sb.AppendLine().AppendLine(string.Format(
+                    LocalizationManager.T("Connection.DetectUsedHostFormat"), host));
+            if (!string.IsNullOrWhiteSpace(progId))
+                sb.AppendLine().AppendLine(LocalizationManager.T("Connection.DetectBitnessHint"));
 
             // Если имя коннектора не соответствует версии платформы базы (например, V85
             // для базы 8.3.x), поясняем причину и подсказываем решение (issue #174).

@@ -4,7 +4,7 @@
         xmlns:loc="clr-namespace:Workspace1C.Localization"
         xmlns:conv="clr-namespace:Workspace1C.Converters"
         Icon="{StaticResource AppIcon}"
-        Height="680" Width="1400" MinHeight="480" MinWidth="1120"
+        Height="680" Width="1200" MinHeight="560" MinWidth="1120"
         WindowStartupLocation="CenterScreen"
         ShowInTaskbar="True"
         Background="{DynamicResource ContentBackgroundBrush}">
@@ -18,6 +18,9 @@
              в списке «Сервера управления» строка подключённого сервера — жирная. -->
         <conv:ServerIdentityEqualityConverter x:Key="ServerIdentityEqualityConverter"/>
 
+        <!-- Видимость прогресса создания базы (issue #197): IsCreating → Visible/Collapsed. -->
+        <BooleanToVisibilityConverter x:Key="BoolToVis"/>
+
         <!-- Вертикальное выравнивание содержимого ячеек по центру (как в ProcessInspectorWindow). -->
         <Style x:Key="CenteredCellText" TargetType="TextBlock">
             <Setter Property="VerticalAlignment" Value="Center"/>
@@ -27,6 +30,14 @@
 
         <Style x:Key="CellTextAccent" TargetType="TextBlock" BasedOn="{StaticResource CenteredCellText}">
             <Setter Property="FontWeight" Value="SemiBold"/>
+        </Style>
+
+        <!-- Кликабельная ячейка таблицы лицензий (issue #83, v1.0.1.27): акцентный
+             цвет, подчёркивание и курсор-хенд — как у ссылок. -->
+        <Style x:Key="LicenseLinkText" TargetType="TextBlock" BasedOn="{StaticResource CenteredCellText}">
+            <Setter Property="Foreground" Value="{DynamicResource AccentBrush}"/>
+            <Setter Property="TextDecorations" Value="Underline"/>
+            <Setter Property="Cursor" Value="Hand"/>
         </Style>
 
         <!-- Заголовки колонок: текст по вертикали по центру (issue #324; глобальный шаблон
@@ -70,10 +81,7 @@
                                     </Grid.ColumnDefinitions>
                                     <ContentPresenter Grid.Column="0" VerticalAlignment="Center"
                                                       Margin="{TemplateBinding Padding}"/>
-                                    <TextBlock Grid.Column="1" x:Name="SortArrow" Text="▲" FontSize="9"
-                                               Margin="4,0,6,0" VerticalAlignment="Center"
-                                               Foreground="{DynamicResource TextPrimaryBrush}"
-                                               Visibility="Collapsed"/>
+                                    <Path Grid.Column="1" x:Name="SortArrow" Data="{DynamicResource IconArrowUp}" Width="10" Height="10" Stretch="Uniform" Margin="4,0,6,0" VerticalAlignment="Center" Fill="{DynamicResource TextPrimaryBrush}" Visibility="Collapsed"/>
                                 </Grid>
                             </Border>
                             <Thumb x:Name="PART_LeftHeaderGripper" HorizontalAlignment="Left"
@@ -84,12 +92,12 @@
                         <ControlTemplate.Triggers>
                             <DataTrigger Binding="{Binding SortDirection, RelativeSource={RelativeSource Self}}"
                                          Value="Ascending">
-                                <Setter TargetName="SortArrow" Property="Text" Value="▲"/>
+                                <Setter TargetName="SortArrow" Property="Data" Value="{DynamicResource IconArrowUp}"/>
                                 <Setter TargetName="SortArrow" Property="Visibility" Value="Visible"/>
                             </DataTrigger>
                             <DataTrigger Binding="{Binding SortDirection, RelativeSource={RelativeSource Self}}"
                                          Value="Descending">
-                                <Setter TargetName="SortArrow" Property="Text" Value="▼"/>
+                                <Setter TargetName="SortArrow" Property="Data" Value="{DynamicResource IconArrowDown}"/>
                                 <Setter TargetName="SortArrow" Property="Visibility" Value="Visible"/>
                             </DataTrigger>
                         </ControlTemplate.Triggers>
@@ -153,13 +161,6 @@
              Кнопки шире (комментарий 7OH 20.10): раза в полтора — отступы 9,7 и шрифт 14.
              MinWidth (комментарий 7OH 20.10): «Вверх»/«Вниз» (глифы ↑/↓ уже соседних)
              получают ту же ширину, что и остальные кнопки-иконки. -->
-        <Style x:Key="IconOnlyButton" TargetType="Button" BasedOn="{StaticResource ModernButton}">
-            <Setter Property="Padding" Value="9,7"/>
-            <Setter Property="MinWidth" Value="40"/>
-            <Setter Property="Margin" Value="0,0,4,0"/>
-            <Setter Property="Background" Value="{DynamicResource ItemHoverBrush}"/>
-            <Setter Property="FontSize" Value="14"/>
-        </Style>
     </Window.Resources>
 
     <Grid Margin="16">
@@ -190,33 +191,33 @@
             <!-- Кнопки управления серверами — иконками без надписей (issue #3, комментарий
                  7OH 20.10): Добавить, Изменить | Вверх, Вниз | Удалить (как у списка баз). -->
             <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Margin="0,0,0,6">
-                <Button x:Name="AddServerButton" Style="{StaticResource IconOnlyButton}"
+                <Button x:Name="AddServerButton" Style="{StaticResource IconButton}"
                         ToolTip="{loc:Loc ServerMonitor.Servers.Add}"
                         Click="OnAddServer_Click">
                     <TextBlock Text="＋" VerticalAlignment="Center"/>
                 </Button>
-                <Button x:Name="EditServerButton" Style="{StaticResource IconOnlyButton}"
+                <Button x:Name="EditServerButton" Style="{StaticResource IconButton}"
                         ToolTip="{loc:Loc ServerMonitor.Servers.Edit}"
                         Click="OnEditServer_Click">
-                    <TextBlock Text="✎" VerticalAlignment="Center"/>
+                    <Path Data="{DynamicResource IconEdit}" Width="16" Height="16" Stretch="Uniform" Fill="{DynamicResource TextPrimaryBrush}" VerticalAlignment="Center"/>
                 </Button>
                 <Border Width="1" Margin="0,4,6,4" Background="{DynamicResource BorderBrushColor}"/>
-                <Button x:Name="MoveUpServerButton" Style="{StaticResource IconOnlyButton}"
+                <Button x:Name="MoveUpServerButton" Style="{StaticResource IconButton}"
                         ToolTip="{loc:Loc ServerMonitor.Servers.MoveUp}"
                         IsEnabled="{Binding CanMoveServerUp}" Click="OnMoveServerUp_Click">
-                    <TextBlock Text="↑" VerticalAlignment="Center"/>
+                    <Path Data="{DynamicResource IconArrowUp}" Width="16" Height="16" Stretch="Uniform" Fill="{DynamicResource TextPrimaryBrush}" VerticalAlignment="Center"/>
                 </Button>
-                <Button x:Name="MoveDownServerButton" Style="{StaticResource IconOnlyButton}"
+                <Button x:Name="MoveDownServerButton" Style="{StaticResource IconButton}"
                         ToolTip="{loc:Loc ServerMonitor.Servers.MoveDown}"
                         IsEnabled="{Binding CanMoveServerDown}" Click="OnMoveServerDown_Click">
-                    <TextBlock Text="↓" VerticalAlignment="Center"/>
+                    <Path Data="{DynamicResource IconArrowDown}" Width="16" Height="16" Stretch="Uniform" Fill="{DynamicResource TextPrimaryBrush}" VerticalAlignment="Center"/>
                 </Button>
                 <Border Width="1" Margin="0,4,6,4" Background="{DynamicResource BorderBrushColor}"/>
                 <!-- Кнопке «Удалить» — красная иконка (issue #3, комментарий 7OH). -->
-                <Button x:Name="DeleteServerButton" Style="{StaticResource IconOnlyButton}"
+                <Button x:Name="DeleteServerButton" Style="{StaticResource IconButton}"
                         ToolTip="{loc:Loc ServerMonitor.Servers.Delete}"
                         Click="OnDeleteServer_Click">
-                    <TextBlock Text="🗑" VerticalAlignment="Center" Foreground="#DC2626"/>
+                    <Path Data="{DynamicResource IconDelete}" Width="16" Height="16" Stretch="Uniform" Fill="{DynamicResource ErrorBrush}" VerticalAlignment="Center"/>
                 </Button>
             </StackPanel>
             <!-- Подсказка при пустом списке (issue #3): добавьте сервер и выберите его. -->
@@ -248,7 +249,7 @@
             <ListBox x:Name="ServersList" ItemsSource="{Binding Servers}"
                      SelectedItem="{Binding SelectedServer}"
                      MouseDoubleClick="OnServersList_MouseDoubleClick"
-                     BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1"
+                     BorderBrush="{DynamicResource BorderBrushColor}" BorderThickness="1"
                      Background="{DynamicResource CardBackgroundBrush}">
                 <!-- Строки списка серверов крупнее (issue #3): как строки в списке баз —
                      выше высота и крупнее шрифт (строку удобно выделять для правки). -->
@@ -299,37 +300,47 @@
                        Text="{Binding InfobasesHeaderText}"/>
             <!-- Три кнопки управления базами в одну строку (иконки + подсказки). -->
             <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Margin="0,0,0,6">
-                <Button x:Name="AddInfobaseButton" Style="{StaticResource IconOnlyButton}"
+                <Button x:Name="AddInfobaseButton" Style="{StaticResource IconButton}"
                         ToolTip="{loc:Loc ServerMonitor.Infobase.Add}"
                         Click="OnAddInfobase_Click">
                     <TextBlock Text="＋" VerticalAlignment="Center"/>
                 </Button>
-                <Button x:Name="EditInfobaseButton" Style="{StaticResource IconOnlyButton}"
+                <Button x:Name="EditInfobaseButton" Style="{StaticResource IconButton}"
                         ToolTip="{loc:Loc ServerMonitor.Infobase.Edit}"
                         IsEnabled="{Binding CanDropInfobase}"
                         Click="OnEditInfobase_Click">
-                    <TextBlock Text="✎" VerticalAlignment="Center"/>
+                    <Path Data="{DynamicResource IconEdit}" Width="16" Height="16" Stretch="Uniform" Fill="{DynamicResource TextPrimaryBrush}" VerticalAlignment="Center"/>
                 </Button>
                 <!-- Сортировка списка баз (issue #3, 7OH 17.10): Добавить, Правка | А→Я, Я→А | Удалить. -->
                 <Border Width="1" Margin="0,4,6,4" Background="{DynamicResource BorderBrushColor}"/>
-                <Button x:Name="SortInfobasesAscButton" Style="{StaticResource IconOnlyButton}"
+                <!-- Аудит UI P1b: сортировка — векторные иконки набора, не текстовые «A↓/Z↓». -->
+                <Button x:Name="SortInfobasesAscButton" Style="{StaticResource IconButton}"
                         ToolTip="{loc:Loc ServerMonitor.Infobase.SortAsc}"
                         Click="OnSortInfobasesAsc_Click">
-                    <TextBlock Text="А↓" VerticalAlignment="Center"/>
+                    <Path Data="{DynamicResource IconSortAscending}" Width="16" Height="16"
+                          Stretch="Uniform" Fill="{DynamicResource TextPrimaryBrush}" VerticalAlignment="Center"/>
                 </Button>
-                <Button x:Name="SortInfobasesDescButton" Style="{StaticResource IconOnlyButton}"
+                <Button x:Name="SortInfobasesDescButton" Style="{StaticResource IconButton}"
                         ToolTip="{loc:Loc ServerMonitor.Infobase.SortDesc}"
                         Click="OnSortInfobasesDesc_Click">
-                    <TextBlock Text="Я↓" VerticalAlignment="Center"/>
+                    <Path Data="{DynamicResource IconSortDescending}" Width="16" Height="16"
+                          Stretch="Uniform" Fill="{DynamicResource TextPrimaryBrush}" VerticalAlignment="Center"/>
                 </Button>
                 <Border Width="1" Margin="0,4,6,4" Background="{DynamicResource BorderBrushColor}"/>
                 <!-- Кнопке удаления — красная иконка (issue #3). -->
-                <Button x:Name="DeleteInfobaseButton" Style="{StaticResource IconOnlyButton}"
+                <Button x:Name="DeleteInfobaseButton" Style="{StaticResource IconButton}"
                         ToolTip="{loc:Loc ServerMonitor.Infobase.Delete}"
                         IsEnabled="{Binding CanDropInfobase}" Click="OnDeleteInfobase_Click">
-                    <TextBlock Text="🗑" VerticalAlignment="Center" Foreground="#DC2626"/>
+                    <Path Data="{DynamicResource IconDelete}" Width="16" Height="16" Stretch="Uniform" Fill="{DynamicResource ErrorBrush}" VerticalAlignment="Center"/>
                 </Button>
             </StackPanel>
+            <!-- Прогресс создания базы в кластере (issue #197): «Поиск существующей базы…»,
+                 «Проверка привязки к базе ИБ…», «Создание базы…». Виден на время
+                 CreateInfobaseAsync (IsCreating). -->
+            <TextBlock DockPanel.Dock="Top" Margin="0,0,0,6" FontSize="12" TextWrapping="Wrap"
+                       Foreground="{DynamicResource AccentBrush}"
+                       Text="{Binding CreateProgressText}"
+                       Visibility="{Binding IsCreating, Converter={StaticResource BoolToVis}}"/>
             <!-- Подсказка при пустом списке баз. -->
             <TextBlock DockPanel.Dock="Top" Margin="0,0,0,6" FontSize="12"
                        Foreground="{DynamicResource TextSecondaryBrush}"
@@ -345,22 +356,42 @@
                     </Style>
                 </TextBlock.Style>
             </TextBlock>
-            <!-- Кнопка «Импорт» (issue #27): внизу панели баз, по аналогии с «Службы»
-                 под списком серверов; открывает «Импорт из кластера 1С» с текущим
-                 сервером (SelectedServer, иначе ConnectedServer, иначе первый). -->
-            <Button DockPanel.Dock="Bottom" x:Name="InfobasesImportButton"
-                    Style="{StaticResource ModernButton}"
-                    Background="{DynamicResource ItemHoverBrush}"
-                    Margin="0,8,0,0" Padding="0,8"
-                    Click="OnImport_Click">
-                <TextBlock Text="{loc:Loc ServerMonitor.Infobase.Import}"
-                           HorizontalAlignment="Center" VerticalAlignment="Center"
-                           FontWeight="SemiBold"/>
-            </Button>
+            <!-- Кнопки «Импорт» и «Миграция» (issue #41): внизу панели баз, по аналогии
+                 с «Службы» под списком серверов; открывают «Импорт из кластера 1С» /
+                 «Миграцию между кластерами 1С» с текущим сервером (SelectedServer,
+                 иначе ConnectedServer, иначе первый). -->
+            <!-- Кнопки растягиваются на ширину панели баз и делят её пополам с учётом
+                 отступа (issue #41, комментарий 7OH): в горизонтальном StackPanel
+                 HorizontalAlignment=Stretch не работает, поэтому контейнер — Grid. -->
+            <Grid DockPanel.Dock="Bottom" Margin="0,8,0,0">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="8"/>
+                    <ColumnDefinition Width="*"/>
+                </Grid.ColumnDefinitions>
+                <Button x:Name="InfobasesImportButton" Grid.Column="0"
+                        Style="{StaticResource ModernButton}"
+                        Background="{DynamicResource ItemHoverBrush}"
+                        Padding="0,8" HorizontalAlignment="Stretch"
+                        Click="OnImport_Click">
+                    <TextBlock Text="{loc:Loc ServerMonitor.Infobase.Import}"
+                               HorizontalAlignment="Center" VerticalAlignment="Center"
+                               FontWeight="SemiBold"/>
+                </Button>
+                <Button x:Name="InfobasesMigrateButton" Grid.Column="2"
+                        Style="{StaticResource ModernButton}"
+                        Background="{DynamicResource ItemHoverBrush}"
+                        Padding="0,8" HorizontalAlignment="Stretch"
+                        Click="OnMigrate_Click">
+                    <TextBlock Text="{loc:Loc ServerMonitor.Infobase.Migrate}"
+                               HorizontalAlignment="Center" VerticalAlignment="Center"
+                               FontWeight="SemiBold"/>
+                </Button>
+            </Grid>
             <!-- Список баз: одна колонка с именем; клик по строке включает фильтр. -->
             <ListBox x:Name="InfobasesList" ItemsSource="{Binding Infobases}"
                      SelectedItem="{Binding SelectedInfobase}"
-                     BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1"
+                     BorderBrush="{DynamicResource BorderBrushColor}" BorderThickness="1"
                      Background="{DynamicResource CardBackgroundBrush}">
                 <ListBox.ItemContainerStyle>
                     <Style TargetType="ListBoxItem">
@@ -394,7 +425,7 @@
                     Background="{DynamicResource ItemHoverBrush}" Padding="14,6" Margin="0,0,6,0"
                     Click="OnRefresh_Click">
                 <StackPanel Orientation="Horizontal">
-                    <TextBlock Text="⟳" Margin="0,0,6,0" VerticalAlignment="Center"/>
+                    <Path Data="{DynamicResource IconRefresh}" Width="16" Height="16" Stretch="Uniform" Fill="{DynamicResource TextPrimaryBrush}" Margin="0,0,6,0" VerticalAlignment="Center"/>
                     <TextBlock Text="{loc:Loc ServerMonitor.Refresh}" VerticalAlignment="Center"/>
                 </StackPanel>
             </Button>
@@ -464,87 +495,118 @@
              Рабочие процессы / Информация о кластере»; вкладка «Базы» перенесена в отдельный
              список слева; в заголовках — количество строк («Сеансы (12)»). -->
         <TabControl Grid.Column="2" Grid.Row="3" Background="{DynamicResource CardBackgroundBrush}"
-                    BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1">
+                    BorderBrush="{DynamicResource BorderBrushColor}" BorderThickness="1">
 
             <!-- Сеансы -->
             <TabItem Header="{Binding SessionsTabText}">
                 <DockPanel>
-                    <!-- Действие: завершить выбранный сеанс (подтверждение — в VM). -->
+                    <!-- Действие: завершить выбранные сеансы (подтверждение — в VM;
+                         issue #72 — действует на ВСЕ выделенные строки). -->
                     <Button DockPanel.Dock="Bottom" Style="{StaticResource ModernButton}"
                             Background="{DynamicResource ItemHoverBrush}" Padding="12,5"
                             Margin="0,8,0,0" HorizontalAlignment="Left"
+                            IsEnabled="{Binding CanTerminateSessions}"
                             Click="OnTerminateSession_Click">
                         <StackPanel Orientation="Horizontal">
                             <TextBlock Text="✕" Margin="0,0,6,0" VerticalAlignment="Center"/>
                             <TextBlock Text="{loc:Loc ServerMonitor.TerminateSession}" VerticalAlignment="Center"/>
                         </StackPanel>
                     </Button>
+                    <!-- Горизонтальная прокрутка (issue #75): у колонок задан MinWidth по
+                         содержимому заголовка (см. ServerMonitorColumnWidthsStore), поэтому
+                         при узком окне колонки не «схлопываются», а прокручиваются за границу
+                         области — для инструмента монитора это нормально. -->
                     <DataGrid x:Name="SessionsGrid" AutoGenerateColumns="False" IsReadOnly="True"
                               SelectedItem="{Binding SelectedSession}"
                               HeadersVisibility="Column" CanUserAddRows="False" CanUserDeleteRows="False"
                               CanUserSortColumns="True" Sorting="OnGridSorting"
                               ColumnHeaderStyle="{StaticResource CenteredColumnHeader}"
-                          SelectionMode="Single" SelectionUnit="FullRow" GridLinesVisibility="All" CanUserResizeColumns="True"
+                              ScrollViewer.HorizontalScrollBarVisibility="Auto"
+                          SelectionMode="Extended" SelectionUnit="FullRow" GridLinesVisibility="All" CanUserResizeColumns="True"
+                          SelectionChanged="OnSessionsGrid_SelectionChanged"
                           HorizontalGridLinesBrush="{DynamicResource BorderBrushColor}"
                           VerticalGridLinesBrush="{DynamicResource BorderBrushColor}"
                           RowHeight="34" AlternatingRowBackground="{DynamicResource CardBackgroundBrush}"
-                          BorderThickness="0">
+                          BorderThickness="1">
                     <DataGrid.CellStyle>
-                        <Style TargetType="DataGridCell">
+                        <Style TargetType="DataGridCell" BasedOn="{StaticResource {x:Type DataGridCell}}">
                             <Setter Property="VerticalContentAlignment" Value="Center"/>
                             <Setter Property="BorderThickness" Value="0"/>
                             <Setter Property="Padding" Value="0"/>
                         </Style>
                     </DataGrid.CellStyle>
                     <DataGrid.Columns>
-                        <DataGridTextColumn Width="1.2*" Header="{loc:Loc ServerMonitor.Columns.Session.User}"
+                        <!-- issue #75: MinWidth колонок — по длине локализованного заголовка
+                             (худший случай ru/en, см. ServerMonitorColumnWidthsStore.HeaderMinWidth)
+                             плюс запас на стрелку сортировки: заголовок не «схлопывается», при
+                             узком окне колонки уходят за границу области по горизонтали. -->
+                        <DataGridTextColumn Width="1.2*" MinWidth="130" Header="{loc:Loc ServerMonitor.Columns.Session.User}"
                                             Binding="{Binding User}" ElementStyle="{StaticResource CellTextAccent}"/>
                         <!-- issue #324, C2: колонка «Информационная база» (имя из
                              «infobase summary list» по infobase-id сеанса). -->
-                        <DataGridTextColumn Width="1.1*" Header="{loc:Loc ServerMonitor.Columns.Session.Infobase}"
+                        <DataGridTextColumn Width="1.1*" MinWidth="183" Header="{loc:Loc ServerMonitor.Columns.Session.Infobase}"
                                             Binding="{Binding InfobaseName}" ElementStyle="{StaticResource CenteredCellText}"/>
-                        <DataGridTextColumn Width="1.1*" Header="{loc:Loc ServerMonitor.Columns.Session.Host}"
+                        <DataGridTextColumn Width="1.1*" MinWidth="70" Header="{loc:Loc ServerMonitor.Columns.Session.Host}"
                                             Binding="{Binding Host}" ElementStyle="{StaticResource CenteredCellText}"/>
-                        <DataGridTextColumn Width="110" Header="{loc:Loc ServerMonitor.Columns.Session.App}"
+                        <DataGridTextColumn Width="123" MinWidth="123" Header="{loc:Loc ServerMonitor.Columns.Session.App}"
                                             Binding="{Binding AppId}" ElementStyle="{StaticResource CenteredCellText}"/>
-                        <DataGridTextColumn Width="150" Header="{loc:Loc ServerMonitor.Columns.Session.StartedAt}"
+                        <DataGridTextColumn Width="150" MinWidth="130" Header="{loc:Loc ServerMonitor.Columns.Session.StartedAt}"
                                             Binding="{Binding StartedAtText}" ElementStyle="{StaticResource CenteredCellText}"/>
-                        <DataGridTextColumn Width="150" Header="{loc:Loc ServerMonitor.Columns.Session.LastActive}"
+                        <DataGridTextColumn Width="160" MinWidth="160" Header="{loc:Loc ServerMonitor.Columns.Session.LastActive}"
                                             Binding="{Binding LastActiveAtText}" ElementStyle="{StaticResource CenteredCellText}"/>
-                        <DataGridTextColumn Width="120" Header="{loc:Loc ServerMonitor.Columns.Session.State}"
+                        <DataGridTextColumn Width="120" MinWidth="108" Header="{loc:Loc ServerMonitor.Columns.Session.State}"
                                             Binding="{Binding StateText}">
                             <DataGridTextColumn.ElementStyle>
                                 <Style TargetType="TextBlock" BasedOn="{StaticResource CenteredCellText}">
-                                    <Setter Property="Foreground" Value="#64748B"/>
+                                    <Setter Property="Foreground" Value="{DynamicResource TextSecondaryBrush}"/>
                                     <Style.Triggers>
                                         <DataTrigger Binding="{Binding State}" Value="active">
-                                            <Setter Property="Foreground" Value="#16A34A"/>
+                                            <Setter Property="Foreground" Value="{DynamicResource SuccessBrush}"/>
                                         </DataTrigger>
                                         <DataTrigger Binding="{Binding State}" Value="dead">
-                                            <Setter Property="Foreground" Value="#DC2626"/>
+                                            <Setter Property="Foreground" Value="{DynamicResource ErrorBrush}"/>
                                         </DataTrigger>
                                         <DataTrigger Binding="{Binding State}" Value="sleep">
-                                            <Setter Property="Foreground" Value="#D97706"/>
+                                            <Setter Property="Foreground" Value="{DynamicResource WarningBrush}"/>
                                         </DataTrigger>
                                         <DataTrigger Binding="{Binding State}" Value="call">
-                                            <Setter Property="Foreground" Value="#D97706"/>
+                                            <Setter Property="Foreground" Value="{DynamicResource WarningBrush}"/>
                                         </DataTrigger>
                                         <DataTrigger Binding="{Binding State}" Value="wait">
-                                            <Setter Property="Foreground" Value="#D97706"/>
+                                            <Setter Property="Foreground" Value="{DynamicResource WarningBrush}"/>
                                         </DataTrigger>
                                     </Style.Triggers>
                                 </Style>
                             </DataGridTextColumn.ElementStyle>
                         </DataGridTextColumn>
-                        <DataGridTextColumn Width="100" Header="{loc:Loc ServerMonitor.Columns.Session.Blocked}"
-                                            Binding="{Binding BlockedSymbol}" ElementStyle="{StaticResource CenteredCellText}"/>
-                        <DataGridTextColumn Width="110" Header="{loc:Loc ServerMonitor.Columns.Session.Memory}"
+                        <DataGridTemplateColumn Width="100" MinWidth="93" Header="{loc:Loc ServerMonitor.Columns.Session.Blocked}">
+                            <DataGridTemplateColumn.CellTemplate>
+                                <DataTemplate>
+                                    <!-- P1b: блокировка — векторный кружок, не текстовый «●». -->
+                                    <Path Data="{DynamicResource IconBullet}" Width="16" Height="16"
+                                          Stretch="Uniform" Fill="{DynamicResource WarningBrush}"
+                                          HorizontalAlignment="Center" VerticalAlignment="Center">
+                                        <Path.Style>
+                                            <Style TargetType="Path">
+                                                <Setter Property="Visibility" Value="Collapsed"/>
+                                                <Style.Triggers>
+                                                    <DataTrigger Binding="{Binding IsBlocked}" Value="True">
+                                                        <Setter Property="Visibility" Value="Visible"/>
+                                                    </DataTrigger>
+                                                </Style.Triggers>
+                                            </Style>
+                                        </Path.Style>
+                                    </Path>
+                                </DataTemplate>
+                            </DataGridTemplateColumn.CellTemplate>
+                        </DataGridTemplateColumn>
+                        <DataGridTextColumn Width="110" MinWidth="85" Header="{loc:Loc ServerMonitor.Columns.Session.Memory}"
                                             Binding="{Binding MemoryText}" ElementStyle="{StaticResource CenteredCellText}"/>
-                        <DataGridTextColumn Width="110" Header="{loc:Loc ServerMonitor.Columns.Session.Duration}"
+                        <DataGridTextColumn Width="130" MinWidth="130" Header="{loc:Loc ServerMonitor.Columns.Session.Duration}"
                                             Binding="{Binding DurationAllText}" ElementStyle="{StaticResource CenteredCellText}"/>
-                        <DataGridTextColumn Width="110" Header="{loc:Loc ServerMonitor.Columns.Session.DurationCurrent}"
+                        <DataGridTextColumn Width="130" MinWidth="130" Header="{loc:Loc ServerMonitor.Columns.Session.DurationCurrent}"
                                             Binding="{Binding DurationCurrentText}" ElementStyle="{StaticResource CenteredCellText}"/>
-                        <DataGridTextColumn Width="100" Header="{loc:Loc ServerMonitor.Columns.Session.Hibernate}"
+                        <DataGridTextColumn Width="108" MinWidth="108" Header="{loc:Loc ServerMonitor.Columns.Session.Hibernate}"
                                             Binding="{Binding HibernateText}" ElementStyle="{StaticResource CenteredCellText}"/>
                     </DataGrid.Columns>
                 </DataGrid>
@@ -554,56 +616,63 @@
             <!-- Соединения -->
             <TabItem Header="{Binding ConnectionsTabText}">
                 <DockPanel>
-                    <!-- Действие: разорвать выбранное соединение (подтверждение — в VM). -->
+                    <!-- Действие: разорвать выбранные соединения (подтверждение — в VM;
+                         issue #72 — действует на ВСЕ выделенные строки). -->
                     <Button DockPanel.Dock="Bottom" Style="{StaticResource ModernButton}"
                             Background="{DynamicResource ItemHoverBrush}" Padding="12,5"
                             Margin="0,8,0,0" HorizontalAlignment="Left"
+                            IsEnabled="{Binding CanDisconnectConnections}"
                             Click="OnDisconnectConnection_Click">
                         <StackPanel Orientation="Horizontal">
                             <TextBlock Text="⛓" Margin="0,0,6,0" VerticalAlignment="Center"/>
                             <TextBlock Text="{loc:Loc ServerMonitor.DisconnectConnection}" VerticalAlignment="Center"/>
                         </StackPanel>
                     </Button>
+                    <!-- Горизонтальная прокрутка колонок (issue #75; см. SessionsGrid). -->
                     <DataGrid x:Name="ConnectionsGrid" AutoGenerateColumns="False" IsReadOnly="True"
                               SelectedItem="{Binding SelectedConnection}"
                               HeadersVisibility="Column" CanUserAddRows="False" CanUserDeleteRows="False"
                               CanUserSortColumns="True" Sorting="OnGridSorting"
                               ColumnHeaderStyle="{StaticResource CenteredColumnHeader}"
-                          SelectionMode="Single" SelectionUnit="FullRow" GridLinesVisibility="All" CanUserResizeColumns="True"
+                              ScrollViewer.HorizontalScrollBarVisibility="Auto"
+                          SelectionMode="Extended" SelectionUnit="FullRow" GridLinesVisibility="All" CanUserResizeColumns="True"
+                          SelectionChanged="OnConnectionsGrid_SelectionChanged"
                           HorizontalGridLinesBrush="{DynamicResource BorderBrushColor}"
                           VerticalGridLinesBrush="{DynamicResource BorderBrushColor}"
                           RowHeight="34" AlternatingRowBackground="{DynamicResource CardBackgroundBrush}"
-                          BorderThickness="0">
+                          BorderThickness="1">
                     <DataGrid.CellStyle>
-                        <Style TargetType="DataGridCell">
+                        <Style TargetType="DataGridCell" BasedOn="{StaticResource {x:Type DataGridCell}}">
                             <Setter Property="VerticalContentAlignment" Value="Center"/>
                             <Setter Property="BorderThickness" Value="0"/>
                             <Setter Property="Padding" Value="0"/>
                         </Style>
                     </DataGrid.CellStyle>
                     <DataGrid.Columns>
-                        <DataGridTextColumn Width="1.2*" Header="{loc:Loc ServerMonitor.Columns.Connection.Host}"
+                        <!-- issue #75: MinWidth колонок — по заголовку (худший случай ru/en,
+                             см. ServerMonitorColumnWidthsStore.HeaderMinWidth), см. SessionsGrid. -->
+                        <DataGridTextColumn Width="1.2*" MinWidth="70" Header="{loc:Loc ServerMonitor.Columns.Connection.Host}"
                                             Binding="{Binding Host}" ElementStyle="{StaticResource CenteredCellText}"/>
-                        <DataGridTextColumn Width="90" Header="{loc:Loc ServerMonitor.Columns.Connection.Port}"
+                        <DataGridTextColumn Width="90" MinWidth="70" Header="{loc:Loc ServerMonitor.Columns.Connection.Port}"
                                             Binding="{Binding Port}" ElementStyle="{StaticResource CenteredCellText}"/>
-                        <DataGridTextColumn Width="120" Header="{loc:Loc ServerMonitor.Columns.Connection.Connector}"
+                        <DataGridTextColumn Width="120" MinWidth="108" Header="{loc:Loc ServerMonitor.Columns.Connection.Connector}"
                                             Binding="{Binding Connector}" ElementStyle="{StaticResource CenteredCellText}"/>
-                        <DataGridTextColumn Width="150" Header="{loc:Loc ServerMonitor.Columns.Connection.Established}"
+                        <DataGridTextColumn Width="150" MinWidth="123" Header="{loc:Loc ServerMonitor.Columns.Connection.Established}"
                                             Binding="{Binding EstablishedAtText}" ElementStyle="{StaticResource CenteredCellText}"/>
-                        <DataGridTextColumn Width="150" Header="{loc:Loc ServerMonitor.Columns.Connection.LastActive}"
+                        <DataGridTextColumn Width="153" MinWidth="153" Header="{loc:Loc ServerMonitor.Columns.Connection.LastActive}"
                                             Binding="{Binding LastConnectionTimeText}" ElementStyle="{StaticResource CenteredCellText}"/>
-                        <DataGridTextColumn Width="120" Header="{loc:Loc ServerMonitor.Columns.Connection.Duration}"
+                        <DataGridTextColumn Width="130" MinWidth="130" Header="{loc:Loc ServerMonitor.Columns.Connection.Duration}"
                                             Binding="{Binding DurationText}" ElementStyle="{StaticResource CenteredCellText}"/>
-                        <DataGridTextColumn Width="1.3*" Header="{loc:Loc ServerMonitor.Columns.Connection.Descr}"
+                        <DataGridTextColumn Width="1.3*" MinWidth="123" Header="{loc:Loc ServerMonitor.Columns.Connection.Descr}"
                                             Binding="{Binding Descr}" ElementStyle="{StaticResource CenteredCellText}"/>
-                        <DataGridTextColumn Width="130" Header="{loc:Loc ServerMonitor.Columns.Connection.Blocked}"
+                        <DataGridTextColumn Width="138" MinWidth="138" Header="{loc:Loc ServerMonitor.Columns.Connection.Blocked}"
                                             Binding="{Binding BlockedText}">
                             <DataGridTextColumn.ElementStyle>
                                 <Style TargetType="TextBlock" BasedOn="{StaticResource CenteredCellText}">
-                                    <Setter Property="Foreground" Value="#64748B"/>
+                                    <Setter Property="Foreground" Value="{DynamicResource TextSecondaryBrush}"/>
                                     <Style.Triggers>
                                         <DataTrigger Binding="{Binding Blocked}" Value="True">
-                                            <Setter Property="Foreground" Value="#D97706"/>
+                                            <Setter Property="Foreground" Value="{DynamicResource WarningBrush}"/>
                                         </DataTrigger>
                                     </Style.Triggers>
                                 </Style>
@@ -616,46 +685,75 @@
 
             <!-- Блокировки -->
             <TabItem Header="{Binding LocksTabText}">
+                <!-- Горизонтальная прокрутка колонок (issue #75; см. SessionsGrid). -->
                 <DataGrid x:Name="LocksGrid" AutoGenerateColumns="False" IsReadOnly="True"
                           HeadersVisibility="Column" CanUserAddRows="False" CanUserDeleteRows="False"
                           CanUserSortColumns="True" Sorting="OnGridSorting"
                           ColumnHeaderStyle="{StaticResource CenteredColumnHeader}"
+                          ScrollViewer.HorizontalScrollBarVisibility="Auto"
                           SelectionMode="Single" SelectionUnit="FullRow" GridLinesVisibility="All" CanUserResizeColumns="True"
                           HorizontalGridLinesBrush="{DynamicResource BorderBrushColor}"
                           VerticalGridLinesBrush="{DynamicResource BorderBrushColor}"
                           RowHeight="34" AlternatingRowBackground="{DynamicResource CardBackgroundBrush}"
-                          BorderThickness="0">
+                          BorderThickness="1">
                     <DataGrid.CellStyle>
-                        <Style TargetType="DataGridCell">
+                        <Style TargetType="DataGridCell" BasedOn="{StaticResource {x:Type DataGridCell}}">
                             <Setter Property="VerticalContentAlignment" Value="Center"/>
                             <Setter Property="BorderThickness" Value="0"/>
                             <Setter Property="Padding" Value="0"/>
                         </Style>
                     </DataGrid.CellStyle>
                     <DataGrid.Columns>
-                        <DataGridTextColumn Width="2*" Header="{loc:Loc ServerMonitor.Columns.Lock.Object}"
+                        <!-- issue #75: MinWidth колонок — по заголовку (см. SessionsGrid). -->
+                        <DataGridTextColumn Width="2*" MinWidth="85" Header="{loc:Loc ServerMonitor.Columns.Lock.Object}"
                                             Binding="{Binding Object}" ElementStyle="{StaticResource CellTextAccent}"/>
-                        <DataGridTextColumn Width="110" Header="{loc:Loc ServerMonitor.Columns.Lock.Waiting}"
-                                            Binding="{Binding WaitingSymbol}">
-                            <DataGridTextColumn.ElementStyle>
-                                <Style TargetType="TextBlock" BasedOn="{StaticResource CenteredCellText}">
-                                    <Setter Property="Foreground" Value="#D97706"/>
-                                </Style>
-                            </DataGridTextColumn.ElementStyle>
-                        </DataGridTextColumn>
-                        <DataGridTextColumn Width="110" Header="{loc:Loc ServerMonitor.Columns.Lock.Blocking}"
-                                            Binding="{Binding BlockingSymbol}">
-                            <DataGridTextColumn.ElementStyle>
-                                <Style TargetType="TextBlock" BasedOn="{StaticResource CenteredCellText}">
-                                    <Setter Property="Foreground" Value="#DC2626"/>
-                                </Style>
-                            </DataGridTextColumn.ElementStyle>
-                        </DataGridTextColumn>
-                        <DataGridTextColumn Width="1.1*" Header="{loc:Loc ServerMonitor.Columns.Lock.Session}"
+                        <DataGridTemplateColumn Width="110" MinWidth="93" Header="{loc:Loc ServerMonitor.Columns.Lock.Waiting}">
+                            <DataGridTemplateColumn.CellTemplate>
+                                <DataTemplate>
+                                    <!-- P1b: ожидание блокировки — векторный кружок. -->
+                                    <Path Data="{DynamicResource IconBullet}" Width="16" Height="16"
+                                          Stretch="Uniform" Fill="{DynamicResource WarningBrush}"
+                                          HorizontalAlignment="Center" VerticalAlignment="Center">
+                                        <Path.Style>
+                                            <Style TargetType="Path">
+                                                <Setter Property="Visibility" Value="Collapsed"/>
+                                                <Style.Triggers>
+                                                    <DataTrigger Binding="{Binding Waiting}" Value="True">
+                                                        <Setter Property="Visibility" Value="Visible"/>
+                                                    </DataTrigger>
+                                                </Style.Triggers>
+                                            </Style>
+                                        </Path.Style>
+                                    </Path>
+                                </DataTemplate>
+                            </DataGridTemplateColumn.CellTemplate>
+                        </DataGridTemplateColumn>
+                        <DataGridTemplateColumn Width="110" MinWidth="108" Header="{loc:Loc ServerMonitor.Columns.Lock.Blocking}">
+                            <DataGridTemplateColumn.CellTemplate>
+                                <DataTemplate>
+                                    <!-- P1b: активная блокировка — векторный кружок. -->
+                                    <Path Data="{DynamicResource IconBullet}" Width="16" Height="16"
+                                          Stretch="Uniform" Fill="{DynamicResource ErrorBrush}"
+                                          HorizontalAlignment="Center" VerticalAlignment="Center">
+                                        <Path.Style>
+                                            <Style TargetType="Path">
+                                                <Setter Property="Visibility" Value="Collapsed"/>
+                                                <Style.Triggers>
+                                                    <DataTrigger Binding="{Binding Blocking}" Value="True">
+                                                        <Setter Property="Visibility" Value="Visible"/>
+                                                    </DataTrigger>
+                                                </Style.Triggers>
+                                            </Style>
+                                        </Path.Style>
+                                    </Path>
+                                </DataTemplate>
+                            </DataGridTemplateColumn.CellTemplate>
+                        </DataGridTemplateColumn>
+                        <DataGridTextColumn Width="1.1*" MinWidth="93" Header="{loc:Loc ServerMonitor.Columns.Lock.Session}"
                                             Binding="{Binding SessionId}" ElementStyle="{StaticResource CenteredCellText}"/>
-                        <DataGridTextColumn Width="1.1*" Header="{loc:Loc ServerMonitor.Columns.Lock.Connection}"
+                        <DataGridTextColumn Width="1.1*" MinWidth="115" Header="{loc:Loc ServerMonitor.Columns.Lock.Connection}"
                                             Binding="{Binding ConnectionId}" ElementStyle="{StaticResource CenteredCellText}"/>
-                        <DataGridTextColumn Width="1.1*" Header="{loc:Loc ServerMonitor.Columns.Lock.Transaction}"
+                        <DataGridTextColumn Width="1.1*" MinWidth="123" Header="{loc:Loc ServerMonitor.Columns.Lock.Transaction}"
                                             Binding="{Binding TransactionId}" ElementStyle="{StaticResource CenteredCellText}"/>
                     </DataGrid.Columns>
                 </DataGrid>
@@ -663,45 +761,201 @@
 
             <!-- Рабочие процессы (issue #3: перенесена перед «Информация о кластере»). -->
             <TabItem Header="{Binding ProcessesTabText}">
+                <!-- Горизонтальная прокрутка колонок (issue #75; см. SessionsGrid). -->
                 <DataGrid x:Name="ProcessesGrid" AutoGenerateColumns="False" IsReadOnly="True"
                           HeadersVisibility="Column" CanUserAddRows="False" CanUserDeleteRows="False"
                           CanUserSortColumns="True" Sorting="OnGridSorting"
                           ColumnHeaderStyle="{StaticResource CenteredColumnHeader}"
+                          ScrollViewer.HorizontalScrollBarVisibility="Auto"
                           SelectionMode="Single" SelectionUnit="FullRow" GridLinesVisibility="All" CanUserResizeColumns="True"
                           HorizontalGridLinesBrush="{DynamicResource BorderBrushColor}"
                           VerticalGridLinesBrush="{DynamicResource BorderBrushColor}"
                           RowHeight="34" AlternatingRowBackground="{DynamicResource CardBackgroundBrush}"
-                          BorderThickness="0">
+                          BorderThickness="1">
                     <DataGrid.CellStyle>
-                        <Style TargetType="DataGridCell">
+                        <Style TargetType="DataGridCell" BasedOn="{StaticResource {x:Type DataGridCell}}">
                             <Setter Property="VerticalContentAlignment" Value="Center"/>
                             <Setter Property="BorderThickness" Value="0"/>
                             <Setter Property="Padding" Value="0"/>
                         </Style>
                     </DataGrid.CellStyle>
                     <DataGrid.Columns>
-                        <DataGridTextColumn Width="110" Header="{loc:Loc ServerMonitor.Columns.Process.Type}"
+                        <!-- issue #75: MinWidth колонок — по заголовку (см. SessionsGrid). -->
+                        <DataGridTextColumn Width="110" MinWidth="70" Header="{loc:Loc ServerMonitor.Columns.Process.Type}"
                                             Binding="{Binding Type}" ElementStyle="{StaticResource CenteredCellText}"/>
-                        <DataGridTextColumn Width="1.2*" Header="{loc:Loc ServerMonitor.Columns.Process.Host}"
+                        <DataGridTextColumn Width="1.2*" MinWidth="70" Header="{loc:Loc ServerMonitor.Columns.Process.Host}"
                                             Binding="{Binding Host}" ElementStyle="{StaticResource CenteredCellText}"/>
-                        <DataGridTextColumn Width="90" Header="PID"
+                        <DataGridTextColumn Width="90" MinWidth="60" Header="PID"
                                             Binding="{Binding Pid}" ElementStyle="{StaticResource CellTextAccent}"/>
-                        <DataGridTextColumn Width="80" Header="{loc:Loc ServerMonitor.Columns.Process.Port}"
+                        <DataGridTextColumn Width="80" MinWidth="70" Header="{loc:Loc ServerMonitor.Columns.Process.Port}"
                                             Binding="{Binding Port}" ElementStyle="{StaticResource CenteredCellText}"/>
-                        <DataGridTextColumn Width="150" Header="{loc:Loc ServerMonitor.Columns.Process.StartedAt}"
+                        <DataGridTextColumn Width="150" MinWidth="130" Header="{loc:Loc ServerMonitor.Columns.Process.StartedAt}"
                                             Binding="{Binding StartedAtText}" ElementStyle="{StaticResource CenteredCellText}"/>
-                        <DataGridTextColumn Width="110" Header="{loc:Loc ServerMonitor.Columns.Process.Memory}"
+                        <DataGridTextColumn Width="110" MinWidth="85" Header="{loc:Loc ServerMonitor.Columns.Process.Memory}"
                                             Binding="{Binding MemorySizeText}" ElementStyle="{StaticResource CenteredCellText}"/>
-                        <DataGridTextColumn Width="100" Header="{loc:Loc ServerMonitor.Columns.Process.Threads}"
+                        <DataGridTextColumn Width="100" MinWidth="93" Header="{loc:Loc ServerMonitor.Columns.Process.Threads}"
                                             Binding="{Binding Threads}" ElementStyle="{StaticResource CenteredCellText}"/>
-                        <DataGridTextColumn Width="100" Header="{loc:Loc ServerMonitor.Columns.Process.Cpu}"
+                        <DataGridTextColumn Width="100" MinWidth="63" Header="{loc:Loc ServerMonitor.Columns.Process.Cpu}"
                                             Binding="{Binding CpuText}" ElementStyle="{StaticResource CenteredCellText}"/>
-                        <DataGridTextColumn Width="100" Header="{loc:Loc ServerMonitor.Columns.Process.Running}"
+                        <DataGridTextColumn Width="100" MinWidth="93" Header="{loc:Loc ServerMonitor.Columns.Process.Running}"
                                             Binding="{Binding RunningText}" ElementStyle="{StaticResource CenteredCellText}"/>
-                        <DataGridTextColumn Width="80" Header="{loc:Loc ServerMonitor.Columns.Process.Infobases}"
+                        <DataGridTextColumn Width="80" MinWidth="63" Header="{loc:Loc ServerMonitor.Columns.Process.Infobases}"
                                             Binding="{Binding Infobases}" ElementStyle="{StaticResource CenteredCellText}"/>
                     </DataGrid.Columns>
                 </DataGrid>
+            </TabItem>
+
+            <!-- Лицензии (issue #83: вкладка ПЕРЕД «Информация о кластере» — данные по
+                 лицензиям интереснее свойств кластера; п.5 «Мониторинг лицензий», выпуск
+                 1.0.0.87): занятые сеансами лицензии (rac «session list» с параметром
+                 licences) + установленные программные лицензии («ring license list» /
+                 licensetool). Сводка — LicenseSummaryText, предупреждение о недоступности
+                 утилиты — LicenseStatusText. -->
+            <!-- Issue #83 (v1.0.1.25, 7OH: «0 из 2 занято. А какие есть?»): раскладка — Grid
+                 по строкам. Прежний DockPanel без DockPanel.Dock у таблицы сеансов
+                 прижимал её ВЛЕВО на всю ширину, и блок «Установленные программные
+                 лицензии» (Dock=Bottom + последний заполняющий элемент) сжимался до нуля —
+                 таблица установленных лицензий не была видна вовсе. -->
+            <TabItem Header="{Binding LicensesTabText}">
+                <Grid>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*" MinHeight="120"/>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*" MinHeight="120"/>
+                    </Grid.RowDefinitions>
+                    <StackPanel Grid.Row="0" Margin="0,0,0,6">
+                        <TextBlock Text="{Binding LicenseSummaryText}" FontWeight="SemiBold"
+                                   FontSize="13" Margin="0,2,0,4"/>
+                        <!-- issue #83: предупреждение (в т.ч. «module license is not
+                             registered» / «ring не найдена в PATH») должно быть ВИДНО,
+                             когда текст непустой; при пустом — скрывается. Раньше
+                             триггеры были инвертированы (warning скрывался). -->
+                        <TextBlock Text="{Binding LicenseStatusText}" FontSize="12"
+                                   Foreground="{DynamicResource WarningBrush}" TextWrapping="Wrap" Margin="0,0,0,4">
+                            <TextBlock.Style>
+                                <Style TargetType="TextBlock">
+                                    <Setter Property="Visibility" Value="Visible"/>
+                                    <Style.Triggers>
+                                        <DataTrigger Binding="{Binding LicenseStatusText}" Value="">
+                                            <Setter Property="Visibility" Value="Collapsed"/>
+                                        </DataTrigger>
+                                        <DataTrigger Binding="{Binding LicenseStatusText}" Value="{x:Null}">
+                                            <Setter Property="Visibility" Value="Collapsed"/>
+                                        </DataTrigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </TextBlock.Style>
+                        </TextBlock>
+                    </StackPanel>
+                    <TextBlock Grid.Row="1" FontWeight="SemiBold" Margin="0,4,0,4"
+                               Text="{loc:Loc ServerMonitor.Licenses.InUseHeader}"/>
+                    <!-- Занятые лицензии по сеансам. -->
+                    <DataGrid x:Name="LicensedSessionsGrid" Grid.Row="2" AutoGenerateColumns="False" IsReadOnly="True"
+                              HeadersVisibility="Column" CanUserAddRows="False" CanUserDeleteRows="False"
+                              CanUserSortColumns="True" Sorting="OnGridSorting"
+                              ColumnHeaderStyle="{StaticResource CenteredColumnHeader}"
+                              ScrollViewer.HorizontalScrollBarVisibility="Auto"
+                              SelectionMode="Extended" SelectionUnit="FullRow" GridLinesVisibility="All"
+                              CanUserResizeColumns="True"
+                              HorizontalGridLinesBrush="{DynamicResource BorderBrushColor}"
+                              VerticalGridLinesBrush="{DynamicResource BorderBrushColor}"
+                              RowHeight="34" AlternatingRowBackground="{DynamicResource CardBackgroundBrush}"
+                              Canvas.ZIndex="10" MinHeight="120" BorderThickness="1">
+                        <DataGrid.CellStyle>
+                            <Style TargetType="DataGridCell" BasedOn="{StaticResource {x:Type DataGridCell}}">
+                                <Setter Property="VerticalContentAlignment" Value="Center"/>
+                                <Setter Property="BorderThickness" Value="0"/>
+                                <Setter Property="Padding" Value="0"/>
+                            </Style>
+                        </DataGrid.CellStyle>
+                        <DataGrid.Columns>
+                            <DataGridTextColumn Width="1.2*" MinWidth="100" Header="{loc:Loc ServerMonitor.Licenses.Columns.User}"
+                                                Binding="{Binding User}" ElementStyle="{StaticResource CellTextAccent}"/>
+                            <DataGridTextColumn Width="1.2*" MinWidth="130" Header="{loc:Loc ServerMonitor.Licenses.Columns.Infobase}"
+                                                Binding="{Binding InfobaseName}" ElementStyle="{StaticResource CenteredCellText}"/>
+                            <DataGridTextColumn Width="1*" MinWidth="90" Header="{loc:Loc ServerMonitor.Licenses.Columns.Host}"
+                                                Binding="{Binding Host}" ElementStyle="{StaticResource CenteredCellText}"/>
+                            <DataGridTextColumn Width="1.8*" MinWidth="160" Header="{loc:Loc ServerMonitor.Licenses.Columns.Type}"
+                                                Binding="{Binding LicenseDescription}" ElementStyle="{StaticResource CenteredCellText}"/>
+                            <DataGridTextColumn Width="90" MinWidth="70" Header="{loc:Loc ServerMonitor.Licenses.Columns.Used}"
+                                                Binding="{Binding LicensesUsedText}" ElementStyle="{StaticResource CenteredCellText}"/>
+                            <DataGridTextColumn Width="100" MinWidth="80" Header="{loc:Loc ServerMonitor.Licenses.Columns.Max}"
+                                                Binding="{Binding MaxLicensesText}" ElementStyle="{StaticResource CenteredCellText}"/>
+                            <DataGridTextColumn Width="100" MinWidth="80" Header="{loc:Loc ServerMonitor.Licenses.Columns.App}"
+                                                Binding="{Binding AppId}" ElementStyle="{StaticResource CenteredCellText}"/>
+                        </DataGrid.Columns>
+                    </DataGrid>
+                    <TextBlock Grid.Row="3" FontWeight="SemiBold" Margin="0,10,0,4"
+                               Text="{loc:Loc ServerMonitor.Licenses.InstalledHeader}"/>
+                    <!-- Установленные программные лицензии (ring/licensetool). -->
+                    <DataGrid x:Name="InstalledLicensesGrid" Grid.Row="4" AutoGenerateColumns="False" IsReadOnly="True"
+                              HeadersVisibility="Column" CanUserAddRows="False" CanUserDeleteRows="False"
+                              CanUserSortColumns="True" Sorting="OnGridSorting"
+                              ColumnHeaderStyle="{StaticResource CenteredColumnHeader}"
+                              ScrollViewer.HorizontalScrollBarVisibility="Auto"
+                              SelectionMode="Extended" SelectionUnit="FullRow" GridLinesVisibility="All"
+                              CanUserResizeColumns="True"
+                              HorizontalGridLinesBrush="{DynamicResource BorderBrushColor}"
+                              VerticalGridLinesBrush="{DynamicResource BorderBrushColor}"
+                              RowHeight="34" AlternatingRowBackground="{DynamicResource CardBackgroundBrush}"
+                              MinHeight="120" BorderThickness="1">
+                        <DataGrid.CellStyle>
+                            <Style TargetType="DataGridCell" BasedOn="{StaticResource {x:Type DataGridCell}}">
+                                <Setter Property="VerticalContentAlignment" Value="Center"/>
+                                <Setter Property="BorderThickness" Value="0"/>
+                                <Setter Property="Padding" Value="0"/>
+                            </Style>
+                        </DataGrid.CellStyle>
+                        <!-- Issue #83 (v1.0.1.26): тултип строки — полная выжимка файла *.lic. -->
+                        <DataGrid.RowStyle>
+                            <Style TargetType="DataGridRow" BasedOn="{StaticResource {x:Type DataGridRow}}">
+                                <Setter Property="ToolTip" Value="{Binding RawDetails}"/>
+                            </Style>
+                        </DataGrid.RowStyle>
+                        <!-- Issue #83 (v1.0.1.27): состав и порядок колонок — Serial / Module /
+                             Type / Version / Owner / Expiry / Users. «Пользователь» и «Состояние»
+                             убраны (у файловых лицензий всегда пустовали; данные — в тултипе
+                             строки и окне деталей). «Серийный номер» кликабельна — окно деталей;
+                             «Модуль» кликабельна — открыть папку с файлом лицензии. -->
+                        <DataGrid.Columns>
+                            <!-- Issue #83 (v1.0.1.31): «Серийный номер» и «Модуль» сужены
+                                 (1.4*→1.25*, 1.1*→0.65*), место отдано «Владельцу» —
+                            аналогично Avalonia (installedWidths −1.25/−0.65/−1.4). -->
+                            <DataGridTemplateColumn Width="1.25*" MinWidth="150" SortMemberPath="SerialNumber"
+                                                    Header="{loc:Loc ServerMonitor.Licenses.Columns.Serial}">
+                                <DataGridTemplateColumn.CellTemplate>
+                                    <DataTemplate>
+                                        <TextBlock Text="{Binding SerialNumber}" Style="{StaticResource LicenseLinkText}"
+                                                   FontWeight="SemiBold" MouseLeftButtonUp="OnLicenseSerial_Click"/>
+                                    </DataTemplate>
+                                </DataGridTemplateColumn.CellTemplate>
+                            </DataGridTemplateColumn>
+                            <DataGridTemplateColumn Width="0.65*" MinWidth="90" SortMemberPath="Module"
+                                                    Header="{loc:Loc ServerMonitor.Licenses.Columns.Module}">
+                                <DataGridTemplateColumn.CellTemplate>
+                                    <DataTemplate>
+                                        <TextBlock Text="{Binding Module}" Style="{StaticResource LicenseLinkText}"
+                                                   MouseLeftButtonUp="OnLicenseModule_Click"/>
+                                    </DataTemplate>
+                                </DataGridTemplateColumn.CellTemplate>
+                            </DataGridTemplateColumn>
+                            <DataGridTextColumn Width="120" MinWidth="90" Header="{loc:Loc ServerMonitor.Licenses.Columns.Type}"
+                                                Binding="{Binding Type}" ElementStyle="{StaticResource CenteredCellText}"/>
+                            <DataGridTextColumn Width="100" MinWidth="80" Header="{loc:Loc ServerMonitor.Licenses.Columns.Version}"
+                                                Binding="{Binding Version}" ElementStyle="{StaticResource CenteredCellText}"/>
+                            <DataGridTextColumn Width="1.4*" MinWidth="110" Header="{loc:Loc ServerMonitor.Licenses.Columns.Owner}"
+                                                Binding="{Binding Owner}" ElementStyle="{StaticResource CenteredCellText}"/>
+                            <!-- Issue #83 (v1.0.1.29): «Срок действия» — текст «dd.MM.yyyy HH:mm:ss»
+                                 без AM/PM (когда в файле есть время), иначе «dd.MM.yyyy». -->
+                            <DataGridTextColumn Width="130" MinWidth="100" Header="{loc:Loc ServerMonitor.Licenses.Columns.Expiry}"
+                                                Binding="{Binding ExpiryDateText}" ElementStyle="{StaticResource CenteredCellText}"/>
+                            <DataGridTextColumn Width="90" MinWidth="70" SortMemberPath="LicenseCount" Header="{loc:Loc ServerMonitor.Licenses.Columns.Users}"
+                                                Binding="{Binding LicenseCountText}" ElementStyle="{StaticResource CenteredCellText}"/>
+                        </DataGrid.Columns>
+                    </DataGrid>
+                </Grid>
             </TabItem>
 
             <!-- Информация о кластере (issue #324, C3; issue #3 — человекочитаемые значения
@@ -721,7 +975,7 @@
                             Margin="0,0,0,8" HorizontalAlignment="Left"
                             Click="OnSaveClusterInfo_Click">
                         <StackPanel Orientation="Horizontal">
-                            <TextBlock Text="💾" Margin="0,0,6,0" VerticalAlignment="Center"/>
+                            <Path Data="{DynamicResource IconSave}" Width="16" Height="16" Stretch="Uniform" Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" Margin="0,0,6,0" VerticalAlignment="Center"/>
                             <TextBlock Text="{loc:Loc ServerMonitor.Cluster.Save}" VerticalAlignment="Center"/>
                         </StackPanel>
                     </Button>
@@ -793,7 +1047,7 @@
         <TextBlock Grid.Column="2" Grid.Row="4" Margin="0,10,0,0" FontSize="12"
                    Foreground="{DynamicResource TextSecondaryBrush}" Text="{Binding StatusText}"/>
         <TextBlock Grid.Column="2" Grid.Row="5" Margin="0,4,0,0" FontSize="12"
-                   Foreground="#DC2626" Text="{Binding ErrorMessage}"
+                   Foreground="{DynamicResource ErrorBrush}" Text="{Binding ErrorMessage}"
                    TextWrapping="Wrap"/>
         <!-- Подсказка про автообновление (по образцу ProcessInspectorWindow.Hint). -->
         <TextBlock Grid.Column="2" Grid.Row="6" Margin="0,8,0,0" FontSize="11"

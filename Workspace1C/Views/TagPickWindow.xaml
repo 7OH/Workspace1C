@@ -11,7 +11,6 @@
         MinHeight="380" MinWidth="400"
         WindowStartupLocation="CenterOwner"
         ResizeMode="CanResizeWithGrip"
-        FontFamily="Segoe UI"
         FontSize="13"
         ShowInTaskbar="False"
         Background="{DynamicResource ContentBackgroundBrush}">
@@ -70,23 +69,21 @@
         <!-- ============ Кнопки Отмена / ОК ============ -->
         <StackPanel Grid.Row="3" Orientation="Horizontal"
                     HorizontalAlignment="Right" Margin="0,16,0,0">
-            <Button Width="110" Margin="0,0,8,0"
-                    IsCancel="True"
-                    Style="{StaticResource ModernButton}"
-                    Background="{DynamicResource ItemHoverBrush}"
-                    Foreground="{DynamicResource TextPrimaryBrush}">
-                <StackPanel Orientation="Horizontal">
-                    <TextBlock Text="✖" Margin="0,0,6,0" VerticalAlignment="Center"/>
-                    <TextBlock Text="{loc:Loc Common.Cancel}" VerticalAlignment="Center"/>
-                </StackPanel>
-            </Button>
-            <Button x:Name="OkButton" Width="130"
+            <Button Margin="0,0,8,0" x:Name="OkButton" Width="130"
                     IsDefault="True"
-                    Style="{StaticResource ModernButton}"
+                    Style="{StaticResource PrimaryButton}"
                     Click="OnOk_Click">
                 <StackPanel Orientation="Horizontal">
-                    <TextBlock Text="✔" Margin="0,0,6,0" VerticalAlignment="Center"/>
+                    <Path Data="{DynamicResource IconCheck}" Width="16" Height="16" Stretch="Uniform" Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" Margin="0,0,6,0" VerticalAlignment="Center"/>
                     <TextBlock Text="{loc:Loc Common.Ok}" VerticalAlignment="Center"/>
+                </StackPanel>
+            </Button>
+            <Button Width="110"
+                    IsCancel="True"
+                    Style="{StaticResource SecondaryButton}">
+                <StackPanel Orientation="Horizontal">
+                    <Path Data="{DynamicResource IconClose}" Width="16" Height="16" Stretch="Uniform" Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" Margin="0,0,6,0" VerticalAlignment="Center"/>
+                    <TextBlock Text="{loc:Loc Common.Cancel}" VerticalAlignment="Center"/>
                 </StackPanel>
             </Button>
         </StackPanel>

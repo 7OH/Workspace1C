@@ -73,24 +73,55 @@ namespace Workspace1C
         /// </summary>
         private void OnBaseContextMenu_Opened(object sender, RoutedEventArgs e)
         {
+            // issue #96: правый клик по строке входит в сценарий «Ошибка интерфейса» —
+            // построение меню по выделению защищено guard'ом (исключение не роняет UI,
+            // полный стек + контекст — в журнал, пользователю показываются детали).
+            UiExceptionGuard.Guard(
+                nameof(OnBaseContextMenu_Opened),
+                () => OnBaseContextMenu_OpenedCore(sender, e));
+        }
+
+        private void OnBaseContextMenu_OpenedCore(object sender, RoutedEventArgs e)
+        {
             if (sender is not ContextMenu menu || _viewModel == null)
                 return;
+
+            // Контекстное меню построено кодом (issue #56): при каждом открытии перечитываем
+            // резолвер компоновки (как меню «Утилиты») — если компоновка/настройка правки
+            // изменились с последней сборки, содержимое обновляется в месте, до batch- и
+            // custom-логики ниже. Issue #105: меню также перестраивается при смене целевого
+            // контекста (группа ↔ база) — для группы показываются только применимые пункты.
+            var contextStore = AppServices.TryGetService<IContextMenuLayoutStore>();
+            var contextSettings = new AppSettings
+            {
+                ContextMenuEditingEnabled = _viewModel.ContextMenuEditingEnabled
+            };
+            var contextLayout = ContextMenuResolver.PrepareForMenu(ContextMenuResolver.Resolve(contextSettings, contextStore));
+            if (!string.Equals(_rowContextMenuLayoutKey, LayoutFingerprint(contextLayout), StringComparison.Ordinal) ||
+                _rowContextMenuBuiltForGroup != IsRowMenuGroupContext())
+                PopulateRowContextMenu(menu.Items);
 
             var restricted = _viewModel.IsSystemMenuRestricted;
             var items = menu.Items.Cast<object>().ToList();
 
-            // Мультивыделение (0.3.9.90): блок «Для выделенных (N)…» виден только
-            // при N > 1, заголовок показывает текущее число помеченных баз.
+            // Мультивыделение (0.3.9.90): блок «Для выделенных (N)…» — заголовок
+            // показывает текущее число целевых баз. Счёт цели включает и одну
+            // выделенную базу без Ctrl (issue #53): пункт виден при N >= 1.
             // В режиме «Пользователь» пакетные операции — системные, скрываются
             // общим правилом ниже (пункт помечен Tag="Batch", не "User").
             var batchMenu = items.OfType<MenuItem>()
                 .FirstOrDefault(m => string.Equals(m.Tag as string, "Batch", StringComparison.Ordinal));
             if (batchMenu is not null)
             {
-                var batchCount = _viewModel.BatchSelectedCount;
+                // Issue #85 (v1.0.1.32): при выделенном узле группы (без мультивыделения)
+                // цели — базы группы (включая вложенные), заголовок — «Для группы (N)…».
+                var batchCount = _viewModel.BatchOperationTargetCountIncludingGroup;
+                var batchTitleKey = _viewModel.IsGroupBatchTarget
+                    ? "Main.BatchForGroup"
+                    : "Main.BatchForSelected";
                 batchMenu.Header = string.Format(
-                    LocalizationManager.T("Main.BatchForSelected"), batchCount);
-                batchMenu.Visibility = batchCount > 1 && !restricted
+                    LocalizationManager.T(batchTitleKey), batchCount);
+                batchMenu.Visibility = batchCount >= 1 && !restricted
                     ? Visibility.Visible
                     : Visibility.Collapsed;
             }
@@ -104,30 +135,82 @@ namespace Workspace1C
             // прохода (в не-restricted режиме общий проход делает все пункты видимыми).
             if (batchMenu is not null && !restricted)
             {
-                batchMenu.Visibility = _viewModel.BatchSelectedCount > 1
+                batchMenu.Visibility = _viewModel.BatchOperationTargetCountIncludingGroup >= 1
                     ? Visibility.Visible
                     : Visibility.Collapsed;
             }
-            // Скрываем разделители, оставшиеся рядом со скрытыми пунктами.
-            if (restricted)
-            {
-                for (var i = items.Count - 1; i >= 0; i--)
-                {
-                    if (items[i] is not Separator sep)
-                        continue;
-                    var prevVisible = items.Take(i).OfType<MenuItem>()
-                        .Any(m => m.Visibility == Visibility.Visible);
-                    var nextVisible = items.Skip(i + 1).OfType<MenuItem>()
-                        .Any(m => m.Visibility == Visibility.Visible);
-                    sep.Visibility = prevVisible && nextVisible ? Visibility.Visible : Visibility.Collapsed;
-                }
-            }
-
             // Пользовательские действия (0.3.9.197): наполняем подменю в конце — после
             // batch-логики и общего прохода видимости. Финальную видимость подменю и его
             // разделителя метод устанавливает явно (в т.ч. в restricted-режиме, где общий
             // проход оставляет Tag="User" видимым).
             PopulateCustomActionsMenu(menu);
+
+            // Чистка «висячих» разделителей (issue #105, доработка 7OH): разделитель
+            // показывается только между двумя видимыми пунктами — в начале/в конце меню,
+            // рядом со скрытыми (batch-блок, пользовательские действия) и подряд идущие
+            // скрываются/схлопываются. Выполняется ПОСЛЕ PopulateCustomActionsMenu —
+            // видимость всех пунктов уже финальная.
+            CollapseDanglingSeparators(items);
+        }
+
+        /// <summary>
+        /// Скрывает «висячие» и подряд идущие разделители меню (issue #105, доработка 7OH):
+        /// разделитель отображается, только если сверху и снизу от него есть видимый пункт
+        /// (сквозь любые скрытые); из нескольких показанных подряд остаётся первый.
+        /// <paramref name="items"/> — снимок пунктов корневого уровня меню (не рекурсивно).
+        /// </summary>
+        private static void CollapseDanglingSeparators(List<object> items)
+        {
+            var count = items.Count;
+            if (count == 0)
+                return;
+
+            var visibleItem = new bool[count];
+            for (var i = 0; i < count; i++)
+                visibleItem[i] = items[i] is MenuItem m && m.Visibility == Visibility.Visible;
+
+            var show = new bool[count];
+            // Шаг 1: у разделителя есть видимый пункт сверху.
+            var seenVisible = false;
+            for (var i = 0; i < count; i++)
+            {
+                if (items[i] is Separator)
+                    show[i] = seenVisible;
+                else if (visibleItem[i])
+                    seenVisible = true;
+            }
+            // Шаг 2: у разделителя есть видимый пункт снизу.
+            seenVisible = false;
+            for (var i = count - 1; i >= 0; i--)
+            {
+                if (items[i] is Separator)
+                    show[i] &= seenVisible;
+                else if (visibleItem[i])
+                    seenVisible = true;
+            }
+            // Шаг 3: из нескольких показанных подряд (без видимого пункта между) — первый.
+            var lastShownIndex = -1;
+            for (var i = 0; i < count; i++)
+            {
+                if (items[i] is not Separator)
+                {
+                    if (visibleItem[i])
+                        lastShownIndex = -1; // между разделителями появился видимый пункт
+                    continue;
+                }
+                if (!show[i])
+                    continue;
+                if (lastShownIndex >= 0)
+                    show[i] = false; // подряд — скрываем второй и далее
+                else
+                    lastShownIndex = i;
+            }
+            // Применяем видимость.
+            for (var i = 0; i < count; i++)
+            {
+                if (items[i] is Separator sep)
+                    sep.Visibility = show[i] ? Visibility.Visible : Visibility.Collapsed;
+            }
         }
 
         /// <summary>
@@ -182,6 +265,10 @@ namespace Workspace1C
             {
                 if (obj is not FrameworkElement fe)
                     continue;
+                // Линии сетки (issue #130) — декоративный слой: их колонка задаётся
+                // заново при каждой перерисовке, ключ колонки им не нужен.
+                if (IsGridLineElement(fe))
+                    continue;
                 if (Grid.GetColumnSpan(fe) != 1)
                     continue; // объединённые ячейки (название/теги) двигаются отдельно
                 var c = Grid.GetColumn(fe);
@@ -196,6 +283,8 @@ namespace Workspace1C
             foreach (var obj in grid.Children)
             {
                 if (obj is not FrameworkElement fe)
+                    continue;
+                if (IsGridLineElement(fe))
                     continue;
                 var s = GetColumnKey(fe);
                 if (string.IsNullOrEmpty(s))
@@ -269,6 +358,8 @@ namespace Workspace1C
             {
                 if (obj is not FrameworkElement fe)
                     continue;
+                if (IsGridLineElement(fe))
+                    continue;
                 var s = GetColumnKey(fe);
                 if (!string.IsNullOrEmpty(s))
                 {
@@ -303,6 +394,319 @@ namespace Workspace1C
                 acc.Add(g);
             for (var i = 0; i < VisualTreeHelper.GetChildrenCount(parent); i++)
                 FindRowGridsCore(VisualTreeHelper.GetChild(parent, i), marker, acc);
+        }
+
+        /// <summary>
+        /// Метка декоративных линий сетки (issue #130). Позволяет отличить их от
+        /// ячеек строки при перестановке колонок и убрать перед перерисовкой.
+        /// </summary>
+        private static readonly object GridLineMarker = new();
+
+        private static bool IsGridLineElement(FrameworkElement element)
+            => ReferenceEquals(element.Tag, GridLineMarker);
+
+        /// <summary>
+        /// Удаляет ранее нарисованные линии сетки из сетки строки/заголовка.
+        /// </summary>
+        private static void RemoveGridLines(Grid grid)
+        {
+            for (var i = grid.Children.Count - 1; i >= 0; i--)
+                if (grid.Children[i] is FrameworkElement fe && IsGridLineElement(fe))
+                    grid.Children.RemoveAt(i);
+        }
+
+        /// <summary>
+        /// Текущий масштаб DPI окна. Толщина линии считается от него: один физический
+        /// пиксель = <c>1 / dpiScale</c> DIP (issue #130, замечание 7OH о «двух
+        /// линиях» на 125/150 %).
+        /// </summary>
+        private double GridLinesDpiScale
+        {
+            get
+            {
+                try
+                {
+                    var scale = VisualTreeHelper.GetDpi(this).DpiScaleX;
+                    return scale > 0 ? scale : 1.0;
+                }
+                catch
+                {
+                    return 1.0;
+                }
+            }
+        }
+
+        /// <summary>
+        /// Горизонтальная линия сетки (issue #130) по нижней границе строки базы
+        /// или строки группы. Вертикальные линии в строках больше не рисуются:
+        /// их ведёт единый оверлей <c>GridLinesOverlay</c> — иначе правая граница
+        /// одной ячейки и левая граница следующей давали «две линии в колонке».
+        /// Толщина — один физический пиксель. <paramref name="horizontalInset"/>
+        /// компенсирует Padding контейнера строки группы, чтобы линия доходила до
+        /// границ области списка и совпадала по толщине/цвету с линией строки базы.
+        /// Цвет берётся из темы (<c>BorderBrushColor</c>), мышь линия не перехватывает.
+        /// </summary>
+        private void ApplyHorizontalGridLine(Grid grid, double horizontalInset = 0)
+        {
+            if (_viewModel is null)
+                return;
+            RemoveGridLines(grid);
+            if (!_viewModel.ShowHorizontalGridLines)
+                return;
+
+            var rows = Math.Max(1, grid.RowDefinitions.Count);
+            var line = new System.Windows.Shapes.Rectangle
+            {
+                Height = Services.GridLinesPlanner.ResolveLineThickness(GridLinesDpiScale),
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                VerticalAlignment = VerticalAlignment.Bottom,
+                Opacity = Services.GridLinesPlanner.ResolveOpacity(_viewModel.CompactMode),
+                IsHitTestVisible = false,
+                UseLayoutRounding = true,
+                SnapsToDevicePixels = true,
+                Tag = GridLineMarker
+            };
+            if (horizontalInset > 0)
+                line.Margin = new Thickness(-horizontalInset, 0, -horizontalInset, 0);
+            ApplyGridLineBrush(line);
+            Grid.SetColumn(line, 0);
+            Grid.SetColumnSpan(line, Math.Max(1, grid.ColumnDefinitions.Count));
+            Grid.SetRow(line, rows - 1);
+            Panel.SetZIndex(line, 1);
+            grid.Children.Add(line);
+        }
+
+        /// <summary>
+        /// Привязывает кисть линии сетки к ресурсу темы (issue #130). Вместо
+        /// разового <c>Fill = brush</c> используется <c>SetResourceReference</c>:
+        /// при смене темы/схемы ресурс <c>BorderBrushColor</c> заменяется, и
+        /// привязка сама отдаёт линии новый цвет. Иначе линия сохраняла кисть,
+        /// захваченную в момент создания строки, и после переключения тёмной темы
+        /// оставалась чёрной (лечилось только повторным переключением тумблеров).
+        /// Запасной серый ставится только если ресурса реально нет в словарях.
+        /// </summary>
+        private void ApplyGridLineBrush(System.Windows.Shapes.Shape line)
+        {
+            if (TryFindResource("BorderBrushColor") is Brush)
+                line.SetResourceReference(System.Windows.Shapes.Shape.FillProperty, "BorderBrushColor");
+            else
+                line.Fill = Brushes.Gray;
+        }
+
+        /// <summary>
+        /// Перерисовывает линии сетки (issue #130): горизонтальные — в уже созданных
+        /// строках баз и группах, вертикальные — в едином оверлее. Вызывается при
+        /// смене настройки, темы, компактности, состава/порядка колонок и после
+        /// выравнивания заголовка, чтобы не ждать пересоздания строк виртуализацией.
+        /// </summary>
+        private void RefreshGridLines()
+        {
+            if (_viewModel is null || MainTree is null)
+            {
+                RefreshGridLinesOverlay();
+                return;
+            }
+
+            foreach (var grid in FindRowGrids(MainTree, RowGridMarker))
+                ApplyHorizontalGridLine(grid);
+
+            // Строка группы лежит внутри Border с Padding 8/6: отрицательный отступ
+            // возвращает линию к границам строки, как у строк баз.
+            var groupInset = _viewModel.CompactMode ? 6 : 8;
+            foreach (var grid in FindRowGrids(MainTree, GroupGridMarker))
+                ApplyHorizontalGridLine(grid, groupInset);
+
+            RefreshGridLinesOverlay();
+        }
+
+        // Признак того, что перерисовка линий сетки уже стоит в очереди диспетчера
+        // (issue #130, 7OH). Разворот/сворачивание группы и пересборка дерева приходят
+        // пачками событий — склеиваем их в один пересчёт после раскладки.
+        private bool _gridLinesRefreshQueued;
+
+        /// <summary>
+        /// Ставит перерисовку линий сетки в очередь диспетчера на
+        /// <see cref="System.Windows.Threading.DispatcherPriority.Loaded"/> (issue #130,
+        /// замечание 7OH). После разворота/сворачивания группы и пересборки дерева
+        /// набор реализованных строк и их низы меняются только в проходе раскладки:
+        /// синхронный пересчёт в обработчике Expanded/Collapsed видит ещё старые
+        /// координаты, и линии оставались высотой развёрнутого дерева — «уходили в
+        /// самый низ». Повторные вызовы до выполнения объединяются в один пересчёт.
+        /// </summary>
+        private void QueueGridLinesRefresh()
+        {
+            if (_gridLinesRefreshQueued)
+                return;
+            _gridLinesRefreshQueued = true;
+            Dispatcher.BeginInvoke(new Action(() =>
+            {
+                _gridLinesRefreshQueued = false;
+                RefreshGridLines();
+            }), System.Windows.Threading.DispatcherPriority.Loaded);
+        }
+
+        /// <summary>
+        /// Единый слой вертикальных линий сетки (issue #130). Позиции считает чистый
+        /// <see cref="Services.GridLinesPlanner.ResolveVerticalOffsets"/> по фактическим
+        /// ширинам колонок заголовка — единственного источника истины. Оверлей лежит
+        /// поверх заголовка и строк, поэтому Padding и отступ уровня строки группы
+        /// больше не сдвигают линии, а по всей высоте списка стоит ровно одна линия
+        /// на границу. Толщина — один физический пиксель, при смене DPI пересчитывается.
+        /// </summary>
+        private void RefreshGridLinesOverlay()
+        {
+            // Issue #130: при включённых вертикальных линиях декоративные линии
+            // разделителей заголовка скрываются — иначе в шапке рядом с линией
+            // оверлея видна вторая, более тусклая линия (7OH: «в колонках 2 линии»).
+            var showVertical = _viewModel?.ShowVerticalGridLines == true;
+            ApplyHeaderSeparatorVisibility(showSeparators: !showVertical);
+
+            if (GridLinesOverlay is null)
+                return;
+
+            GridLinesOverlay.Children.Clear();
+            if (_viewModel is null || HeaderGrid is null || !showVertical)
+                return;
+
+            var definitions = HeaderGrid.ColumnDefinitions;
+            var widths = new List<double>(definitions.Count);
+            var visible = new List<bool>(definitions.Count);
+            // Линии начинаются после колонки имени: ведущие колонки — часть блока
+            // названия, линии внутри них резали бы подпись и значки.
+            var nameColumn = RowFirstDataColumn - 1;
+            for (var i = 0; i < definitions.Count; i++)
+            {
+                widths.Add(definitions[i].ActualWidth);
+                visible.Add(i >= nameColumn
+                    && (!definitions[i].Width.IsAbsolute || definitions[i].Width.Value > 0.5));
+            }
+
+            var dpiScale = GridLinesDpiScale;
+            var offsets = Services.GridLinesPlanner.ResolveVerticalOffsets(
+                widths, visible, _viewModel.ShowVerticalGridLines, dpiScale);
+            if (offsets.Count == 0)
+                return;
+
+            // Issue #130 (7OH): высота линий — низ последней реализованной строки,
+            // а не вся высота оверлея: после последней строки линий быть не должно.
+            // Пустой список заканчивается низом заголовка, при неготовой разметке —
+            // безопасный fallback на прежнюю высоту оверлея.
+            var availableHeight = GridLinesOverlay.ActualHeight > 0
+                ? GridLinesOverlay.ActualHeight
+                : ListContentGrid?.ActualHeight ?? 0;
+            var height = Services.GridLinesPlanner.ResolveVerticalExtent(
+                GetGridLinesHeaderBottom(),
+                GetGridLinesRowBottoms(),
+                availableHeight,
+                dpiScale);
+            if (height <= 0)
+                return;
+
+            var thickness = Services.GridLinesPlanner.ResolveLineThickness(dpiScale);
+            var opacity = Services.GridLinesPlanner.ResolveOpacity(_viewModel.CompactMode);
+
+            foreach (var offset in offsets)
+            {
+                var line = new System.Windows.Shapes.Rectangle
+                {
+                    Width = thickness,
+                    Height = height,
+                    Opacity = opacity,
+                    IsHitTestVisible = false,
+                    UseLayoutRounding = true,
+                    SnapsToDevicePixels = true,
+                    Tag = GridLineMarker
+                };
+                ApplyGridLineBrush(line);
+                Canvas.SetLeft(line, offset);
+                Canvas.SetTop(line, 0);
+                Panel.SetZIndex(line, 1);
+                GridLinesOverlay.Children.Add(line);
+            }
+        }
+
+        /// <summary>
+        /// Низ заголовка в координатах оверлея сетки (issue #130): линии начинаются
+        /// от низа заголовка, поэтому пустой список заканчивается ровно на нём.
+        /// <c>null</c> — заголовок ещё не в визуальном дереве/не измерен.
+        /// </summary>
+        private double? GetGridLinesHeaderBottom()
+        {
+            FrameworkElement? header = DbHeaderBorder is not null ? DbHeaderBorder : HeaderGrid;
+            if (GridLinesOverlay is null || header is null || header.ActualHeight <= 0)
+                return null;
+            try
+            {
+                return header.TransformToVisual(GridLinesOverlay)
+                    .Transform(new Point(0, header.ActualHeight)).Y;
+            }
+            catch (InvalidOperationException)
+            {
+                // Элемент не подключён к визуальному дереву — координат нет.
+                return null;
+            }
+        }
+
+        /// <summary>
+        /// Низы уже реализованных и ВИДИМЫХ строк списка (базы и группы) в координатах
+        /// оверлея (issue #130). Виртуализация создаёт только видимые контейнеры, поэтому
+        /// максимум низа и есть низ последней реализованной строки; строки выше
+        /// вьюпорта дают отрицательные координаты и на результат не влияют.
+        /// Строки внутри свёрнутой группы остаются в визуальном дереве с координатами
+        /// развёрнутого состояния, но <see cref="UIElement.IsVisible"/> у них false —
+        /// их низы отбрасываются чистым <see cref="Services.GridLinesPlanner.FilterVisibleRowBottoms"/>,
+        /// иначе после сворачивания группы линии сохраняли высоту развёрнутого дерева
+        /// и «уходили в самый низ» (issue #130, 7OH).
+        /// </summary>
+        private IReadOnlyList<double>? GetGridLinesRowBottoms()
+        {
+            if (GridLinesOverlay is null || MainTree is null)
+                return null;
+
+            var bottoms = new List<double>();
+            var visible = new List<bool>();
+            try
+            {
+                foreach (var grid in FindRowGrids(MainTree, RowGridMarker))
+                {
+                    bottoms.Add(grid.TransformToVisual(GridLinesOverlay)
+                        .Transform(new Point(0, grid.ActualHeight)).Y);
+                    visible.Add(grid.IsVisible);
+                }
+                foreach (var grid in FindRowGrids(MainTree, GroupGridMarker))
+                {
+                    bottoms.Add(grid.TransformToVisual(GridLinesOverlay)
+                        .Transform(new Point(0, grid.ActualHeight)).Y);
+                    visible.Add(grid.IsVisible);
+                }
+            }
+            catch (InvalidOperationException)
+            {
+                // Часть строк ещё не подключена к визуальному дереву: используем уже
+                // собранные координаты, остальные учтёт следующий пересчёт.
+            }
+            return Services.GridLinesPlanner.FilterVisibleRowBottoms(bottoms, visible);
+        }
+
+        /// <summary>
+        /// Показывает/скрывает декоративные линии разделителей заголовка (issue #130).
+        /// При включённых вертикальных линиях сетки единственным источником линий
+        /// остаётся оверлей, а зона захвата разделителя продолжает работать —
+        /// у неё прозрачный фон. При выключенной сетке разделители выглядят как раньше.
+        /// </summary>
+        private void ApplyHeaderSeparatorVisibility(bool showSeparators)
+        {
+            var opacity = showSeparators ? 0.55 : 0.0;
+            foreach (var splitter in new Border?[]
+                     {
+                         NameSplitter, VersionSplitter, LaunchModeSplitter, ActionsSplitter,
+                         ServerSplitter, LastLaunchSplitter, SizeSplitter, ModifiedSplitter,
+                         LastBackupSplitter, ConfigurationSplitter, ConfigurationVersionSplitter
+                     })
+            {
+                if (splitter?.Child is Border line)
+                    line.Opacity = opacity;
+            }
         }
 
         /// <summary>
@@ -368,6 +772,10 @@ namespace Workspace1C
             // полосы — последние колонки гарантированно достижимы и видны, даже если
             // расчётная минимальная ширина оказалась меньше фактической ширины контента.
             EnsureHorizontalReach();
+
+            // Issue #130: линии сетки привязаны к номерам колонок — после перестановки
+            // перерисовываем горизонталь в строках и единый слой вертикальных линий.
+            RefreshGridLines();
         }
 
         /// <summary>
@@ -420,8 +828,12 @@ namespace Workspace1C
             // Avalonia-события ContainerPrepared). В Recycling-виртуализации тот же экземпляр
             // сетки может «загрузиться» заново под новую строку — каждая реализация считается.
             _treeRowRealizeCount++;
-            if (sender is not Grid grid)
-                return;
+            // issue #96: подписки при реализации строки (Recycling) защищены guard'ом —
+            // исключение на полуразобранном DataContext не должно ронять UI.
+            UiExceptionGuard.Guard(nameof(OnInfobaseRowGrid_Loaded), () =>
+            {
+                if (sender is not Grid grid)
+                    return;
             // issue #255: при Recycling-виртуализации экземпляр сетки переиспользуется под новые
             // строки, поэтому порядок колонок, однажды применённый, сохраняется до сброса флага
             // в ApplyColumnOrder. Пропускаем ReorderGridColumns целиком для уже приведённых сеток,
@@ -434,12 +846,19 @@ namespace Workspace1C
             }
             grid.Tag = RowGridMarker;
             ApplyRowCompact(grid);
+            // Issue #130: горизонтальная линия строки (вертикальные — в оверлее).
+            ApplyHorizontalGridLine(grid);
+            // Проба утечки строк (issue #21, 1.0.0.62): при включённом CM_TREESWITCH
+            // запоминаем строку слабой ссылкой; после GC в логе — сколько строк живо.
+            if (TraceFlags.IsEnabled(TraceFlags.TreeSwitchFlag))
+                TrackRowForLeakProbe(grid);
             // Намеренно НЕ вызываем QueueHeaderAlign здесь: обработчик Loaded срабатывает на
             // каждую реализацию строки при прокрутке/виртуализации, и перезапуск цикла
             // стабилизации на каждую строку держал компенсатор заголовка «в работе» всё время
             // скролла и усиливал рывки (issue #255). Стабилизатор HeaderAlignStabilizeStep
             // сам повторяется, пока первая строка ещё не появилась (!hadRows), поэтому
             // выравнивание после пересборки восстанавливается и без перезапуска здесь.
+            });
         }
 
         /// <summary>
@@ -451,17 +870,23 @@ namespace Workspace1C
             // Диагностика переключения вкладок (issue #21, CM_TREESWITCH, v2): счётчик
             // реализованных строк — см. OnInfobaseRowGrid_Loaded.
             _treeRowRealizeCount++;
-            if (sender is not Grid grid)
-                return;
-            // То же, что в OnInfobaseRowGrid_Loaded (issue #255): пропускаем пересборку колонок
-            // для сеток, к которым порядок уже применён (Recycling переиспользует экземпляр).
-            if (!GetColumnOrderApplied(grid))
+            // issue #96: та же защита, что и у строки базы (см. OnInfobaseRowGrid_Loaded).
+            UiExceptionGuard.Guard(nameof(OnGroupRowGrid_Loaded), () =>
             {
-                ReorderGridColumns(grid, RowFirstDataColumn);
-                SetColumnOrderApplied(grid, true);
-            }
-            grid.Tag = GroupGridMarker;
-            ApplyRowCompact(grid);
+                if (sender is not Grid grid)
+                    return;
+                // То же, что в OnInfobaseRowGrid_Loaded (issue #255): пропускаем пересборку колонок
+                // для сеток, к которым порядок уже применён (Recycling переиспользует экземпляр).
+                if (!GetColumnOrderApplied(grid))
+                {
+                    ReorderGridColumns(grid, RowFirstDataColumn);
+                    SetColumnOrderApplied(grid, true);
+                }
+                grid.Tag = GroupGridMarker;
+                ApplyRowCompact(grid);
+                // Issue #130: горизонтальная линия строки группы (вертикальные — в оверлее).
+                ApplyHorizontalGridLine(grid, _viewModel?.CompactMode == true ? 6 : 8);
+            });
         }
 
         /// <summary>
@@ -552,6 +977,17 @@ namespace Workspace1C
         private void OnMainTree_GroupExpansionChanged(object sender, RoutedEventArgs e)
         {
             QueueHeaderAlign();
+            // Issue #130 (7OH): разворот/сворачивание меняет набор реализованных
+            // строк и их низы — высоту вертикальных линий пересчитываем после
+            // раскладки, иначе после сворачивания они остаются высотой
+            // развёрнутого дерева и «уходят в самый низ».
+            QueueGridLinesRefresh();
+            // issue #182: разворот/сворачивание пересоздаёт контейнеры строк, и
+            // выделение выбранной строки может слететь. Возвращаем подсветку по
+            // модели после раскладки; модель при этом не очищается. Окно сохранения
+            // выбора и повторные попытки держит ScheduleSelectionReapply
+            // (issue #182, 1.0.1.135: группы с большим числом элементов).
+            ScheduleSelectionReapply("group-expansion");
         }
 
         // Признак того, что в очереди диспетчера уже стоит пересчёт выравнивания заголовка.
@@ -674,6 +1110,10 @@ namespace Workspace1C
             }
 
             SyncHeaderWidthWithList();
+
+            // Issue #130: компенсатор заголовка изменил позиции колонок — пересчитываем
+            // единый слой вертикальных линий, чтобы он сходился со строками и группами.
+            RefreshGridLinesOverlay();
         }
 
         /// <summary>
@@ -780,6 +1220,25 @@ namespace Workspace1C
         private double _lastTreeMinWidth = -1;
 
         /// <summary>
+        /// Отложенная запись MinWidth/MaxWidth контента (issue #21): во время перестроения
+        /// дерева/смены вкладки строки ещё не материализованы, и effective, посчитанный по
+        /// промежуточным headerSumNow/viewportNow, «залипал» бы (горизонтальная полоса
+        /// появлялась при переключении на «Недавние»). Пока флаг истинен,
+        /// <see cref="UpdateTreeMinWidth"/> только кэширует сумму колонок; финальный проход
+        /// <see cref="TreeMinWidthFinalizeStep"/> фиксирует значение по стабильному кадру.
+        /// </summary>
+        private bool _treeMinWidthDeferred;
+
+        /// <summary>Очередь финального прохода сходимости ширины после смены вкладки (issue #21).</summary>
+        private bool _treeMinWidthFinalizeQueued;
+
+        /// <summary>Счётчик итераций финального прохода (защита от бесконечного цикла).</summary>
+        private int _treeMinWidthFinalizeCount;
+
+        /// <summary>Максимум итераций финального прохода, пока строки не материализованы.</summary>
+        private const int TreeMinWidthFinalizeMax = 8;
+
+        /// <summary>
         /// Кэш расчётной суммы минимальной ширины списка без побочных эффектов (issue #343).
         /// Обновляется в <see cref="UpdateTreeMinWidth"/> и используется для решения
         /// о необходимости горизонтальной полосы и в диагностике CM_COLUMNS.
@@ -801,11 +1260,13 @@ namespace Workspace1C
         private static bool ColumnsTraceEnabled => TraceFlags.IsEnabled(TraceFlags.ColumnsFlag);
 
         /// <summary>
-        /// Минимальная ширина колонки «Действия»: совпадает с MinWidth=120, заданной трём
-        /// ColumnDefinition этой колонки (заголовок, группа, база) в MainWindow.xaml, чтобы
-        /// три кнопки-иконки (Запуск, Конфигуратор, Очистить кеш) оставались доступными.
+        /// Минимальная ширина колонки «Действия» (issue #121, v1.0.1.54): под три круглые
+        /// кнопки-чипа (22 px каждая + отступы). Общий минимум —
+        /// <see cref="Models.AppSettings.ActionsColumnMinWidth"/>; тот же минимум держит
+        /// обработчик перетаскивания и кламп сохранённой ширины при загрузке. Раньше
+        /// 120 оставляли много пустого места и не давали колонке сузиться.
         /// </summary>
-        private const double ActionsColumnMinWidth = 120;
+        private const double ActionsColumnMinWidth = Models.AppSettings.ActionsColumnMinWidth;
 
         /// <summary>
         /// Задаёт контенту списка точную минимальную ширину, равную сумме ширин всех колонок
@@ -843,7 +1304,12 @@ namespace Workspace1C
                 leading.Add(HeaderColumnSpec(defs[i]));
 
             var nameDef = defs[nameIndex];
-            var nameWidth = nameDef.Width.IsAbsolute ? nameDef.Width.Value : 0;
+            // Аудит UI, P0-3: фактическая ширина колонки не может быть меньше её
+            // MinWidth — учитываем минимум в сумме, иначе полоса прокрутки не
+            // дотягивала бы до последней колонки после сужения «Названия».
+            var nameWidth = nameDef.Width.IsAbsolute
+                ? Math.Max(nameDef.Width.Value, nameDef.MinWidth)
+                : 0;
 
             var values = new List<ListMinWidthCalculator.Column>(defs.Count - HeaderFirstDataColumn);
             for (var i = HeaderFirstDataColumn; i < defs.Count; i++)
@@ -872,9 +1338,34 @@ namespace Workspace1C
             // растягивается на весь вьюпорт, полоса не появляется (анти-регресс #255).
             var headerSumNow = defs.Sum(d => d.ActualWidth);
             var viewportNow = DbListScroll?.ViewportWidth ?? MainTree.ActualWidth;
-            var effective = Math.Max(
-                headerSumNow > viewportNow + 1 ? Math.Max(total, headerSumNow) : total,
-                viewportNow);
+            var scrollableNow = DbListScroll?.ScrollableWidth ?? 0;
+            // Целевая ширина контента: максимум из суммы колонок и вьюпорта с учётом
+            // фактической суммы заголовка (округление) и guard «полоса не нужна»
+            // (issue #21). Расчёт общий с Linux/Avalonia (ListMinWidthCalculator).
+            var effective = ListMinWidthCalculator.EffectiveContentWidth(
+                total, headerSumNow, viewportNow, scrollableNow);
+
+            // Явная видимость горизонтальной полосы (issue #21, 1.0.0.62): решение только
+            // по сумме колонок и вьюпорту — до отложенной записи ширины, чтобы и во время
+            // перестроения дерева (смена вкладки) полоса оставалась отключённой, пока колонки
+            // помещаются. Режим Auto сам по себе показывал полосу на кадр-два, когда
+            // промежуточная ширина контента временно превышала вьюпорт.
+            if (DbListScroll is not null)
+            {
+                var wantedHBar = ListMinWidthCalculator.NeedsHorizontalScroll(total, viewportNow)
+                    ? ScrollBarVisibility.Auto
+                    : ScrollBarVisibility.Disabled;
+                if (DbListScroll.HorizontalScrollBarVisibility != wantedHBar)
+                    DbListScroll.HorizontalScrollBarVisibility = wantedHBar;
+            }
+
+            // Во время перестроения дерева (смена вкладки) НЕ фиксируем промежуточные
+            // значения: строки ещё не материализованы, headerSumNow/viewportNow могут быть
+            // промежуточными, и записанный effective «залипал» бы (issue #21). Сумма колонок
+            // кэширована выше, запись откладывается до финального прохода
+            // TreeMinWidthFinalizeStep по стабильному кадру.
+            if (_treeMinWidthDeferred)
+                return;
 
             // Вертикальный скроллбар вынесен отдельным столбцом вне горизонтальной прокрутки
             // (ListVerticalBar) и ширину контента не съедает, поэтому прежняя компенсация
@@ -890,7 +1381,13 @@ namespace Workspace1C
             // зовёт UpdateTreeMinWidth на каждый ScrollChanged, и безусловная запись
             // MinWidth инвалидировала measure даже при том же значении, продлевая цикл
             // listMin → extent → ScrollChanged → listMin.
-            if (Math.Abs(effective - _lastTreeMinWidth) > 0.5)
+            //
+            // Guard «полоса не нужна» (issue #21): при схлопывании контента до вьюпорта
+            // разница может быть меньше обычного порога 0.5 (например, 1000.3 → 1000),
+            // и без принудительной записи «зависшая» полоса не исчезла бы.
+            var collapseToViewport = scrollableNow < 1 && total <= viewportNow + 1
+                && effective < _lastTreeMinWidth - 0.01;
+            if (collapseToViewport || Math.Abs(effective - _lastTreeMinWidth) > 0.5)
             {
                 _lastTreeMinWidth = effective;
                 ListContentGrid.MinWidth = effective;
@@ -1101,12 +1598,100 @@ namespace Workspace1C
             }), System.Windows.Threading.DispatcherPriority.Background);
         }
 
-        /// <summary>Спецификация колонки заголовка для расчёта минимальной ширины.</summary>
+        /// <summary>
+        /// Ставит финальный проход сходимости минимальной ширины списка после смены вкладки
+        /// (issue #21): строки материализуются виртуализацией в проходе разметки ПОСЛЕ события
+        /// TreeRebuilt, поэтому пересчёт на ApplicationIdle выполняется по стабильному кадру,
+        /// а не по промежуточным headerSumNow/viewportNow. Повторные вызовы до выполнения
+        /// объединяются в один проход (как <see cref="QueueHeaderAlign"/>).
+        /// </summary>
+        private void QueueTreeMinWidthFinalize()
+        {
+            if (_treeMinWidthFinalizeQueued)
+                return;
+            _treeMinWidthFinalizeQueued = true;
+            _treeMinWidthFinalizeCount = 0;
+            Dispatcher.BeginInvoke(new Action(TreeMinWidthFinalizeStep),
+                System.Windows.Threading.DispatcherPriority.ApplicationIdle);
+        }
+
+        /// <summary>
+        /// Один шаг финального прохода сходимости ширины (issue #21): снимает отложенную
+        /// запись (<see cref="_treeMinWidthDeferred"/>) и пересчитывает минимум по стабильному
+        /// кадру — строки уже материализованы, замер контента и сумма колонок актуальны.
+        /// Пока первая строка не появилась (виртуализация достраивает её в следующем проходе),
+        /// отложенная запись СОХРАНЯЕТСЯ (промежуточный effective не фиксируется), а шаг
+        /// повторяется на ApplicationIdle — как <see cref="HeaderAlignStabilizeStep"/>.
+        /// Пустой список (нет элементов вовсе) считается стабильным: строк материализовать
+        /// нечему, и минимум фиксируется сразу.
+        /// </summary>
+        private void TreeMinWidthFinalizeStep()
+        {
+            _treeMinWidthFinalizeQueued = false;
+            _treeMinWidthFinalizeCount++;
+            // Ждём материализации строк: пока первая строка не появилась, раскладка ещё
+            // промежуточная, и запись MinWidth «залипла» бы (issue #21). Пустой список
+            // (нет элементов вовсе) считается стабильным — строк материализовать нечему.
+            var rowsPending = MainTree is not null && MainTree.Items.Count > 0
+                && FindFirstInfobaseItem(MainTree) is null;
+            if (rowsPending && _treeMinWidthFinalizeCount < TreeMinWidthFinalizeMax)
+            {
+                _treeMinWidthFinalizeQueued = true;
+                Dispatcher.BeginInvoke(new Action(TreeMinWidthFinalizeStep),
+                    System.Windows.Threading.DispatcherPriority.ApplicationIdle);
+                return;
+            }
+            // Стабильный кадр: снимаем отложенную запись и фиксируем минимум.
+            _treeMinWidthDeferred = false;
+            UpdateTreeMinWidthContent();
+            UpdateTreeMinWidth();
+        }
+
+        /// <summary>
+        /// Спецификация колонки заголовка для расчёта минимальной ширины.
+        /// Аудит UI, P0-3: берём максимум из заданной ширины и <c>MinWidth</c> — минимум
+        /// по подписи заголовка (<see cref="ColumnHeaderMetrics"/>) реально расширяет
+        /// колонку, и сумма для полосы прокрутки должна совпадать с фактической.
+        /// </summary>
         private static ListMinWidthCalculator.Column HeaderColumnSpec(ColumnDefinition d)
             => new(
-                d.Width.IsAbsolute ? d.Width.Value : d.MinWidth,
+                d.Width.IsAbsolute ? Math.Max(d.Width.Value, d.MinWidth) : d.MinWidth,
                 d.Width.IsAbsolute && d.Width.Value > 0);
 
+
+        /// <summary>
+        /// Минимум ширины колонки по её подписи заголовка (аудит UI, P0-3):
+        /// <see cref="ColumnHeaderMetrics.MinWidthFor"/>. Для «Названия» — 220,
+        /// для остальных — самое длинное слово подписи плюс иконка и отступы.
+        /// </summary>
+        private double MinWidthForColumn(ColumnDefinition? column)
+        {
+            if (column is null)
+                return ColumnHeaderMetrics.MinWidthFloor;
+            if (ReferenceEquals(column, NameColumn))
+                return ColumnHeaderMetrics.MinWidthFor("Name");
+            if (ReferenceEquals(column, VersionColumn))
+                return ColumnHeaderMetrics.MinWidthFor("Version");
+            if (ReferenceEquals(column, ConfigurationColumn))
+                return ColumnHeaderMetrics.MinWidthFor("Configuration");
+            if (ReferenceEquals(column, ConfigurationVersionColumn))
+                return ColumnHeaderMetrics.MinWidthFor("ConfigurationVersion");
+            if (ReferenceEquals(column, LaunchModeColumn))
+                return ColumnHeaderMetrics.MinWidthFor("LaunchMode");
+            if (ReferenceEquals(column, ActionsColumn))
+                return ColumnHeaderMetrics.MinWidthFor("Actions");
+            if (ReferenceEquals(column, ServerColumn))
+                return ColumnHeaderMetrics.MinWidthFor("ServerBase");
+            if (ReferenceEquals(column, LastLaunchColumn))
+                return ColumnHeaderMetrics.MinWidthFor("LastLaunch");
+            if (ReferenceEquals(column, SizeColumn))
+                return ColumnHeaderMetrics.MinWidthFor("Size");
+            if (ReferenceEquals(column, ModifiedColumn))
+                return ColumnHeaderMetrics.MinWidthFor("Modified");
+            if (ReferenceEquals(column, LastBackupColumn))
+                return ColumnHeaderMetrics.MinWidthFor("LastBackup");
+            return ColumnHeaderMetrics.MinWidthFloor;
+        }
 
         /// <summary>
         /// Определяет колонку, ширину которой меняет данный разделитель.
@@ -1145,6 +1730,14 @@ namespace Workspace1C
         /// </summary>
         private void OnColumnResize_MouseDown(object sender, MouseButtonEventArgs e)
         {
+            // issue #96: ресайз колонок входит в сценарий «Ошибка интерфейса» — guard.
+            UiExceptionGuard.Guard(
+                nameof(OnColumnResize_MouseDown),
+                () => OnColumnResize_MouseDownCore(sender, e));
+        }
+
+        private void OnColumnResize_MouseDownCore(object sender, MouseButtonEventArgs e)
+        {
             var column = GetSplitterTargetColumn(sender);
             if (column is null)
                 return;
@@ -1174,10 +1767,15 @@ namespace Workspace1C
             var delta = current.X - _resizeStartMouse.X;
 
             var newWidth = _resizeStartWidth + delta;
-            if (ReferenceEquals(_resizeColumn, ActionsColumn) && newWidth < ActionsColumnMinWidth)
-                newWidth = ActionsColumnMinWidth;
-            else if (newWidth < 40)
-                newWidth = 40;
+            // Аудит UI, P0-3: ниже минимума по подписи заголовка колонку не сужаем —
+            // иначе заголовок пришлось бы обрезать. У «Действий» дополнительно
+            // действует минимум под три кнопки-чипа (issue #121).
+            var headerMinWidth = MinWidthForColumn(_resizeColumn);
+            var minWidth = ReferenceEquals(_resizeColumn, ActionsColumn)
+                ? Math.Max(ActionsColumnMinWidth, headerMinWidth)
+                : Math.Max(40, headerMinWidth);
+            if (newWidth < minWidth)
+                newWidth = minWidth;
 
             if (ReferenceEquals(_resizeColumn, SizeColumn))
             {
@@ -1215,12 +1813,26 @@ namespace Workspace1C
             // полоса горизонтальной прокрутки расширяется сразу, пока колонку тянут
             // за край видимой области, а не только после отпускания мыши.
             QueueTreeMinWidthRefresh();
+
+            // Issue #130: границы колонок изменились — сразу пересчитываем единый
+            // слой вертикальных линий, чтобы он не отставал от перетаскиваемого
+            // разделителя (одна линия на границу, без «двойных» линий).
+            RefreshGridLinesOverlay();
         }
 
         /// <summary>
         /// Завершает перетаскивание разделителя и сохраняет ширины колонок.
         /// </summary>
         private void OnColumnResize_MouseUp(object sender, MouseButtonEventArgs e)
+        {
+            // issue #96: guard завершения ресайза — сбой сохранения ширин не должен
+            // ронять UI (захват мыши при этом освобождается штатно).
+            UiExceptionGuard.Guard(
+                nameof(OnColumnResize_MouseUp),
+                () => OnColumnResize_MouseUpCore(sender, e));
+        }
+
+        private void OnColumnResize_MouseUpCore(object sender, MouseButtonEventArgs e)
         {
             if (sender is UIElement element)
                 element.ReleaseMouseCapture();
@@ -1244,12 +1856,35 @@ namespace Workspace1C
                 InvalidateTreeMinWidthContent();
                 UpdateTreeMinWidthContent();
                 SyncHeaderWidthWithList();
+                // Issue #130: финальные позиции колонок — перерисовываем сетку целиком.
+                RefreshGridLines();
             }
 
             _resizeColumn = null;
             e.Handled = true;
         }
 
+
+        // Слабые ссылки на созданные строки для пробы утечки (issue #21, только при трассировке).
+        private readonly List<WeakReference> _leakProbeRows = new();
+
+        private void TrackRowForLeakProbe(FrameworkElement row)
+        {
+            foreach (var w in _leakProbeRows)
+                if (ReferenceEquals(w.Target, row))
+                    return;
+            _leakProbeRows.Add(new WeakReference(row));
+        }
+
+        /// <summary>
+        /// Число живых строк из когда-либо созданных (после GC). Видимых строк ~20;
+        /// если число растёт с каждым переключением — старые строки кто-то удерживает.
+        /// </summary>
+        internal int CountAliveProbeRows()
+        {
+            _leakProbeRows.RemoveAll(w => !w.IsAlive);
+            return _leakProbeRows.Count;
+        }
     }
 }
 #endif

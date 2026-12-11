@@ -1,4 +1,4 @@
-#if LINUX
+﻿#if LINUX
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Linq;
@@ -97,7 +97,7 @@ namespace Workspace1C
             header.Children.Add(new TextBlock
             {
                 Text = LocalizationManager.T("PlatformUpdate.OldVersions.Title"),
-                FontSize = 14,
+                FontSize = ThemeManager.FontSizeSubtitle,
                 FontWeight = FontWeight.SemiBold
             });
             var description = new TextBlock
@@ -112,7 +112,7 @@ namespace Workspace1C
 
             var listBorder = new Border
             {
-                CornerRadius = new CornerRadius(6),
+                CornerRadius = new CornerRadius(8),
                 Padding = new Thickness(8, 4)
             };
             ThemeBrushes.Bind(listBorder, Border.BackgroundProperty, "CardBackgroundColorBrush");
@@ -168,18 +168,17 @@ namespace Workspace1C
                 IsCancel = true,
                 Padding = new Thickness(14, 6)
             };
-            cancel.Styled(ControlThemes.ModernButton);
-            ThemeBrushes.Bind(cancel, Button.BackgroundProperty, "ItemHoverBrush");
-            ThemeBrushes.Bind(cancel, Button.ForegroundProperty, "TextPrimaryBrush");
+            cancel.Styled(ControlThemes.SecondaryButton);
             cancel.Click += (_, _) => Close();
 
+            // Удаление старых версий платформы — опасное действие: DangerButton (issue #26).
             _deleteButton = new Button
             {
                 Content = LocalizationManager.T("PlatformUpdate.OldVersions.Delete"),
                 Padding = new Thickness(14, 6),
                 Margin = new Thickness(8, 0, 0, 0)
             };
-            _deleteButton.Styled(ControlThemes.DialogConfirmButton);
+            _deleteButton.Styled(ControlThemes.DangerButton);
             _deleteButton.IsEnabled = _choices.Any(c => c.IsChecked);
             _deleteButton.Click += (_, _) =>
             {
@@ -196,8 +195,10 @@ namespace Workspace1C
                 HorizontalAlignment = HorizontalAlignment.Right,
                 Margin = new Thickness(0, 12, 0, 0)
             };
-            buttons.Children.Add(cancel);
+            // Порядок приведён к конвенции проекта (issue #98, v1.0.1.24):
+            // главная кнопка слева, «Отмена» — справа (последней).
             buttons.Children.Add(_deleteButton);
+            buttons.Children.Add(cancel);
 
             var root = new Grid { Margin = new Thickness(16) };
             root.RowDefinitions.Add(new RowDefinition(GridLength.Auto));

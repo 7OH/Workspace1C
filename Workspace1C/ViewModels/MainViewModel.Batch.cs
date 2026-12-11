@@ -169,7 +169,9 @@ public partial class MainViewModel
     /// </summary>
     public IReadOnlyList<Infobase> BuildPinnedSectionVisibleOrder()
     {
-        var pinnedNode = GroupNodes.FirstOrDefault(n => n.Group is null
+        // Скрытые корни (issue #21, Этап F) остаются в GroupNodes, но не отображаются:
+        // в плоском режиме секция «Закреплённые» не видна.
+        var pinnedNode = GroupNodes.FirstOrDefault(n => n.IsVisible && n.Group is null
             && string.Equals(n.Marker, GroupNodeViewModel.PinnedMarker, StringComparison.Ordinal));
         return pinnedNode is null
             ? Array.Empty<Infobase>()
@@ -224,5 +226,118 @@ public partial class MainViewModel
     private void RaiseBatchSelectionChanged()
     {
         BatchSelectionChanged?.Invoke(this, EventArgs.Empty);
+    }
+
+    /// <summary>
+    /// Число целевых баз блока «Для выделенных» (issue #53): при непустом
+    /// мультивыделении — его размер; иначе одна выделенная база без Ctrl
+    /// (<see cref="SelectedInfobase"/>) считается целью, чтобы пункт «Для
+    /// выделенных» был виден и для одной базы. 0 — нет ни мультивыделения,
+    /// ни выделенной базы (например, выбрана группа).
+    /// </summary>
+    public int BatchOperationTargetCount =>
+        BatchSelectionHelper.EffectiveBatchCount(
+            _batchSelectedIds.Count,
+            SelectedInfobase is { Id: { Length: > 0 } });
+
+    /// <summary>
+    /// Целевые базы блока «Для выделенных» (issue #53): при непустом
+    /// мультивыделении — его базы; иначе одна выделенная база без Ctrl
+    /// (<see cref="SelectedInfobase"/>). Пусто, если нет ни того, ни другого.
+    /// Одиночный набор сам мультивыделение (<see cref="_batchSelectedIds"/>)
+    /// не трогает — это вычисление целей для команд и заголовка меню.
+    /// </summary>
+    public IReadOnlyList<Infobase> BatchOperationTargets =>
+        _batchSelectedIds.Count > 0
+            ? BatchSelectedInfobases
+            : SelectedInfobase is { } single
+                ? new[] { single }
+                : Array.Empty<Infobase>();
+
+    // ================== Групповые операции (issue #85, v1.0.1.32) ==================
+
+    /// <summary>
+    /// Целевые базы пакетных операций с учётом ВЫБРАННОЙ ГРУППЫ (issue #85, запрос
+    /// leonvlas «разрешить выполнять команды для группы»): при мультивыделении —
+    /// выделенные базы; при выделенном узле группы — все базы группы (включая
+    /// вложенные группы); при выделенном служебном узле «Без группы» — все базы
+    /// без группы (issue #113, v1.0.1.41); иначе выделенная база. Блок
+    /// «Для выделенных (N)…» / «Для группы (N)…» контекстного меню работает
+    /// по этим целям.
+    /// </summary>
+    public IReadOnlyList<Infobase> BatchOperationTargetsIncludingGroup =>
+        BatchSelectionHelper.ResolveBatchTargets(
+            _batchSelectedIds.Count,
+            BatchSelectedInfobases,
+            SelectedGroupNode is { Group: not null },
+            SelectedGroupNode is { Group: not null } groupNode
+                ? GetGroupInfobases(groupNode)
+                : Array.Empty<Infobase>(),
+            IsNoGroupBatchTarget,
+            IsNoGroupBatchTarget ? GetNoGroupInfobases() : Array.Empty<Infobase>(),
+            SelectedInfobase);
+
+    /// <summary>Число целевых баз с учётом выбранной группы (для заголовка меню, issue #85).</summary>
+    public int BatchOperationTargetCountIncludingGroup => BatchOperationTargetsIncludingGroup.Count;
+
+    /// <summary>
+    /// Выбран ли узел группы (без мультивыделения) — в меню показывается заголовок
+    /// «Для группы (N)…» вместо «Для выделенных (N)…» (issue #85). Узел «Без группы»
+    /// тоже считается групповым контекстом (issue #113, v1.0.1.41).
+    /// </summary>
+    public bool IsGroupBatchTarget =>
+        _batchSelectedIds.Count == 0 && (SelectedGroupNode is { Group: not null } || IsNoGroupBatchTarget);
+
+    /// <summary>
+    /// Выбран ли служебный узел «Без группы» (без мультивыделения) — пакетный блок
+    /// работает по базам без группы (issue #113, v1.0.1.41). Прочие спец-узлы без
+    /// модели группы («Закреплённые», «Все базы») сюда не попадают.
+    /// </summary>
+    public bool IsNoGroupBatchTarget =>
+        _batchSelectedIds.Count == 0
+        && SelectedGroupNode is { Group: null } node
+        && string.Equals(node.Marker, GroupNodeViewModel.NoGroupMarker, StringComparison.Ordinal);
+
+    /// <summary>
+    /// Базы без группы (issue #113, v1.0.1.41): <see cref="Infobase.Group"/> пустой.
+    /// Internal — юнит-тесты.
+    /// </summary>
+    internal IReadOnlyList<Infobase> GetNoGroupInfobases() =>
+        Infobases.Where(ib => string.IsNullOrWhiteSpace(ib.Group)).ToList();
+
+    /// <summary>
+    /// Базы группы (включая вложенные группы) по узлу дерева (issue #85): путь узла
+    /// и пути всех узлов-потомков собираются рекурсивно, базы фильтруются по
+    /// нормализованному <see cref="Infobase.Group"/>. Internal — юнит-тесты.
+    /// </summary>
+    internal IReadOnlyList<Infobase> GetGroupInfobases(GroupNodeViewModel groupNode)
+    {
+        if (groupNode?.Group is null)
+            return Array.Empty<Infobase>();
+
+        var rawPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        CollectGroupNodePaths(groupNode, rawPaths);
+        var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var path in rawPaths)
+        {
+            var normalized = NormalizeGroupPath(path);
+            if (!string.IsNullOrEmpty(normalized))
+                paths.Add(normalized);
+        }
+        if (paths.Count == 0)
+            return Array.Empty<Infobase>();
+
+        return Infobases
+            .Where(ib => !string.IsNullOrWhiteSpace(ib.Group) && paths.Contains(ib.Group.Trim()))
+            .ToList();
+    }
+
+    /// <summary>Полные пути узла группы и всех его потомков (issue #85).</summary>
+    private static void CollectGroupNodePaths(GroupNodeViewModel node, ISet<string> target)
+    {
+        if (node.Group is not null && !string.IsNullOrEmpty(node.FullPath))
+            target.Add(node.FullPath.Trim());
+        foreach (var child in node.Children)
+            CollectGroupNodePaths(child, target);
     }
 }

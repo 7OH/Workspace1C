@@ -32,7 +32,16 @@ public partial class MainViewModel
     {
         var canShowPrivate = CanShowPrivateBasesForConnectionReplace();
         var visible = ConnectionReplacementPlanner.FilterVisibleInfobases(Infobases, canShowPrivate);
-        return ConnectionReplacementPlanner.SelectCandidates(visible, BatchSelectedIds, SelectedGroupNode?.FullPath, scope);
+        // Область «Выделенные» (issue #53): цели — мультивыделение, выбранная группа
+        // (включая вложенные) либо одна выделенная база. Issue #137: раньше для
+        // группы список кандидатов был пуст, и «Сменить платформу» молча выходила.
+        var ids = scope != ConnectionReplaceScope.BatchSelected || _batchSelectedIds.Count > 0
+            ? BatchSelectedIds
+            : (IReadOnlyCollection<string>)BatchOperationTargetsIncludingGroup
+                .Select(ib => ib.Id)
+                .Where(id => !string.IsNullOrEmpty(id))
+                .ToArray();
+        return ConnectionReplacementPlanner.SelectCandidates(visible, ids, SelectedGroupNode?.FullPath, scope);
     }
 
     /// <summary>
@@ -114,7 +123,8 @@ public partial class MainViewModel
         {
             var directory = PlatformPaths.AppDataDirectory;
             Directory.CreateDirectory(directory);
-            var snapshot = InfobaseJsonTransfer.BuildSnapshot(Infobases, Groups);
+            // JSON-бэкап перед заменой строк подключения сохраняет и заметки баз (п.8, 1.0.0.90).
+            var snapshot = InfobaseJsonTransfer.BuildSnapshot(Infobases, Groups, GetOrCreateNotesStore().GetAll());
             var fileName = $"connection_replace_backup_{DateTime.Now:yyyyMMdd_HHmmss}.json";
             File.WriteAllText(Path.Combine(directory, fileName), InfobaseJsonTransfer.Serialize(snapshot));
             _logger.Info($"Создан JSON-бэкап перед заменой строк подключения: {fileName}");

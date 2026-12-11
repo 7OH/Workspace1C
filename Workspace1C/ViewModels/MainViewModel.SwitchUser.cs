@@ -122,6 +122,16 @@ public partial class MainViewModel
             _comDetectTimeoutMs = Math.Max(1000, settings.ComDetectTimeoutMs);
             OnPropertyChanged(nameof(ComDetectTimeoutMs));
 
+            // issue #143 (1.0.1.125): диагностика резервного копирования СУБД — у профиля своя.
+            _dbmsBackupDiagnosticsEnabled = settings.DbmsBackupDiagnosticsEnabled;
+            DbmsBackupTrace.ApplySettings(_dbmsBackupDiagnosticsEnabled);
+            OnPropertyChanged(nameof(DbmsBackupDiagnosticsEnabled));
+
+            // issue #197: подробное логирование создания ИБ — у профиля своя.
+            _createInfobaseVerboseLogging = settings.CreateInfobaseVerboseLogging;
+            CreateInfobaseTrace.ApplySettings(_createInfobaseVerboseLogging);
+            OnPropertyChanged(nameof(CreateInfobaseVerboseLogging));
+
             // Основные данные профиля: список баз и групп.
             var saved = _repository.Load();
             Infobases.Clear();
@@ -152,14 +162,22 @@ public partial class MainViewModel
             _showFavoritesOnly = settings.ShowFavoritesOnly;
             // Отбор «Только запущенные» (issue #339): флаг восстанавливается вместе с режимом списка.
             _showRunningOnly = settings.ShowRunningOnly;
-            if (_showRunningOnly)
-                _listViewMode = ListViewMode.Running;
+            // Единый режим списка (issue #52): восстанавливаем выбранную вкладку, включая
+            // «Недавние». Старые файлы мигрируются в NormalizeForLoad из флагов.
+            _listViewMode = ListViewModes.Parse(settings.ListMode);
+            // Issue #190: при смене профиля флаги совместимости синхронизируются с
+            // фактическим режимом списка — так же, как при старте приложения. Иначе
+            // «Запущенные» нового профиля оставались бы пустыми до переключения вкладки.
+            _showFavoritesOnly = RunningTabStartupPolicy.ResolveShowFavoritesOnly(_listViewMode);
+            _showRunningOnly = RunningTabStartupPolicy.ResolveShowRunningOnly(_listViewMode);
             _groupByGroup = settings.GroupByGroup;
             _showEmptyGroups = settings.ShowEmptyGroups;
             _sortField = string.IsNullOrWhiteSpace(settings.SortField) ? "Name" : settings.SortField;
             _sortAscending = settings.SortAscending;
             _lastSelectedInfobaseId = settings.LastSelectedInfobaseId ?? string.Empty;
             _lastSelectedGroupPath = settings.LastSelectedGroupPath ?? string.Empty;
+            // issue #187: секция выделения нового профиля.
+            LoadSelectionScope(settings.LastSelectionScope);
 
             // Горячие клавиши нового профиля.
             _hotkeyEnterprise = string.IsNullOrWhiteSpace(settings.HotkeyEnterprise) ? "F3" : settings.HotkeyEnterprise.Trim();
@@ -182,6 +200,8 @@ public partial class MainViewModel
             // Меню закладок (issue #356): настраиваемый хоткей, по умолчанию Ctrl+B.
             _hotkeyBookmarksMenu = string.IsNullOrWhiteSpace(settings.HotkeyBookmarksMenu) ? "Ctrl+B" : settings.HotkeyBookmarksMenu.Trim();
             _hotkeySwitchUser = settings.HotkeySwitchUser?.Trim() ?? "";
+            // «Собрать диагностику» (issue #99, v1.0.1.23): по умолчанию пусто.
+            _hotkeyCollectDiagnostics = settings.HotkeyCollectDiagnostics?.Trim() ?? "";
 
             // Тема и схема нового профиля.
             _savedTheme = settings.Theme;
@@ -228,6 +248,8 @@ public partial class MainViewModel
             // Меню закладок (issue #356).
             OnPropertyChanged(nameof(HotkeyBookmarksMenu));
             OnPropertyChanged(nameof(HotkeySwitchUser));
+            // «Собрать диагностику» (issue #99, v1.0.1.23).
+            OnPropertyChanged(nameof(HotkeyCollectDiagnostics));
             FavoriteHotkeysChanged?.Invoke(this, EventArgs.Empty);
         }
         catch (Exception ex)

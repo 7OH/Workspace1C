@@ -43,6 +43,16 @@ namespace Workspace1C
         private string? _treeScrollAnchorGroup;
 
         /// <summary>
+        /// Был ли активен фильтр (поиск/теги) на момент предыдущей пересборки дерева
+        /// (issue #189). Обновляется по завершении восстановления прокрутки: на входе в
+        /// <c>TreeRebuilding</c> <see cref="ViewModels.MainViewModel.SearchText"/> уже
+        /// очищен, поэтому «прежнее» состояние нужно хранить здесь. По переходу
+        /// «фильтр был → снят» позиция прокрутки не восстанавливается, а список доводится
+        /// до выделенной строки (<see cref="Services.FilterResetScrollPolicy"/>).
+        /// </summary>
+        private bool _filterActiveBeforeRebuild;
+
+        /// <summary>
         /// Защита от рекурсии между вынесенной вертикальной полосой (<see cref="ListVerticalBar"/>)
         /// и внутренней прокруткой дерева (issue #309): полоса пишет в ScrollViewer, ScrollViewer
         /// отвечает синхронизацией полосы — флаг разрывает цикл (аналог _syncingScrollBar
@@ -98,11 +108,33 @@ namespace Workspace1C
         /// </summary>
         private void RestoreTreeScrollAfterRebuild()
         {
+            // Issue #189: переход «фильтр активен → снят» зафиксирован в TreeRebuilt
+            // (UpdateFilterResetState) и хранится в _filterResetPending. Здесь решение
+            // больше не зависит от того, нашлась ли строка с первой попытки reveal:
+            // при отсутствии выделения флаг раньше «залипал» и снятие фильтра
+            // восстанавливало offset короткого списка (список уходил в начало).
+            var filterReset = _filterResetPending;
+            _filterResetPending = false;
+            _filterResetTarget = null;
+            var selectionVisible = _viewModel?.SelectedInfobase is not null
+                || _viewModel?.SelectedGroupNode is not null;
+
             var treeScroll = GetTreeScrollViewer();
             if (treeScroll is null)
                 return;
             try
             {
+                // Issue #189: при снятии фильтра запомненный якорь/offset относится к
+                // короткому плоскому списку (обычно первая строка или offset 0). Его
+                // восстановление прокрутило бы список к началу и спрятало выделенную
+                // строку. Вместо этого одним синхронным проходом доводим до видимой
+                // области именно выделенную строку.
+                if (FilterResetScrollPolicy.ShouldRevealSelectionOnFilterReset(
+                        filterReset, selectionVisible))
+                {
+                    RevealSelectedAfterFilterReset();
+                    return;
+                }
                 // Layout уже устоялся в вызывающем RevealAndSelectAfterRebuild (он вызывает
                 // MainTree.UpdateLayout перед поиском контейнера цели), поэтому повторная принудительная
                 // раскладка здесь не нужна и только добавляла работу в горячем пути (issue #252).
@@ -160,6 +192,125 @@ namespace Workspace1C
             {
                 // Дерево могло отсоединиться во время пересборки — игнорируем.
             }
+        }
+
+        /// <summary>
+        /// Активен ли сейчас фильтр списка (поиск/теги), issue #189.
+        /// </summary>
+        private bool IsTreeFilterActive()
+            => FilterResetScrollPolicy.IsFilterActive(
+                _viewModel?.SearchText, _viewModel?.HasActiveTagFilter == true);
+
+        /// <summary>
+        /// Обновляет сохранённое состояние фильтра и сообщает, был ли переход
+        /// «фильтр активен → снят» (issue #189). Вызывается в <c>TreeRebuilt</c>, когда
+        /// модель уже отражает НОВОЕ состояние поиска/тегов, а прежнее хранится в
+        /// <see cref="_filterActiveBeforeRebuild"/>.
+        /// </summary>
+        private bool UpdateFilterResetState()
+        {
+            var wasFilterActive = _filterActiveBeforeRebuild;
+            var isFilterActive = IsTreeFilterActive();
+            _filterActiveBeforeRebuild = isFilterActive;
+            return FilterResetScrollPolicy.IsFilterReset(wasFilterActive, isFilterActive);
+        }
+
+        /// <summary>
+        /// Issue #189: после сброса фильтра возвращает в модель выделение, снятое перед
+        /// пересборкой, и раскрывает путь к строке, чтобы её контейнер материализовался
+        /// в сгруппированном дереве. Вызывается до закрытия окна сохранения выбора
+        /// (<c>_treeChanging</c>), поэтому поздний пустой <c>SelectedItem</c> уже не
+        /// теряет выбранную строку.
+        /// </summary>
+        private void PrepareFilterResetSelection(bool filterReset)
+        {
+            _filterResetTarget = null;
+            _filterResetPending = false;
+            if (!filterReset || _viewModel is null)
+                return;
+
+            var current = (object?)_viewModel.SelectedInfobase ?? _viewModel.SelectedGroupNode;
+            var snapshot = _selectionBeforeRebuild;
+            // Узлы групп пересоздаются пересборкой — ссылка из снимка устарела,
+            // восстанавливаем группу по её полному пути.
+            if (snapshot is GroupNodeViewModel group)
+                snapshot = _viewModel.FindGroupNodeByPath(group.FullPath) ?? group;
+
+            var target = FilterResetScrollPolicy.ResolveSelectionAfterFilterReset(
+                current, snapshot, filterReset: true);
+            if (target is null)
+                return;
+
+            if (!ReferenceEquals(current, target))
+            {
+                switch (target)
+                {
+                    case Infobase infobase:
+                        _viewModel.SelectedInfobase = infobase;
+                        _viewModel.SelectedGroupNode = null;
+                        break;
+                    case GroupNodeViewModel node:
+                        _viewModel.SelectedInfobase = null;
+                        _viewModel.SelectedGroupNode = node;
+                        break;
+                }
+            }
+
+            _filterResetTarget = target;
+            _filterResetPending = true;
+
+            // После снятия фильтра группы возвращаются в сохранённое свёрнутое
+            // состояние. Если строка внутри свёрнутой группы, её контейнер не
+            // создаётся — раскрываем только путь к выбранной строке.
+            switch (target)
+            {
+                case Infobase infobase:
+                    _viewModel.ExpandRestorePathForNode(RevealPlanner.PlanRestoreLeaf(
+                        _viewModel.GroupNodes, infobase, _viewModel.SavedSelectionScope));
+                    break;
+                case GroupNodeViewModel node:
+                    _viewModel.ExpandRestorePathForNode(node.Parent);
+                    break;
+            }
+
+            RevealTrace.Log($"WPF FilterReset: target={DescribeRevealTarget(target)}, " +
+                            $"scope={_viewModel.SavedSelectionScope}, " +
+                            $"selectionRestored={!ReferenceEquals(current, target)}");
+        }
+
+        /// <summary>
+        /// Issue #189: после снятия фильтра доводит ВЫДЕЛЕННУЮ строку до видимой области
+        /// и возвращает ей клавиатурный фокус, не восстанавливая прежний offset/якорь.
+        /// Один синхронный проход: если контейнер строки ещё не материализован
+        /// виртуализацией, используется штатный поиск/материализация цели.
+        /// </summary>
+        private void RevealSelectedAfterFilterReset()
+        {
+            var target = (object?)_viewModel?.SelectedInfobase ?? _viewModel?.SelectedGroupNode;
+            if (target is null)
+                return;
+
+            // issue #187: строка ищется в секции, где пользователь её выделил.
+            var home = ResolveCurrentSelectionHome(target);
+
+            if (FindTargetContainer(target, home) is not { } item)
+            {
+                // Контейнер вне реализованного диапазона виртуализации — доводим строку
+                // существующим механизмом восстановления (с материализацией при необходимости).
+                if (!ScrollRestoreToTarget(target, home))
+                    return;
+                item = FindTargetContainer(target, home);
+                if (item is null)
+                    return;
+            }
+
+            ScrollSelectedIntoView(item);
+
+            // Issue #189: активная строка должна получить фокус списка. Сброс фильтра —
+            // завершающее действие (крестик, горячая клавиша, Backspace), поэтому фокус
+            // из поля поиска/тегов можно безопасно перевести на строку.
+            item.Focus();
+            System.Windows.Input.Keyboard.Focus(item);
         }
 
         /// <summary>
@@ -310,6 +461,15 @@ namespace Workspace1C
             if (treeScroll.HorizontalOffset != 0)
                 treeScroll.ScrollToHorizontalOffset(0);
 
+            // Issue #130: вертикальная прокрутка меняет набор реализованных строк, а высота
+            // линий теперь равна низу последней реализованной строки. Пересчитываем после
+            // раскладки (Loaded), когда контейнеры новой области уже созданы.
+            if (e.VerticalChange != 0 || e.ExtentHeightChange != 0)
+            {
+                Dispatcher.BeginInvoke(new Action(RefreshGridLinesOverlay),
+                    System.Windows.Threading.DispatcherPriority.Loaded);
+            }
+
             // Вертикальная полоса вынесена отдельным столбцом — синхронизируем её геометрию.
             SyncVerticalScrollBar(treeScroll);
 
@@ -318,8 +478,12 @@ namespace Workspace1C
             // выполненный по прежней строке, может не дотягивать до реальной ширины (issue #309).
             // Пересчитываем замер только когда полоса реально есть (минимум больше вьюпорта)
             // и верхняя строка сменилась — при помещающихся колонках замер не нужен вовсе.
+            // Во время перестроения дерева (смена вкладки) замер пропускаем: строки ещё не
+            // материализованы, и финальный проход TreeMinWidthFinalizeStep перемерит их по
+            // стабильному кадру (issue #21) — дорогой Measure(Infinity) здесь был бы впустую.
             if (e.ExtentWidthChange != 0
-                && _treeMinWidthTotal > (DbListScroll?.ViewportWidth ?? 0))
+                && _treeMinWidthTotal > (DbListScroll?.ViewportWidth ?? 0)
+                && !_treeMinWidthDeferred)
             {
                 var top = GetTopVisibleRowData();
                 if (!ReferenceEquals(top, _treeMinWidthAnchorData))
@@ -347,7 +511,11 @@ namespace Workspace1C
             {
                 var scrollable = Math.Max(0, treeScroll.ScrollableHeight);
                 var visible = scrollable > 0.5 && treeScroll.ViewportHeight > 0.5;
-                var wantedVisibility = visible ? Visibility.Visible : Visibility.Collapsed;
+                // Hidden, а не Collapsed (issue #21, 1.0.0.62): место под полосу резервируется
+                // всегда, поэтому ширина вьюпорта списка не прыгает на ширину полосы при
+                // переключении вкладок с разным числом строк («Недавние» ↔ «Все») — именно
+                // этот скачок давал мигающую горизонтальную полосу.
+                var wantedVisibility = visible ? Visibility.Visible : Visibility.Hidden;
                 if (ListVerticalBar.Visibility != wantedVisibility)
                     ListVerticalBar.Visibility = wantedVisibility;
 

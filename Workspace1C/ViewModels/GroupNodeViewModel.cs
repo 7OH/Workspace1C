@@ -6,6 +6,7 @@ using Workspace1C.Collections;
 using Workspace1C.Converters;
 using Workspace1C.Localization;
 using Workspace1C.Models;
+using Workspace1C.Services;
 
 namespace Workspace1C.ViewModels;
 
@@ -22,6 +23,10 @@ public class GroupNodeViewModel : ViewModelBase
     private string? _fullPathCache;
     private bool? _containsInfobasesCache;
     private bool _suppressNotifications;
+    // Видимость корня в дереве (issue #21, Этап F): стабильный набор корней держит
+    // плоский узел и все группы в GroupNodes всегда, а переключение вкладки меняет
+    // только этот флаг — контейнеры корней не пересоздаются (нет Reset GroupNodes).
+    private bool _isVisible = true;
     // Делегаты-обработчики коллекций: поля, чтобы метод Detach() мог отписаться
     // (issue #21, эксперимент A 1.0.0.34) — иначе анонимные лямбды не отписываемы.
     private readonly NotifyCollectionChangedEventHandler _onInfobasesChanged;
@@ -110,9 +115,17 @@ public class GroupNodeViewModel : ViewModelBase
             ? (!string.IsNullOrWhiteSpace(group.IconColor) ? group.IconColor : "#FFFFFF")
             : (defaultIconColor ?? "#FFFFFF");
         _icon = group?.Icon ?? defaultIcon ?? string.Empty;
-        HeaderBrush = GroupColorConverter.GetBrush(_color);
-        HeaderTextBrush = GroupTextColorConverter.GetBrush(_color);
+        // Аудит UI P1-2 / issue #145: строка группы больше не заливается насыщенным
+        // цветом — фон/текст/полоса вычисляются в ThemeManager из цвета группы, темы
+        // и настраиваемой доли цвета (по умолчанию 30/45 %), полоса — исходным цветом,
+        // текст — по WCAG ≥ 4.5:1. Цвет иконки не адаптируется и остаётся исходным.
         IconBrush = GroupColorConverter.GetBrush(_iconColor);
+        // Смена темы перекрашивает уже построенные строки сразу, без перезапуска:
+        // узел уведомляет привязки о новых кистях (отписка — в Detach).
+        Themes.ThemeManager.ThemeChanged += OnThemeChangedBrushes;
+        // Изменение долей цвета папки в настройках (issue #145) пересчитывает кисти
+        // уже построенных строк без перезапуска (отписка — в Detach).
+        Themes.ThemeManager.GroupRowTintChanged += OnThemeChangedBrushes;
         // Обработчики вынесены в поля-делегаты — Detach() (эксперимент A, 1.0.0.34)
         // должен иметь возможность отписаться при удалении узла из дерева.
         _onInfobasesChanged = (_, _) =>
@@ -143,6 +156,11 @@ public class GroupNodeViewModel : ViewModelBase
             return;
         _detached = true;
         Interlocked.Increment(ref s_totalDetachCount);
+        // Аудит UI P1-2: узел больше не нужен дереву — снимаем подписку на смену
+        // темы и на изменение долей цвета, иначе статические узлы удерживали бы
+        // отрисованные строки.
+        Themes.ThemeManager.ThemeChanged -= OnThemeChangedBrushes;
+        Themes.ThemeManager.GroupRowTintChanged -= OnThemeChangedBrushes;
         // Поддерево узла не переиспользуется (дерево строгое, без общих поддеревьев) —
         // отписываем и дочерние узлы, чтобы коллекции не удерживали ни одного
         // обработчика узлов, ставших мусором после удаления корня.
@@ -195,11 +213,36 @@ public class GroupNodeViewModel : ViewModelBase
         return scheme.PaletteValue(dark, "FolderColor");
     }
 
-    /// <summary>Кэшированная кисть фона заголовка группы (Freeze).</summary>
-    public Brush HeaderBrush { get; }
+    /// <summary>
+    /// Пастельный фон строки группы (аудит UI P1-2, issue #145): цвет группы,
+    /// смешанный с ContentBackground темы в настраиваемой доле «Доля цвета папки»
+    /// (по умолчанию 30 %). Сплошная насыщенная заливка не используется — красная
+    /// строка группы не конкурирует с семантическим «ошибка/опасность», зелёная —
+    /// с акцентом темы.
+    /// </summary>
+    public Brush HeaderBrush => Themes.ThemeManager.GetGroupRowBackgroundBrush(_color);
 
-    /// <summary>Кэшированная кисть текста заголовка (контраст к фону).</summary>
-    public Brush HeaderTextBrush { get; }
+    /// <summary>Фон строки группы при наведении: та же пастель с долей из настройки
+    /// «Доля цвета папки при наведении» (по умолчанию 45 %) — hover заметен, но не
+    /// превращается в сплошную заливку.</summary>
+    public Brush HeaderHoverBrush => Themes.ThemeManager.GetGroupRowHoverBrush(_color);
+
+    /// <summary>Текст строки группы: TextPrimary темы или WCAG-контраст ≥ 4.5:1
+    /// к фактическому пастельному фону.</summary>
+    public Brush HeaderTextBrush => Themes.ThemeManager.GetGroupRowTextBrush(_color);
+
+    /// <summary>Кисть вертикальной полосы-идентификатора (3 px): исходный цвет
+    /// группы без смешения — сохраняет узнаваемость выбранного цвета.</summary>
+    public Brush HeaderStripeBrush => Themes.ThemeManager.GetGroupRowStripeBrush(_color);
+
+    /// <summary>Уведомляет привязки о пересчёте кистей строки при смене темы.</summary>
+    private void OnThemeChangedBrushes(object? sender, System.EventArgs e)
+    {
+        OnPropertyChanged(nameof(HeaderBrush));
+        OnPropertyChanged(nameof(HeaderHoverBrush));
+        OnPropertyChanged(nameof(HeaderTextBrush));
+        OnPropertyChanged(nameof(HeaderStripeBrush));
+    }
 
     /// <summary>Кэшированная кисть иконки группы (может отличаться от цвета фона).</summary>
     public Brush IconBrush { get; }
@@ -225,6 +268,24 @@ public class GroupNodeViewModel : ViewModelBase
     public string? Marker => _marker;
 
     /// <summary>
+    /// Видимость узла в дереве (issue #21, Этап F): скрытые корни остаются в
+    /// <c>GroupNodes</c>, но не отображаются (TreeViewItem.Visibility привязан к этому
+    /// свойству). Стабильный набор корней — переключение вкладки меняет только видимость,
+    /// а не состав коллекции, поэтому контейнеры корней не пересоздаются (нет Reset).
+    /// </summary>
+    public bool IsVisible
+    {
+        get => _isVisible;
+        set
+        {
+            if (_isVisible == value)
+                return;
+            _isVisible = value;
+            OnPropertyChanged();
+        }
+    }
+
+    /// <summary>
     /// Стабильный ключ узла для сохранения состояния развёрнутости (не зависит от языка).
     /// Для реальных групп — полный путь; для специальных узлов — внутренний маркер.
     /// </summary>
@@ -234,7 +295,8 @@ public class GroupNodeViewModel : ViewModelBase
     private static string MarkerToKey(string marker) => marker switch
     {
         PinnedMarker => "Main.Pinned",
-        AllBasesMarker => "Main.FlatAllBases",
+        // Issue #133: корень «Все» подписывается именем раздела, а не «Все базы».
+        AllBasesMarker => TreeRootHeaderResolver.AllKey,
         NoGroupMarker => "Group.NoGroup",
         _ => marker
     };
@@ -617,8 +679,12 @@ public class GroupNodeViewModel : ViewModelBase
     public static GroupNodeViewModel? FindInfobaseHomeNode(
         IEnumerable<GroupNodeViewModel> roots, Infobase infobase)
     {
+        // Скрытые корни (issue #21, Этап F) остаются в GroupNodes, но не отображаются:
+        // reveal обязан искать цель только среди видимых узлов.
         foreach (var root in roots)
         {
+            if (!root.IsVisible)
+                continue;
             var found = FindInNode(root, infobase);
             if (found is not null)
                 return found;

@@ -9,12 +9,11 @@
         xmlns:loc="clr-namespace:Workspace1C.Localization"
         mc:Ignorable="d"
         Icon="{StaticResource AppIcon}"
-        Width="760"
-        MinHeight="680" MinWidth="680"
-        Height="780"
+        Width="900"
+        MinHeight="640" MinWidth="760"
+        Height="660"
         WindowStartupLocation="CenterOwner"
         ResizeMode="CanResizeWithGrip"
-        FontFamily="Segoe UI"
         FontSize="13"
         ShowInTaskbar="False"
         Background="{DynamicResource ContentBackgroundBrush}">
@@ -26,14 +25,15 @@
             <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}"/>
         </Style>
 
-        <!-- Раскраска шапки таблицы «Произвольные поля» (issue #6): акцентный фон и тёмный
-             жирный текст (как у акцентных кнопок). Штатный заголовок в теме окрашен
-             CardBackgroundBrush — тем же цветом, что и строки, поэтому визуально сливается.
-             Шаблон заменяем целиком, чтобы hover не перекрашивал шапку в ItemHoverBrush
-             (иначе тёмный текст стал бы нечитаемым в обеих темах). -->
+        <!-- Раскраска шапки таблицы «Произвольные поля» (issue #6): акцентный фон и
+             контрастный акценту жирный текст (TextOnAccentBrush, как у акцентных кнопок;
+             аудит UI P0-1 — ButtonTextBrush на синем акценте давал лишь 4.05:1).
+             Штатный заголовок в теме окрашен CardBackgroundBrush — тем же цветом, что
+             и строки, поэтому визуально сливается. Шаблон заменяем целиком, чтобы hover
+             не перекрашивал шапку в ItemHoverBrush (иначе текст стал бы нечитаемым). -->
         <Style x:Key="AdditionalFieldsColumnHeader" TargetType="DataGridColumnHeader">
             <Setter Property="Background" Value="{DynamicResource AccentBrush}"/>
-            <Setter Property="Foreground" Value="{DynamicResource ButtonTextBrush}"/>
+            <Setter Property="Foreground" Value="{DynamicResource TextOnAccentBrush}"/>
             <Setter Property="FontWeight" Value="Bold"/>
             <Setter Property="FontSize" Value="12"/>
             <Setter Property="BorderBrush" Value="{DynamicResource AccentHoverBrush}"/>
@@ -61,6 +61,84 @@
                             </Trigger>
                             <Trigger Property="IsPressed" Value="True">
                                 <Setter Property="Background" Value="{DynamicResource AccentPressedBrush}"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- Горизонтальные под-вкладки внутри вкладки (issue #93): по образцу
+             SettingsSubTabControl/SettingsSubTabItem окна настроек. -->
+        <Style x:Key="ConnSubTabControl" TargetType="TabControl">
+            <Setter Property="Background" Value="Transparent"/>
+            <Setter Property="BorderThickness" Value="0"/>
+            <Setter Property="TabStripPlacement" Value="Top"/>
+            <Setter Property="Padding" Value="0"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="TabControl">
+                        <Grid>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="*"/>
+                            </Grid.RowDefinitions>
+                            <Border Grid.Row="0"
+                                    BorderBrush="{DynamicResource BorderBrushColor}"
+                                    BorderThickness="0,0,0,1"
+                                    Margin="0,0,0,10">
+                                <UniformGrid Rows="1" IsItemsHost="True"/>
+                            </Border>
+                            <ContentPresenter Grid.Row="1"
+                                              ContentSource="SelectedContent"
+                                              Margin="{TemplateBinding Padding}"/>
+                        </Grid>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="ConnSubTabItem" TargetType="TabItem">
+            <Setter Property="FontSize" Value="12"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Padding" Value="10,8"/>
+            <Setter Property="Margin" Value="0"/>
+            <Setter Property="HorizontalContentAlignment" Value="Center"/>
+            <Setter Property="Foreground" Value="{DynamicResource TextSecondaryBrush}"/>
+            <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="TabItem">
+                        <Border x:Name="Bd"
+                                Background="Transparent"
+                                BorderBrush="Transparent"
+                                BorderThickness="0,0,0,3"
+                                Margin="0,0,0,-1"
+                                SnapsToDevicePixels="True"
+                                Padding="{TemplateBinding Padding}">
+                            <ContentPresenter ContentSource="Header"
+                                              HorizontalAlignment="Center"
+                                              VerticalAlignment="Center"
+                                              RecognizesAccessKey="True"
+                                              TextElement.Foreground="{TemplateBinding Foreground}"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <MultiTrigger>
+                                <MultiTrigger.Conditions>
+                                    <Condition Property="IsMouseOver" Value="True"/>
+                                    <Condition Property="IsSelected" Value="False"/>
+                                </MultiTrigger.Conditions>
+                                <Setter TargetName="Bd" Property="Background" Value="{DynamicResource ItemHoverBrush}"/>
+                                <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}"/>
+                            </MultiTrigger>
+                            <Trigger Property="IsSelected" Value="True">
+                                <Setter TargetName="Bd" Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
+                                <Setter TargetName="Bd" Property="Background" Value="Transparent"/>
+                                <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}"/>
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter Property="Foreground" Value="{DynamicResource TextSecondaryBrush}"/>
                             </Trigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>
@@ -160,7 +238,7 @@
                         <Border x:Name="Bd"
                                 Background="Transparent"
                                 BorderBrush="Transparent"
-                                BorderThickness="0,0,3,0"
+                                BorderThickness="3,0,0,0"
                                 CornerRadius="8"
                                 Width="{TemplateBinding Width}"
                                 MinHeight="40"
@@ -182,9 +260,12 @@
                                 <Setter TargetName="Bd" Property="Background" Value="{DynamicResource ItemHoverBrush}"/>
                             </MultiTrigger>
                             <Trigger Property="IsSelected" Value="True">
+                                <!-- Аудит UI P1-1: выбранная вертикальная вкладка — фон из
+                                     акцента темы (14 % акцента к фону содержимого), полоса
+                                     3 px слева и WCAG-контрастный текст (≥ 4.5:1). -->
                                 <Setter TargetName="Bd" Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
-                                <Setter TargetName="Bd" Property="Background" Value="{DynamicResource TreeSelectedBrush}"/>
-                                <Setter Property="Foreground" Value="{DynamicResource ButtonTextBrush}"/>
+                                <Setter TargetName="Bd" Property="Background" Value="{DynamicResource NavSelectedBrush}"/>
+                                <Setter Property="Foreground" Value="{DynamicResource NavSelectedTextBrush}"/>
                             </Trigger>
                             <Trigger Property="IsEnabled" Value="False">
                                 <Setter Property="Foreground" Value="{DynamicResource TextSecondaryBrush}"/>
@@ -197,7 +278,10 @@
 
     </Window.Resources>
 
-    <Grid>
+    <!-- Issue #107: непрозрачный фон корневой сетки — иначе сквозь полупрозрачную
+         «стеклянную» подложку окна в тёмной теме по краям и снизу просвечивает
+         светлый системный backdrop (acrylic/mica светлой темы Windows). -->
+    <Grid Background="{DynamicResource ContentBackgroundBrush}">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="*"/>
@@ -212,13 +296,14 @@
                 <Border Width="40" Height="40" CornerRadius="10" Margin="0,0,12,0"
                         Background="{DynamicResource AccentBrush}" VerticalAlignment="Center">
                     <materialDesign:PackIcon Kind="Database" Width="22" Height="22"
-                                             Foreground="White" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                             Foreground="{DynamicResource TextOnAccentBrush}" HorizontalAlignment="Center" VerticalAlignment="Center"/>
                 </Border>
                 <StackPanel VerticalAlignment="Center">
                     <TextBlock Text="{loc:Loc Connection.HeaderTitle}" FontSize="18" FontWeight="SemiBold"
-                               Foreground="{DynamicResource TextPrimaryBrush}"/>
+                               Foreground="{DynamicResource TextPrimaryBrush}" TextWrapping="Wrap"/>
                     <TextBlock Text="{loc:Loc Connection.HeaderSubtitle}"
-                               FontSize="12" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,2,0,0"/>
+                               FontSize="12" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,2,0,0"
+                               TextWrapping="Wrap"/>
                 </StackPanel>
             </StackPanel>
         </Border>
@@ -244,8 +329,11 @@
                         </StackPanel>
                     </GroupBox.Header>
                     <Grid>
+                        <!-- Колонка подписей Auto с минимумом 120 (issue #55): чекбоксы
+                             «Размер вручную» и «Приватная база» стоят в ней и при узком
+                             окне обрезались — текст должен влиять на ширину колонки. -->
                         <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="120"/>
+                            <ColumnDefinition Width="Auto" MinWidth="120"/>
                             <ColumnDefinition Width="*"/>
                         </Grid.ColumnDefinitions>
                         <Grid.RowDefinitions>
@@ -276,8 +364,11 @@
                         <!-- Ручной размер базы (issue #243): позволяет хранить размер клиент-серверных
                              баз, полученный запросом в СУБД, не держа его в комментариях. -->
                         <CheckBox Grid.Row="3" Grid.Column="0" VerticalAlignment="Center" Margin="0,3"
-                                  Content="{loc:Loc Connection.ManualSizeLabel}"
-                                  IsChecked="{Binding IsManualSizeSet}"/>
+                                  IsChecked="{Binding IsManualSizeSet}">
+                            <!-- Метка с переносом (issue #55): в колонке подписей WPF-чекбокс
+                                 обрезал текст при узком окне. -->
+                            <TextBlock Text="{loc:Loc Connection.ManualSizeLabel}" TextWrapping="Wrap"/>
+                        </CheckBox>
                         <TextBox Grid.Row="3" Grid.Column="1" Margin="0,3" Padding="6,4"
                                  Text="{Binding ManualSizeText, UpdateSourceTrigger=PropertyChanged}"
                                  IsEnabled="{Binding IsManualSizeSet}"
@@ -286,9 +377,10 @@
                              не разблокирован паролем. При включении без пароля профиля окно
                              предложит задать пароль (обработчик OnSave_Click). -->
                         <CheckBox Grid.Row="4" Grid.Column="0" VerticalAlignment="Center" Margin="0,3"
-                                  Content="{loc:Loc Connection.PrivateBase}"
                                   IsChecked="{Binding IsPrivate}"
-                                  ToolTip="{loc:Loc Connection.PrivateBaseTooltip}"/>
+                                  ToolTip="{loc:Loc Connection.PrivateBaseTooltip}">
+                            <TextBlock Text="{loc:Loc Connection.PrivateBase}" TextWrapping="Wrap"/>
+                        </CheckBox>
                     </Grid>
                 </GroupBox>
 
@@ -310,7 +402,8 @@
                             </ItemsControl.ItemsPanel>
                             <ItemsControl.ItemTemplate>
                                 <DataTemplate>
-                                    <Border Background="{DynamicResource ItemHoverBrush}" CornerRadius="10" Padding="8,3" Margin="0,0,6,4">
+                                    <!-- Единый радиус плашки-настройки 8 по шкале 3.1 (аудит UI, п. 3.5). -->
+                                    <Border Background="{DynamicResource ItemHoverBrush}" CornerRadius="8" Padding="8,3" Margin="0,0,6,4">
                                         <StackPanel Orientation="Horizontal">
                                             <TextBlock Text="{Binding}" VerticalAlignment="Center" Margin="0,0,4,0"/>
                                             <Button Content="×" Tag="{Binding}" Click="OnRemoveTag_Click" Style="{DynamicResource IconButton}"
@@ -355,7 +448,7 @@
                     </GroupBox.Header>
                     <Grid>
                         <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="120"/>
+                            <ColumnDefinition Width="Auto" MinWidth="120"/>
                             <ColumnDefinition Width="*"/>
                         </Grid.ColumnDefinitions>
                         <Grid.RowDefinitions>
@@ -508,7 +601,7 @@
                     <StackPanel>
                         <Grid>
                             <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="120"/>
+                                <ColumnDefinition Width="Auto" MinWidth="120"/>
                                 <ColumnDefinition Width="*"/>
                                 <ColumnDefinition Width="Auto"/>
                             </Grid.ColumnDefinitions>
@@ -528,6 +621,7 @@
                                       Text="{Binding RepositoryServer, UpdateSourceTrigger=PropertyChanged}"
                                       ToolTip="{loc:Loc Connection.RepositoryServerTooltip}"/>
                             <Button Grid.Row="0" Grid.Column="2" Margin="6,3,0,3" Height="30" Padding="8,0"
+                                    Style="{DynamicResource SecondaryButton}"
                                     Click="OnPasteRepositorySplit_Click" Cursor="Hand"
                                     ToolTip="{loc:Loc Connection.RepositoryPasteTooltip}">
                                 <StackPanel Orientation="Horizontal">
@@ -598,7 +692,7 @@
                         </GroupBox.Header>
                         <Grid>
                             <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="120"/>
+                                <ColumnDefinition Width="Auto" MinWidth="120"/>
                                 <ColumnDefinition Width="*"/>
                             </Grid.ColumnDefinitions>
                             <Grid.RowDefinitions>
@@ -717,7 +811,7 @@
                                   Margin="4,0,0,8" ToolTip="{loc:Loc Connection.ConfiguratorUseEnterpriseAuthHint}"/>
                         <Grid>
                             <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="120"/>
+                                <ColumnDefinition Width="Auto" MinWidth="120"/>
                                 <ColumnDefinition Width="*"/>
                             </Grid.ColumnDefinitions>
                             <Grid.RowDefinitions>
@@ -828,7 +922,7 @@
                 </ScrollViewer>
             </TabItem>
 
-            <!-- Запуск -->
+            <!-- Запуск (issue #93): две под-вкладки — «Режим запуска клиента» и «События» -->
             <TabItem Style="{StaticResource ConnTabItem}">
                 <TabItem.Header>
                     <StackPanel Orientation="Horizontal">
@@ -836,178 +930,201 @@
                         <TextBlock Text="{loc:Loc Connection.Tab.Launch}" VerticalAlignment="Center"/>
                     </StackPanel>
                 </TabItem.Header>
-                <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Padding="0,0,4,0">
-                <GroupBox Margin="4,6,4,4" VerticalAlignment="Top">
-                    <GroupBox.Header>
-                        <StackPanel Orientation="Horizontal">
-                            <materialDesign:PackIcon Kind="ApplicationOutline" Width="16" Height="16" Margin="0,0,8,0" VerticalAlignment="Center" Foreground="{DynamicResource AccentBrush}"/>
-                            <TextBlock Text="{loc:Loc Connection.GroupLaunchMode}" FontWeight="SemiBold" VerticalAlignment="Center"/>
-                        </StackPanel>
-                    </GroupBox.Header>
-                    <StackPanel>
-                    <TextBlock Text="{loc:Loc Connection.DblClickActionLabel}" FontWeight="SemiBold" FontSize="12" Margin="0,0,0,4"/>
-                    <ComboBox x:Name="DoubleClickActionCombo" Width="220" HorizontalAlignment="Left" Margin="0,0,0,4"
-                              SelectionChanged="OnDoubleClickActionCombo_SelectionChanged"/>
+                <TabControl Margin="4,6,4,0" Style="{StaticResource ConnSubTabControl}">
 
-                    <TextBlock Text="{loc:Loc Connection.ExternalProcessingLabel}" FontWeight="SemiBold" FontSize="12" Margin="0,8,0,4"/>
-                    <Grid Margin="0,0,0,4">
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="*"/>
-                            <ColumnDefinition Width="Auto"/>
-                        </Grid.ColumnDefinitions>
-                        <TextBox x:Name="ExternalProcessingPathBox" Grid.Column="0"
-                                 Text="{Binding ExternalProcessingPath, UpdateSourceTrigger=PropertyChanged}"
-                                 Padding="8,6" VerticalContentAlignment="Center"/>
-                        <Button Grid.Column="1" Margin="6,0,0,0" Padding="8,3" Style="{DynamicResource SecondaryButton}"
-                                Click="OnBrowseExternalProcessing_Click">
-                            <StackPanel Orientation="Horizontal">
-                                <materialDesign:PackIcon Kind="FolderOpen" Width="16" Height="16" Margin="0,0,6,0" VerticalAlignment="Center"/>
-                                <TextBlock Text="{loc:Loc Common.Browse}"/>
-                            </StackPanel>
-                        </Button>
-                    </Grid>
-                    <TextBlock Text="{loc:Loc Connection.ExternalProcessingDataLabel}" FontWeight="SemiBold" FontSize="12" Margin="0,4,0,4"/>
-                    <TextBox Text="{Binding ExternalProcessingData, UpdateSourceTrigger=PropertyChanged}"
-                             Padding="8,6" VerticalContentAlignment="Center" Margin="0,0,0,4"/>
-
-                    <TextBlock Text="{loc:Loc Launch.PreCommand}" FontWeight="SemiBold" FontSize="12" Margin="0,8,0,4"/>
-                    <TextBox Text="{Binding PreLaunchCommand, UpdateSourceTrigger=PropertyChanged}"
-                             Padding="8,6" VerticalContentAlignment="Center" Margin="0,0,0,4">
-                        <TextBox.ToolTip>
-                            <TextBlock Text="{loc:Loc Launch.PreCommandTooltip}" TextWrapping="Wrap" MaxWidth="380"/>
-                        </TextBox.ToolTip>
-                    </TextBox>
-                    <TextBlock Text="{loc:Loc Launch.PostCommand}" FontWeight="SemiBold" FontSize="12" Margin="0,4,0,4"/>
-                    <TextBox Text="{Binding PostLaunchCommand, UpdateSourceTrigger=PropertyChanged}"
-                             Padding="8,6" VerticalContentAlignment="Center" Margin="0,0,0,4">
-                        <TextBox.ToolTip>
-                            <TextBlock Text="{loc:Loc Launch.PostCommandTooltip}" TextWrapping="Wrap" MaxWidth="380"/>
-                        </TextBox.ToolTip>
-                    </TextBox>
-                    <Border Margin="0,0,0,4" Padding="8,6" CornerRadius="6"
-                            BorderThickness="1.5" Cursor="Hand"
-                            Background="{DynamicResource CardBackgroundBrush}">
-                        <Border.Style>
-                            <Style TargetType="Border">
-                                <Setter Property="BorderBrush" Value="{DynamicResource BorderBrushColor}"/>
-                                <Style.Triggers>
-                                    <DataTrigger Binding="{Binding IsAutoMode}" Value="True">
-                                        <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
-                                        <Setter Property="Background" Value="{DynamicResource ItemHoverBrush}"/>
-                                    </DataTrigger>
-                                </Style.Triggers>
-                            </Style>
-                        </Border.Style>
-                        <RadioButton GroupName="LaunchMode" Cursor="Hand"
-                                     IsChecked="{Binding IsAutoMode, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}">
+                    <!-- Под-вкладка «Режим запуска клиента»: выбор режима запуска -->
+                    <TabItem Style="{StaticResource ConnSubTabItem}" Header="{loc:Loc Connection.LaunchSubtab.Mode}">
+                        <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Padding="0,0,4,0">
+                        <GroupBox Margin="0,0,0,4" VerticalAlignment="Top">
+                            <GroupBox.Header>
+                                <StackPanel Orientation="Horizontal">
+                                    <materialDesign:PackIcon Kind="ApplicationOutline" Width="16" Height="16" Margin="0,0,8,0" VerticalAlignment="Center" Foreground="{DynamicResource AccentBrush}"/>
+                                    <TextBlock Text="{loc:Loc Connection.GroupLaunchMode}" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                                </StackPanel>
+                            </GroupBox.Header>
                             <StackPanel>
-                                <TextBlock Text="{loc:Loc Connection.LaunchAuto}" FontWeight="SemiBold" FontSize="12"/>
-                                <TextBlock Text="{loc:Loc Connection.LaunchAutoHint}" FontSize="11" TextWrapping="Wrap" Opacity="0.75" Margin="0,2,0,0"/>
-                            </StackPanel>
-                        </RadioButton>
-                    </Border>
+                            <Border Margin="0,0,0,4" Padding="8,6" CornerRadius="6"
+                                    BorderThickness="1.5" Cursor="Hand"
+                                    Background="{DynamicResource CardBackgroundBrush}">
+                                <Border.Style>
+                                    <Style TargetType="Border">
+                                        <Setter Property="BorderBrush" Value="{DynamicResource BorderBrushColor}"/>
+                                        <Style.Triggers>
+                                            <DataTrigger Binding="{Binding IsAutoMode}" Value="True">
+                                                <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
+                                                <Setter Property="Background" Value="{DynamicResource ItemHoverBrush}"/>
+                                            </DataTrigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </Border.Style>
+                                <RadioButton GroupName="LaunchMode" Cursor="Hand"
+                                             IsChecked="{Binding IsAutoMode, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}">
+                                    <StackPanel>
+                                        <TextBlock Text="{loc:Loc Connection.LaunchAuto}" FontWeight="SemiBold" FontSize="12"/>
+                                        <TextBlock Text="{loc:Loc Connection.LaunchAutoHint}" FontSize="11" TextWrapping="Wrap" Opacity="0.75" Margin="0,2,0,0"/>
+                                    </StackPanel>
+                                </RadioButton>
+                            </Border>
 
-                    <Border Margin="0,0,0,4" Padding="8,6" CornerRadius="6"
-                            BorderThickness="1.5" Cursor="Hand"
-                            Background="{DynamicResource CardBackgroundBrush}">
-                        <Border.Style>
-                            <Style TargetType="Border">
-                                <Setter Property="BorderBrush" Value="{DynamicResource BorderBrushColor}"/>
-                                <Style.Triggers>
-                                    <DataTrigger Binding="{Binding IsThinClient}" Value="True">
-                                        <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
-                                        <Setter Property="Background" Value="{DynamicResource ItemHoverBrush}"/>
-                                    </DataTrigger>
-                                </Style.Triggers>
-                            </Style>
-                        </Border.Style>
-                        <RadioButton GroupName="LaunchMode" Cursor="Hand"
-                                     IsChecked="{Binding IsThinClient, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}">
+                            <Border Margin="0,0,0,4" Padding="8,6" CornerRadius="6"
+                                    BorderThickness="1.5" Cursor="Hand"
+                                    Background="{DynamicResource CardBackgroundBrush}">
+                                <Border.Style>
+                                    <Style TargetType="Border">
+                                        <Setter Property="BorderBrush" Value="{DynamicResource BorderBrushColor}"/>
+                                        <Style.Triggers>
+                                            <DataTrigger Binding="{Binding IsThinClient}" Value="True">
+                                                <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
+                                                <Setter Property="Background" Value="{DynamicResource ItemHoverBrush}"/>
+                                            </DataTrigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </Border.Style>
+                                <RadioButton GroupName="LaunchMode" Cursor="Hand"
+                                             IsChecked="{Binding IsThinClient, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}">
+                                    <StackPanel>
+                                        <TextBlock Text="{loc:Loc Connection.LaunchThin}" FontWeight="SemiBold" FontSize="12"/>
+                                        <TextBlock Text="{loc:Loc Connection.LaunchThinHint}" FontSize="11" TextWrapping="Wrap" Opacity="0.75" Margin="0,2,0,0"/>
+                                    </StackPanel>
+                                </RadioButton>
+                            </Border>
+
+                            <Border Margin="0,0,0,4" Padding="8,6" CornerRadius="6"
+                                    BorderThickness="1.5" Cursor="Hand"
+                                    Background="{DynamicResource CardBackgroundBrush}">
+                                <Border.Style>
+                                    <Style TargetType="Border">
+                                        <Setter Property="BorderBrush" Value="{DynamicResource BorderBrushColor}"/>
+                                        <Style.Triggers>
+                                            <DataTrigger Binding="{Binding IsThickClient}" Value="True">
+                                                <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
+                                                <Setter Property="Background" Value="{DynamicResource ItemHoverBrush}"/>
+                                            </DataTrigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </Border.Style>
+                                <RadioButton GroupName="LaunchMode" Cursor="Hand"
+                                             IsChecked="{Binding IsThickClient, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}">
+                                    <StackPanel>
+                                        <TextBlock Text="{loc:Loc Connection.LaunchThickManaged}" FontWeight="SemiBold" FontSize="12"/>
+                                        <TextBlock Text="{loc:Loc Connection.LaunchThickManagedHint}" FontSize="11" TextWrapping="Wrap" Opacity="0.75" Margin="0,2,0,0"/>
+                                    </StackPanel>
+                                </RadioButton>
+                            </Border>
+
+                            <Border Margin="0,0,0,4" Padding="8,6" CornerRadius="6"
+                                    BorderThickness="1.5" Cursor="Hand"
+                                    Background="{DynamicResource CardBackgroundBrush}">
+                                <Border.Style>
+                                    <Style TargetType="Border">
+                                        <Setter Property="BorderBrush" Value="{DynamicResource BorderBrushColor}"/>
+                                        <Style.Triggers>
+                                            <DataTrigger Binding="{Binding IsThickOrdinaryClient}" Value="True">
+                                                <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
+                                                <Setter Property="Background" Value="{DynamicResource ItemHoverBrush}"/>
+                                            </DataTrigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </Border.Style>
+                                <RadioButton GroupName="LaunchMode" Cursor="Hand"
+                                             IsChecked="{Binding IsThickOrdinaryClient, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}">
+                                    <StackPanel>
+                                        <TextBlock Text="{loc:Loc Connection.LaunchThickOrdinary}" FontWeight="SemiBold" FontSize="12"/>
+                                        <TextBlock Text="{loc:Loc Connection.LaunchThickOrdinaryHint}" FontSize="11" TextWrapping="Wrap" Opacity="0.75" Margin="0,2,0,0"/>
+                                    </StackPanel>
+                                </RadioButton>
+                            </Border>
+
+                            <Border Margin="0,0,0,4" Padding="8,6" CornerRadius="6"
+                                    BorderThickness="1.5" Cursor="Hand"
+                                    Background="{DynamicResource CardBackgroundBrush}"
+                                    IsEnabled="{Binding IsWebClientAllowed}">
+                                <Border.Style>
+                                    <Style TargetType="Border">
+                                        <Setter Property="BorderBrush" Value="{DynamicResource BorderBrushColor}"/>
+                                        <Style.Triggers>
+                                            <DataTrigger Binding="{Binding IsWebClient}" Value="True">
+                                                <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
+                                                <Setter Property="Background" Value="{DynamicResource ItemHoverBrush}"/>
+                                            </DataTrigger>
+                                            <Trigger Property="IsEnabled" Value="False">
+                                                <Setter Property="Opacity" Value="0.45"/>
+                                            </Trigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </Border.Style>
+                                <RadioButton GroupName="LaunchMode" Cursor="Hand"
+                                             IsEnabled="{Binding IsWebClientAllowed}"
+                                             IsChecked="{Binding IsWebClient, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}">
+                                    <StackPanel>
+                                        <TextBlock Text="{loc:Loc Connection.LaunchWeb}" FontWeight="SemiBold" FontSize="12"/>
+                                        <TextBlock Text="{loc:Loc Connection.LaunchWebHint}" FontSize="11" TextWrapping="Wrap" Opacity="0.75" Margin="0,2,0,0"/>
+                                    </StackPanel>
+                                </RadioButton>
+                            </Border>
+
+                            <TextBlock Text="{Binding LaunchModeHint}" FontSize="11" Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap" Margin="2,6,0,0"/>
+                            </StackPanel>
+                        </GroupBox>
+                        </ScrollViewer>
+                    </TabItem>
+
+                    <!-- Под-вкладка «События»: двойной щелчок, внешняя обработка,
+                         команды до/после запуска -->
+                    <TabItem Style="{StaticResource ConnSubTabItem}" Header="{loc:Loc Connection.LaunchSubtab.Events}">
+                        <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Padding="0,0,4,0">
+                        <GroupBox Margin="0,0,0,4" VerticalAlignment="Top">
+                            <GroupBox.Header>
+                                <StackPanel Orientation="Horizontal">
+                                    <materialDesign:PackIcon Kind="BellOutline" Width="16" Height="16" Margin="0,0,8,0" VerticalAlignment="Center" Foreground="{DynamicResource AccentBrush}"/>
+                                    <TextBlock Text="{loc:Loc Connection.LaunchSubtab.Events}" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                                </StackPanel>
+                            </GroupBox.Header>
                             <StackPanel>
-                                <TextBlock Text="{loc:Loc Connection.LaunchThin}" FontWeight="SemiBold" FontSize="12"/>
-                                <TextBlock Text="{loc:Loc Connection.LaunchThinHint}" FontSize="11" TextWrapping="Wrap" Opacity="0.75" Margin="0,2,0,0"/>
-                            </StackPanel>
-                        </RadioButton>
-                    </Border>
+                            <TextBlock Text="{loc:Loc Connection.DblClickActionLabel}" FontWeight="SemiBold" FontSize="12" Margin="0,0,0,4"/>
+                            <ComboBox x:Name="DoubleClickActionCombo" MinWidth="220" HorizontalAlignment="Left" Margin="0,0,0,4"
+                                      SelectionChanged="OnDoubleClickActionCombo_SelectionChanged"/>
 
-                    <Border Margin="0,0,0,4" Padding="8,6" CornerRadius="6"
-                            BorderThickness="1.5" Cursor="Hand"
-                            Background="{DynamicResource CardBackgroundBrush}">
-                        <Border.Style>
-                            <Style TargetType="Border">
-                                <Setter Property="BorderBrush" Value="{DynamicResource BorderBrushColor}"/>
-                                <Style.Triggers>
-                                    <DataTrigger Binding="{Binding IsThickClient}" Value="True">
-                                        <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
-                                        <Setter Property="Background" Value="{DynamicResource ItemHoverBrush}"/>
-                                    </DataTrigger>
-                                </Style.Triggers>
-                            </Style>
-                        </Border.Style>
-                        <RadioButton GroupName="LaunchMode" Cursor="Hand"
-                                     IsChecked="{Binding IsThickClient, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}">
-                            <StackPanel>
-                                <TextBlock Text="{loc:Loc Connection.LaunchThickManaged}" FontWeight="SemiBold" FontSize="12"/>
-                                <TextBlock Text="{loc:Loc Connection.LaunchThickManagedHint}" FontSize="11" TextWrapping="Wrap" Opacity="0.75" Margin="0,2,0,0"/>
-                            </StackPanel>
-                        </RadioButton>
-                    </Border>
+                            <TextBlock Text="{loc:Loc Connection.ExternalProcessingLabel}" FontWeight="SemiBold" FontSize="12" Margin="0,8,0,4"/>
+                            <Grid Margin="0,0,0,4">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <TextBox x:Name="ExternalProcessingPathBox" Grid.Column="0"
+                                         Text="{Binding ExternalProcessingPath, UpdateSourceTrigger=PropertyChanged}"
+                                         Padding="8,6" VerticalContentAlignment="Center"/>
+                                <Button Grid.Column="1" Margin="6,0,0,0" Padding="8,3" Style="{DynamicResource SecondaryButton}"
+                                        Click="OnBrowseExternalProcessing_Click">
+                                    <StackPanel Orientation="Horizontal">
+                                        <materialDesign:PackIcon Kind="FolderOpen" Width="16" Height="16" Margin="0,0,6,0" VerticalAlignment="Center"/>
+                                        <TextBlock Text="{loc:Loc Common.Browse}"/>
+                                    </StackPanel>
+                                </Button>
+                            </Grid>
+                            <TextBlock Text="{loc:Loc Connection.ExternalProcessingDataLabel}" FontWeight="SemiBold" FontSize="12" Margin="0,4,0,4"/>
+                            <TextBox Text="{Binding ExternalProcessingData, UpdateSourceTrigger=PropertyChanged}"
+                                     Padding="8,6" VerticalContentAlignment="Center" Margin="0,0,0,4"/>
 
-                    <Border Margin="0,0,0,4" Padding="8,6" CornerRadius="6"
-                            BorderThickness="1.5" Cursor="Hand"
-                            Background="{DynamicResource CardBackgroundBrush}">
-                        <Border.Style>
-                            <Style TargetType="Border">
-                                <Setter Property="BorderBrush" Value="{DynamicResource BorderBrushColor}"/>
-                                <Style.Triggers>
-                                    <DataTrigger Binding="{Binding IsThickOrdinaryClient}" Value="True">
-                                        <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
-                                        <Setter Property="Background" Value="{DynamicResource ItemHoverBrush}"/>
-                                    </DataTrigger>
-                                </Style.Triggers>
-                            </Style>
-                        </Border.Style>
-                        <RadioButton GroupName="LaunchMode" Cursor="Hand"
-                                     IsChecked="{Binding IsThickOrdinaryClient, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}">
-                            <StackPanel>
-                                <TextBlock Text="{loc:Loc Connection.LaunchThickOrdinary}" FontWeight="SemiBold" FontSize="12"/>
-                                <TextBlock Text="{loc:Loc Connection.LaunchThickOrdinaryHint}" FontSize="11" TextWrapping="Wrap" Opacity="0.75" Margin="0,2,0,0"/>
+                            <TextBlock Text="{loc:Loc Launch.PreCommand}" FontWeight="SemiBold" FontSize="12" Margin="0,8,0,4"/>
+                            <TextBox Text="{Binding PreLaunchCommand, UpdateSourceTrigger=PropertyChanged}"
+                                     Padding="8,6" VerticalContentAlignment="Center" Margin="0,0,0,4">
+                                <TextBox.ToolTip>
+                                    <TextBlock Text="{loc:Loc Launch.PreCommandTooltip}" TextWrapping="Wrap" MaxWidth="380"/>
+                                </TextBox.ToolTip>
+                            </TextBox>
+                            <TextBlock Text="{loc:Loc Launch.PostCommand}" FontWeight="SemiBold" FontSize="12" Margin="0,4,0,4"/>
+                            <TextBox Text="{Binding PostLaunchCommand, UpdateSourceTrigger=PropertyChanged}"
+                                     Padding="8,6" VerticalContentAlignment="Center" Margin="0,0,0,4">
+                                <TextBox.ToolTip>
+                                    <TextBlock Text="{loc:Loc Launch.PostCommandTooltip}" TextWrapping="Wrap" MaxWidth="380"/>
+                                </TextBox.ToolTip>
+                            </TextBox>
                             </StackPanel>
-                        </RadioButton>
-                    </Border>
-
-                    <Border Margin="0,0,0,4" Padding="8,6" CornerRadius="6"
-                            BorderThickness="1.5" Cursor="Hand"
-                            Background="{DynamicResource CardBackgroundBrush}"
-                            IsEnabled="{Binding IsWebClientAllowed}">
-                        <Border.Style>
-                            <Style TargetType="Border">
-                                <Setter Property="BorderBrush" Value="{DynamicResource BorderBrushColor}"/>
-                                <Style.Triggers>
-                                    <DataTrigger Binding="{Binding IsWebClient}" Value="True">
-                                        <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
-                                        <Setter Property="Background" Value="{DynamicResource ItemHoverBrush}"/>
-                                    </DataTrigger>
-                                    <Trigger Property="IsEnabled" Value="False">
-                                        <Setter Property="Opacity" Value="0.45"/>
-                                    </Trigger>
-                                </Style.Triggers>
-                            </Style>
-                        </Border.Style>
-                        <RadioButton GroupName="LaunchMode" Cursor="Hand"
-                                     IsEnabled="{Binding IsWebClientAllowed}"
-                                     IsChecked="{Binding IsWebClient, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}">
-                            <StackPanel>
-                                <TextBlock Text="{loc:Loc Connection.LaunchWeb}" FontWeight="SemiBold" FontSize="12"/>
-                                <TextBlock Text="{loc:Loc Connection.LaunchWebHint}" FontSize="11" TextWrapping="Wrap" Opacity="0.75" Margin="0,2,0,0"/>
-                            </StackPanel>
-                        </RadioButton>
-                    </Border>
-
-                    <TextBlock Text="{Binding LaunchModeHint}" FontSize="11" Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap" Margin="2,6,0,0"/>
-                    </StackPanel>
-                </GroupBox>
-                </ScrollViewer>
+                        </GroupBox>
+                        </ScrollViewer>
+                    </TabItem>
+                </TabControl>
             </TabItem>
 
             <!-- Разрядность -->
@@ -1131,7 +1248,7 @@
                                 <Setter Property="Foreground" Value="{DynamicResource TextSecondaryBrush}"/>
                                 <Style.Triggers>
                                     <DataTrigger Binding="{Binding IsOs64Bit}" Value="False">
-                                        <Setter Property="Foreground" Value="#DC2626"/>
+                                        <Setter Property="Foreground" Value="{DynamicResource ErrorBrush}"/>
                                     </DataTrigger>
                                 </Style.Triggers>
                             </Style>
@@ -1161,7 +1278,7 @@
                     </GroupBox.Header>
                     <Grid>
                         <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="120"/>
+                            <ColumnDefinition Width="Auto" MinWidth="120"/>
                             <ColumnDefinition Width="*"/>
                         </Grid.ColumnDefinitions>
                         <Grid.RowDefinitions>
@@ -1308,7 +1425,7 @@
                                 Click="OnGenerateId_Click" ToolTip="{loc:Loc Connection.GenerateIdTooltip}">
                             <StackPanel Orientation="Horizontal">
                                 <materialDesign:PackIcon Kind="Refresh" Width="14" Height="14" Margin="0,0,4,0" VerticalAlignment="Center"
-                                                         Foreground="#22C55E"/>
+                                                         Foreground="{DynamicResource SuccessBrush}"/>
                                 <TextBlock Text="{loc:Loc Connection.GenerateId}" VerticalAlignment="Center" FontSize="12"/>
                             </StackPanel>
                         </Button>
@@ -1345,7 +1462,7 @@
                                 Click="OnAddAdditionalField_Click" ToolTip="{loc:Loc Connection.AdditionalFieldsAddTooltip}">
                             <StackPanel Orientation="Horizontal">
                                 <materialDesign:PackIcon Kind="Plus" Width="14" Height="14" Margin="0,0,4,0" VerticalAlignment="Center"
-                                                         Foreground="#22C55E"/>
+                                                         Foreground="{DynamicResource SuccessBrush}"/>
                                 <TextBlock Text="{loc:Loc Connection.AdditionalFieldsAdd}" VerticalAlignment="Center" FontSize="12"/>
                             </StackPanel>
                         </Button>
@@ -1360,7 +1477,7 @@
                                 Click="OnRemoveAdditionalField_Click" ToolTip="{loc:Loc Connection.AdditionalFieldsDeleteTooltip}">
                             <StackPanel Orientation="Horizontal">
                                 <materialDesign:PackIcon Kind="Delete" Width="14" Height="14" Margin="0,0,4,0" VerticalAlignment="Center"
-                                                         Foreground="#EF4444"/>
+                                                         Foreground="{DynamicResource ErrorBrush}"/>
                                 <TextBlock Text="{loc:Loc Connection.AdditionalFieldsDelete}" VerticalAlignment="Center" FontSize="12"/>
                             </StackPanel>
                         </Button>
@@ -1387,56 +1504,25 @@
                 </Grid.ColumnDefinitions>
 
                 <!-- Левая колонка нижней панели (кнопка вставки строки подключения
-                     перенесена на вкладку «Подключение», доступна только там). -->
-
+                     перенесена на вкладку «Подключение», доступна только там).
+                     Единый контракт кнопок (issue #26): «Сохранить» — акцентная
+                     ModernButton, «Отмена» — вторичная SecondaryButton. -->
                 <StackPanel Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Right">
                 <Button Width="140" Height="36" Margin="0,0,10,0" IsDefault="True" Click="OnSave_Click"
+                        KeyboardNavigation.TabIndex="900"
                         IsEnabled="{Binding HasChanges}"
-                        Background="#16A34A" BorderThickness="0" Cursor="Hand" Foreground="White">
-                    <Button.Template>
-                        <ControlTemplate TargetType="Button">
-                            <Border x:Name="bd" Background="{TemplateBinding Background}" CornerRadius="8" Padding="12,8">
-                                <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                            </Border>
-                            <ControlTemplate.Triggers>
-                                <Trigger Property="IsMouseOver" Value="True">
-                                    <Setter TargetName="bd" Property="Background" Value="#15803D"/>
-                                </Trigger>
-                                <Trigger Property="IsPressed" Value="True">
-                                    <Setter TargetName="bd" Property="Background" Value="#166534"/>
-                                </Trigger>
-                                <Trigger Property="IsEnabled" Value="False">
-                                    <Setter TargetName="bd" Property="Opacity" Value="0.5"/>
-                                </Trigger>
-                            </ControlTemplate.Triggers>
-                        </ControlTemplate>
-                    </Button.Template>
+                        Style="{DynamicResource PrimaryButton}">
                     <StackPanel Orientation="Horizontal">
-                        <materialDesign:PackIcon Kind="ContentSave" Width="16" Height="16" Foreground="White" Margin="0,0,6,0" VerticalAlignment="Center"/>
-                        <TextBlock Text="{loc:Loc Common.Save}" VerticalAlignment="Center" Foreground="White" FontWeight="SemiBold"/>
+                        <Path Data="{DynamicResource IconSave}" Stretch="Uniform" Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" Width="16" Height="16" Margin="0,0,6,0" VerticalAlignment="Center"/>
+                        <TextBlock Text="{loc:Loc Common.Save}" VerticalAlignment="Center" FontWeight="SemiBold"/>
                     </StackPanel>
                 </Button>
                 <Button Width="140" Height="36" IsCancel="True" Click="OnCancel_Click"
-                        Background="Transparent" Cursor="Hand" BorderThickness="1.5"
-                        BorderBrush="#EF4444" Foreground="#EF4444">
-                    <Button.Template>
-                        <ControlTemplate TargetType="Button">
-                            <Border x:Name="bd" Background="{TemplateBinding Background}"
-                                    BorderBrush="{TemplateBinding BorderBrush}"
-                                    BorderThickness="{TemplateBinding BorderThickness}"
-                                    CornerRadius="8" Padding="12,8">
-                                <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                            </Border>
-                            <ControlTemplate.Triggers>
-                                <Trigger Property="IsMouseOver" Value="True">
-                                    <Setter TargetName="bd" Property="Background" Value="#FEF2F2"/>
-                                </Trigger>
-                            </ControlTemplate.Triggers>
-                        </ControlTemplate>
-                    </Button.Template>
+                        KeyboardNavigation.TabIndex="1000"
+                        Style="{DynamicResource SecondaryButton}">
                     <StackPanel Orientation="Horizontal">
-                        <materialDesign:PackIcon Kind="Close" Width="16" Height="16" Foreground="#EF4444" Margin="0,0,6,0" VerticalAlignment="Center"/>
-                        <TextBlock Text="{loc:Loc Common.Cancel}" VerticalAlignment="Center" Foreground="#EF4444" FontWeight="SemiBold"/>
+                        <Path Data="{DynamicResource IconClose}" Stretch="Uniform" Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" Width="16" Height="16" Margin="0,0,6,0" VerticalAlignment="Center"/>
+                        <TextBlock Text="{loc:Loc Common.Cancel}" VerticalAlignment="Center" FontWeight="SemiBold"/>
                     </StackPanel>
                 </Button>
                 </StackPanel>

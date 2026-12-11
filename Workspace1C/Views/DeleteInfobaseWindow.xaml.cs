@@ -22,6 +22,9 @@ namespace Workspace1C
         /// <summary>Нужно физически удалить каталог файловой базы.</summary>
         public bool DeletePhysically { get; private set; }
 
+        /// <summary>Нужно удалить локальный кэш базы (issue #119).</summary>
+        public bool DeleteCache { get; private set; }
+
         public DeleteInfobaseWindow(Infobase infobase)
         {
             InitializeComponent();
@@ -45,7 +48,8 @@ namespace Workspace1C
                 if (exists && !string.IsNullOrEmpty(dir))
                 {
                     ExistsText.Text = string.Format(LocalizationManager.T("DeleteInfobase.ExistsYes"), dir);
-                    ExistsText.Foreground = System.Windows.Media.Brushes.SeaGreen;
+                    ExistsText.Foreground = TryFindResource("SuccessBrush") as System.Windows.Media.Brush
+                        ?? System.Windows.Media.Brushes.SeaGreen;
                     PhysicalDeleteCheck.IsEnabled = true;
                     PhysicalHint.Text =
                         string.Format(LocalizationManager.T("DeleteInfobase.PhysicalHintDynamic"), dir);
@@ -55,7 +59,9 @@ namespace Workspace1C
                     ExistsText.Text = string.IsNullOrEmpty(dir)
                         ? LocalizationManager.T("DeleteInfobase.DirNotSpecified")
                         : string.Format(LocalizationManager.T("DeleteInfobase.DirNotFound"), dir);
-                    ExistsText.Foreground = System.Windows.Media.Brushes.Gray;
+                    // Issue #61: фиксированный серый нечитаем в тёмной теме — используем
+                    // вторичную кисть темы (как для остальных статусных подписей).
+                    ExistsText.Foreground = (System.Windows.Media.Brush)FindResource("TextSecondaryBrush");
                     PhysicalDeleteCheck.IsEnabled = false;
                     PhysicalDeleteCheck.IsChecked = false;
                     PhysicalHint.Text = LocalizationManager.T("DeleteInfobase.PhysicalUnavailable");
@@ -64,8 +70,16 @@ namespace Workspace1C
             else
             {
                 ExistsText.Text = LocalizationManager.T("DeleteInfobase.NonFileOnlyFromList");
-                ExistsText.Foreground = System.Windows.Media.Brushes.Gray;
+                ExistsText.Foreground = (System.Windows.Media.Brush)FindResource("TextSecondaryBrush");
             }
+
+            // Issue #119: показ размера локального кэша базы и опция его удаления.
+            // Чекбокс включён по умолчанию (CacheDeleteCheck IsChecked="True" в разметке).
+            // Кэш 1С хранится у клиента для баз любых типов, поэтому опция видна всегда.
+            var cacheSize = OneCCacheCleaner.GetSize(infobase, OneCCacheKind.All);
+            CacheDeleteCheck.Content = string.Format(
+                LocalizationManager.T("DeleteInfobase.CacheDelete"),
+                Infobase.FormatSize(cacheSize));
         }
 
         private void OnDelete_Click(object sender, RoutedEventArgs e)
@@ -73,6 +87,8 @@ namespace Workspace1C
             DeletePhysically = PhysicalDeleteCheck.IsChecked == true
                                && PhysicalPanel.Visibility == Visibility.Visible
                                && PhysicalDeleteCheck.IsEnabled;
+
+            DeleteCache = CacheDeleteCheck.IsChecked == true;
 
             if (DeletePhysically)
             {

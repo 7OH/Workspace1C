@@ -36,6 +36,9 @@ public partial class MainViewModel : ViewModelBase
             Infobases.Add(infobase);
         }
         SelectedInfobase = null;
+        // Состав блока «Информация о подключении» пересобирается и при обновлении
+        // списка (issue #138, 1.0.1.84).
+        RebuildConnectionInfoFields();
         Save();
         RebuildGroupTree();
         RefreshFileMetadata();
@@ -82,6 +85,7 @@ public partial class MainViewModel : ViewModelBase
                 if (createDlg.ShowDialog() == true && createDlg.Result is not null)
                 {
                     Infobases.Add(createDlg.Result);
+                    Workspace1C.Services.Audit.AuditHub.Write(Workspace1C.Services.Audit.AuditActions.InfobaseAdd, createDlg.Result.Name, true);
                     SelectedInfobase = createDlg.Result;
                     Save();
                     RebuildGroupTree();
@@ -108,6 +112,7 @@ public partial class MainViewModel : ViewModelBase
                 if (dialog.ShowDialog() == true)
                 {
                     Infobases.Add(dialog.Result);
+                    Workspace1C.Services.Audit.AuditHub.Write(Workspace1C.Services.Audit.AuditActions.InfobaseAdd, dialog.Result.Name, true);
                     SelectedInfobase = dialog.Result;
                     Save();
                     RebuildGroupTree();
@@ -319,6 +324,9 @@ public partial class MainViewModel : ViewModelBase
             // пересборки, была бы потеряна. Это нужно и для правки из кнопки «Действия» строки
             // (кнопка строку не выделяет), где SelectedInfobase иначе остался бы пустым.
             SelectedInfobase = target;
+            // Ссылка на базу та же, поэтому сеттер молчит — пересобираем строки блока
+            // «Информация о подключении» явно после редактирования (issue #138, 1.0.1.84).
+            RebuildConnectionInfoFields();
         }
         else
         {
@@ -462,6 +470,15 @@ public partial class MainViewModel : ViewModelBase
         if (dlg.ShowDialog() != true || !dlg.Confirmed)
             return;
 
+        // Единая точка проверки опасных операций (G1/G2): права роли и согласование.
+        var gate = Workspace1C.Services.Governance.DangerousOperationGate.Check(
+            Workspace1C.Services.Governance.DangerousOperationKind.DeleteInfobase, ib.Name, "delete");
+        if (gate.IsBlocked)
+        {
+            _dialogs.ShowInfo(gate.Message);
+            return;
+        }
+
         if (dlg.DeletePhysically)
         {
             var err = InfobaseMaintenanceService.TryDeleteFileBasePhysically(ib);
@@ -476,7 +493,18 @@ public partial class MainViewModel : ViewModelBase
             }
         }
 
+        // Issue #119: очистка локального кэша базы при удалении из списка (по флагу
+        // диалога, включён по умолчанию). Junction-safe: ссылки не удаляются —
+        // очищается только содержимое цели. Ошибки кэша не блокируют удаление базы.
+        if (dlg.DeleteCache)
+        {
+            var cacheRemoved = OneCCacheCleaner.Clear(ib, OneCCacheKind.All);
+            Log.Info(LogCategory.Cache,
+                $"CACHE cleared on delete «{ib.Name}»: удалено каталогов={cacheRemoved}");
+        }
+
         Infobases.Remove(ib);
+        Workspace1C.Services.Audit.AuditHub.Write(Workspace1C.Services.Audit.AuditActions.InfobaseRemove, ib.Name, true);
         if (ReferenceEquals(SelectedInfobase, ib))
             SelectedInfobase = null;
         Save();
@@ -668,7 +696,16 @@ public partial class MainViewModel : ViewModelBase
 
             bool ok;
             if (isConfigurator)
+            {
+                // Issue #120: активируем открытое окно Конфигуратора этой базы вместо
+                // запуска нового экземпляра; при неудаче — обычный запуск.
+                if (await Task.Run(() => TryActivateConfiguratorWindow(ib)))
+                {
+                    _logger.Info($"[tray] Активировано окно Конфигуратора базы «{ib.Name}» вместо запуска нового (issue #120)");
+                    return;
+                }
                 ok = _launcher.Launch(ib, Services.OneCLaunchMode.Configurator);
+            }
             else
                 ok = LaunchEnterpriseWithSessionOverrides(ib);
 
@@ -714,7 +751,15 @@ public partial class MainViewModel : ViewModelBase
         _ = LaunchFavoriteByHotkeyCoreAsync(ib, number);
     }
 
-    /// <summary>Асинхронное ядро запуска избранной базы по Alt+N: pre → запуск → post.</summary>
+    /// <summary>
+    /// Асинхронное ядро запуска избранной базы по Alt+N: pre → запуск → post.
+    /// <para>
+    /// Issue #156: запуск идёт напрямую через лаунчер, без переопределений
+    /// «Текущей сессии», — поэтому разовый override здесь не применяется и
+    /// не расходуется (сброс не нужен). Переключатели «Текущей сессии» влияют
+    /// на запуск из меню/контекстного меню/трея (см. <see cref="LaunchEnterpriseWithSessionOverrides"/>).
+    /// </para>
+    /// </summary>
     private async Task LaunchFavoriteByHotkeyCoreAsync(Infobase ib, int number)
     {
         try
@@ -1156,6 +1201,70 @@ public partial class MainViewModel : ViewModelBase
     }
 
     /// <summary>
+    /// Галочка «Уведомлять» о длительных операциях (issue #131). Переключается
+    /// колокольчиком в подвале и в окне настроек; сохранение —
+    /// отложенное, как у остальных настроек главного окна.
+    /// </summary>
+    public bool LongOperationNotificationsEnabled
+    {
+        get => _longOperationNotificationsEnabled;
+        set
+        {
+            if (SetProperty(ref _longOperationNotificationsEnabled, value))
+            {
+                OnPropertyChanged(nameof(LongOperationAlarmTooltip));
+                ScheduleSaveSettings();
+            }
+        }
+    }
+
+    /// <summary>
+    /// Текст подсказки колокольчика (issue #131) — вычисляется в VM, а не в XAML.
+    /// Содержимое <c>ToolTip</c> в WPF живёт в отдельном Popup-дереве со своей
+    /// namescope: <c>ElementName</c>-триггер там не разрешался, поэтому подсказка
+    /// всегда показывала «отключены». Смена языка пересчитывается общим
+    /// <c>OnPropertyChanged(string.Empty)</c> в <see cref="HandleLanguageChanged"/>.
+    /// </summary>
+    public string LongOperationAlarmTooltip => _longOperationNotificationsEnabled
+        ? LocalizationManager.T("LongOperation.Alarm.TooltipOn")
+        : LocalizationManager.T("LongOperation.Alarm.TooltipOff");
+
+    /// <summary>Канал уведомлений о длительных операциях (System/Telegram, issue #131).</summary>
+    public string LongOperationNotificationsChannel => _longOperationChannel;
+
+    /// <summary>Отдельная группа/подгруппа Telegram для длительных операций (issue #131).</summary>
+    public string LongOperationTelegramTarget => _longOperationTelegramTarget;
+
+    /// <summary>Значение порога «Длительность простоя» (issue #131).</summary>
+    public int LongOperationThresholdValue => _longOperationThresholdValue;
+
+    /// <summary>Единица измерения порога (Seconds/Minutes/Hours, issue #131).</summary>
+    public string LongOperationThresholdUnit => _longOperationThresholdUnit;
+
+    /// <summary>
+    /// Применяет группу «Уведомления о длительных операциях» из окна настроек
+    /// (issue #131): сохранение вместе с остальными настройками окна, применение —
+    /// без перезапуска (монитор читает настройки на каждом опросе).
+    /// </summary>
+    public void ApplyLongOperationNotificationSettings(
+        bool enabled, string? channel, string? telegramTarget, int thresholdValue, string? unit)
+    {
+        _longOperationNotificationsEnabled = enabled;
+        _longOperationChannel = LongOperationNotificationChannels.Normalize(channel);
+        _longOperationTelegramTarget = telegramTarget?.Trim() ?? "";
+        _longOperationThresholdValue = thresholdValue > 0 ? thresholdValue : 30;
+        _longOperationThresholdUnit = LongOperationThresholdUnits.Normalize(unit);
+
+        OnPropertyChanged(nameof(LongOperationNotificationsEnabled));
+        OnPropertyChanged(nameof(LongOperationAlarmTooltip));
+        OnPropertyChanged(nameof(LongOperationNotificationsChannel));
+        OnPropertyChanged(nameof(LongOperationTelegramTarget));
+        OnPropertyChanged(nameof(LongOperationThresholdValue));
+        OnPropertyChanged(nameof(LongOperationThresholdUnit));
+        SaveSettings();
+    }
+
+    /// <summary>
     /// Догоняющее выполнение пропущенных заданий по расписанию при старте (функция №7):
     /// задания, чьё плановое время наступило, пока приложение было выключено, выполняются
     /// сразу при следующем запуске (один раз, только свежие пропуски — не старше 7 суток).
@@ -1181,6 +1290,21 @@ public partial class MainViewModel : ViewModelBase
         {
             var clamped = Math.Max(0, value);
             if (SetProperty(ref _maintenanceFreeSpaceWarningGb, clamped))
+                ScheduleSaveSettings();
+        }
+    }
+
+    /// <summary>
+    /// Общий тип СУБД по умолчанию (issue #106, v1.0.1.73): «PostgreSQL», «MsSql»
+    /// или пусто — «не задан». Используется профилем резервных копий СУБД как fallback.
+    /// </summary>
+    public string DefaultDbmsKind
+    {
+        get => _defaultDbmsKind;
+        set
+        {
+            var normalized = Services.DbmsDefaults.NormalizeSetting(value);
+            if (SetProperty(ref _defaultDbmsKind, normalized))
                 ScheduleSaveSettings();
         }
     }
@@ -1270,6 +1394,42 @@ public partial class MainViewModel : ViewModelBase
     }
 
     /// <summary>
+    /// Диагностика резервного копирования средствами СУБД (issue #143, 1.0.1.125):
+    /// включает подробный журнал <c>dbms-backup-debug.log</c> из окна
+    /// «Настройки → Логирование». Эквивалент <c>CM_DEBUG_DBMS=1</c>; применяется
+    /// сразу, сохраняется в <c>settings.json</c>.
+    /// </summary>
+    public bool DbmsBackupDiagnosticsEnabled
+    {
+        get => _dbmsBackupDiagnosticsEnabled;
+        set
+        {
+            if (!SetProperty(ref _dbmsBackupDiagnosticsEnabled, value))
+                return;
+            DbmsBackupTrace.ApplySettings(value);
+            ScheduleSaveSettings();
+        }
+    }
+
+    /// <summary>
+    /// Подробное логирование создания информационной базы (issue #197): включает журнал
+    /// <c>create-infobase-debug.log</c> из окна «Настройки → Логирование». В журнал пишутся
+    /// команда CREATEINFOBASE (пароль СУБД маскируется), код возврата, stdout/stderr и этап
+    /// операции. Применяется сразу, сохраняется в <c>settings.json</c>.
+    /// </summary>
+    public bool CreateInfobaseVerboseLogging
+    {
+        get => _createInfobaseVerboseLogging;
+        set
+        {
+            if (!SetProperty(ref _createInfobaseVerboseLogging, value))
+                return;
+            CreateInfobaseTrace.ApplySettings(value);
+            ScheduleSaveSettings();
+        }
+    }
+
+    /// <summary>
     /// Глубина истории запусков одной базы (issue #246): максимальное количество записей
     /// истории запусков, которое запоминается для информационной базы. Минимум 1.
     /// </summary>
@@ -1319,7 +1479,13 @@ public string HotkeyEnterprise
         set
         {
             if (SetProperty(ref _hotkeyEnterprise, NormalizeHotkey(value, "F3")))
+            {
                 ScheduleSaveSettings();
+                // Производные хоткеи «Запуск с выбором параметров» (Ctrl+F3) и
+                // «Запуск с аутентификацией» (Shift+F3) зависят от основного (issue #48).
+                OnPropertyChanged(nameof(HotkeyEnterpriseWithParams));
+                OnPropertyChanged(nameof(HotkeyEnterpriseWithAuth));
+            }
         }
     }
 
@@ -1329,9 +1495,40 @@ public string HotkeyEnterprise
         set
         {
             if (SetProperty(ref _hotkeyConfigurator, NormalizeHotkey(value, "F4")))
+            {
                 ScheduleSaveSettings();
+                // Производные хоткеи Конфигуратора (issue #48): Ctrl+F4 / Shift+F4.
+                OnPropertyChanged(nameof(HotkeyConfiguratorWithParams));
+                OnPropertyChanged(nameof(HotkeyConfiguratorWithAuth));
+                // Issue #180: в подсказке кнопки «Конфигуратор» показывается хоткей.
+                OnPropertyChanged(nameof(ConfiguratorLaunchToolTip));
+            }
         }
     }
+
+    /// <summary>«Запуск с выбором параметров» Предприятия: Ctrl + хоткей запуска (issue #48). Пусто — не добавлять.</summary>
+    public string HotkeyEnterpriseWithParams =>
+        Services.LaunchHotkeyDerivatives.TryDerive(HotkeyEnterprise, out _, out var withParams)
+            ? withParams ?? string.Empty
+            : string.Empty;
+
+    /// <summary>«Запуск с аутентификацией» Предприятия: Shift + хоткей запуска (issue #48). Пусто — не добавлять.</summary>
+    public string HotkeyEnterpriseWithAuth =>
+        Services.LaunchHotkeyDerivatives.TryDerive(HotkeyEnterprise, out var withAuth, out _)
+            ? withAuth ?? string.Empty
+            : string.Empty;
+
+    /// <summary>«Запуск с выбором параметров» Конфигуратора: Ctrl + хоткей запуска (issue #48). Пусто — не добавлять.</summary>
+    public string HotkeyConfiguratorWithParams =>
+        Services.LaunchHotkeyDerivatives.TryDerive(HotkeyConfigurator, out _, out var withParams)
+            ? withParams ?? string.Empty
+            : string.Empty;
+
+    /// <summary>«Запуск с аутентификацией» Конфигуратора: Shift + хоткей запуска (issue #48). Пусто — не добавлять.</summary>
+    public string HotkeyConfiguratorWithAuth =>
+        Services.LaunchHotkeyDerivatives.TryDerive(HotkeyConfigurator, out var withAuth, out _)
+            ? withAuth ?? string.Empty
+            : string.Empty;
 
     public string HotkeyFavorite
     {
@@ -1492,6 +1689,20 @@ public string HotkeyEnterprise
         }
     }
 
+    /// <summary>
+    /// Горячая клавиша «Собрать диагностику» (issue #99, v1.0.1.23). По умолчанию
+    /// пусто — не назначена.
+    /// </summary>
+    public string HotkeyCollectDiagnostics
+    {
+        get => _hotkeyCollectDiagnostics;
+        set
+        {
+            if (SetProperty(ref _hotkeyCollectDiagnostics, NormalizeHotkey(value, "")))
+                ScheduleSaveSettings();
+        }
+    }
+
     /// <summary>Горячая клавиша переключения подробностей правой панели информации. Пусто — не назначена (issue #172).</summary>
     public string HotkeyRightPanelDetails
     {
@@ -1572,6 +1783,13 @@ public string HotkeyEnterprise
         try
         {
             await RunPreLaunchScriptAsync(ib);
+            // Issue #120: активируем открытое окно Конфигуратора этой базы вместо
+            // запуска нового экземпляра; при неудаче — обычный запуск.
+            if (useConfigurator && await Task.Run(() => TryActivateConfiguratorWindow(ib)))
+            {
+                _logger.Info($"[palette] Активировано окно Конфигуратора базы «{ib.Name}» вместо запуска нового (issue #120)");
+                return;
+            }
             var ok = useConfigurator
                 ? _launcher.Launch(ib, Services.OneCLaunchMode.Configurator)
                 : LaunchEnterpriseWithSessionOverrides(ib);
@@ -1616,7 +1834,9 @@ public string HotkeyEnterprise
                 Title = b.Name,
                 Subtitle = string.Join(" · ",
                     new[] { b.GroupDisplay, b.ConnectionTypeDisplay, b.ServerDatabaseDisplay }
-                        .Where(s => !string.IsNullOrWhiteSpace(s) && s != "—"))
+                        .Where(s => !string.IsNullOrWhiteSpace(s) && s != "—")),
+                // Заметка базы (п.8, 1.0.0.90): текст карточки участвует в поиске палитры.
+                SearchText = NoteSearchText(b)
             })
             .ToList();
 
@@ -1639,6 +1859,8 @@ public string HotkeyEnterprise
             ("palette.backup-scenarios", "Backup.ScenariosTitle", ShowBackupScenariosCommand),
             ("palette.exports", "Restore.Title", ShowExportsListCommand),
             ("palette.actual-releases", "Updates.ActualReleasesTitle", ShowActualReleasesCommand),
+            // Массовая загрузка cf через Конфигуратор (issue #106).
+            ("palette.mass-load-cf", "Main.BatchLoadCfCfg", MassLoadCfCommand),
         }
         .Select(c => new CommandPaletteItem
         {
@@ -1669,11 +1891,45 @@ public string HotkeyEnterprise
             "palette.backup-scenarios" => ShowBackupScenariosCommand,
             "palette.exports" => ShowExportsListCommand,
             "palette.actual-releases" => ShowActualReleasesCommand,
+            "palette.mass-load-cf" => MassLoadCfCommand,
             _ => null
         };
 
         if (command is { } cmd && cmd.CanExecute(null))
             cmd.Execute(null);
+    }
+
+    // ====================== Заметки базы (п.8, 1.0.0.90) ======================
+
+    private ICommand? _showBaseNotesCommand;
+
+    /// <summary>
+    /// Команда «Заметки базы»: markdown-карточка (для кого база, контакты, особенности
+    /// обновления) и зашифрованные секреты внешних сервисов (п.8, 1.0.0.90).
+    /// </summary>
+    public ICommand ShowBaseNotesCommand =>
+        _showBaseNotesCommand ??= new RelayCommand(
+            _ => ShowBaseNotes(),
+            _ => SelectedInfobase != null);
+
+    /// <summary>Открывает окно «Заметки базы» для выбранной базы (WPF).</summary>
+    private void ShowBaseNotes()
+    {
+        var ib = SelectedInfobase;
+        if (ib is null)
+            return;
+        try
+        {
+            var win = new BaseNotesWindow(ib) { Owner = WindowOwnerResolver.ActiveOrMain() };
+            win.ShowDialog();
+        }
+        catch (Exception ex)
+        {
+            _logger.Error("Ошибка открытия окна «Заметки базы»", ex);
+            _dialogs.ShowError(
+                string.Format(LocalizationManager.T("Notes.OpenError"), ex.Message),
+                LocalizationManager.T("Notes.Title"));
+        }
     }
 
     // ====================== Дублирование ИБ (файловой и серверной) ======================
@@ -1692,6 +1948,21 @@ public string HotkeyEnterprise
 
     /// <summary>Клонирует выбранную базу: файловая — копия каталога, серверная — клон на сервере.</summary>
     private async void ExecuteCloneInfobase()
+    {
+        // v100120: async void — исключение не должно уходить в глобальный обработчик
+        // без контекста операции (аудит async void, шаблон RelayCommand.Execute).
+        try
+        {
+            await ExecuteCloneInfobaseCoreAsync();
+        }
+        catch (Exception ex)
+        {
+            try { _logger.Error("Ошибка клонирования базы", ex); } catch { /* лог не роняет команду */ }
+        }
+    }
+
+    /// <summary>Тело клонирования (см. <see cref="ExecuteCloneInfobase"/>).</summary>
+    private async System.Threading.Tasks.Task ExecuteCloneInfobaseCoreAsync()
     {
         var source = SelectedInfobase;
         if (source?.Connection is null)
@@ -1775,6 +2046,7 @@ public string HotkeyEnterprise
             Infobases.Insert(index + 1, clone);
         else
             Infobases.Add(clone);
+        Workspace1C.Services.Audit.AuditHub.Write(Workspace1C.Services.Audit.AuditActions.InfobaseAdd, clone.Name, true);
 
         Save();
         RebuildGroupTree();
@@ -1782,6 +2054,7 @@ public string HotkeyEnterprise
         RefreshRunningFlags();
         _logger.Info($"[clone] «{source.Name}» → «{newName}» ({targetDir})");
         _dialogs.ShowInfo(string.Format(LocalizationManager.T("Clone.Done"), newName, targetDir), LocalizationManager.T("Clone.Title"));
+        await OfferDisableScheduledJobsAsync(clone);
     }
 
     /// <summary>
@@ -1840,6 +2113,7 @@ public string HotkeyEnterprise
             Infobases.Insert(index + 1, clone);
         else
             Infobases.Add(clone);
+        Workspace1C.Services.Audit.AuditHub.Write(Workspace1C.Services.Audit.AuditActions.InfobaseAdd, clone.Name, true);
 
         Save();
         RebuildGroupTree();
@@ -1852,6 +2126,126 @@ public string HotkeyEnterprise
                 LocalizationManager.T("CloneServer.DoneFormat"),
                 request.CloneName, request.Server, request.DatabaseName),
             LocalizationManager.T("CloneServer.Title"));
+        await OfferDisableScheduledJobsAsync(clone);
+    }
+
+    // ====================== Тестовая копия (п.10, 1.0.0.92) ======================
+
+    private ICommand? _testDeployCommand;
+
+    /// <summary>
+    /// Команда «Развернуть тестовую копию» (п.10, 1.0.0.92): мастер параметров тестовой базы
+    /// → <see cref="TestDeployService"/> (выгрузка .dt → создание/обновление → загрузка →
+    /// регламенты → признаки отличия → группа «Тест») → новая/обновлённая запись списка.
+    /// </summary>
+    public ICommand TestDeployCommand =>
+        _testDeployCommand ??= new RelayCommand(
+            async _ => await ExecuteShowTestDeployAsync(SelectedInfobase),
+            _ => SelectedInfobase?.Connection?.Type is ConnectionType.File or ConnectionType.ClientServer);
+
+    private Task ExecuteShowTestDeployAsync(Infobase source)
+    {
+        // Функция редакции ПРО (docs/pro/PRO-EDITION.md): без лицензии — окно «Лицензия».
+        if (!Workspace1C.Services.Licensing.ProGate.Ensure(Workspace1C.Services.Licensing.ProFeature.TestDeploy))
+            return System.Threading.Tasks.Task.CompletedTask;
+        if (source?.Connection is null)
+            return Task.CompletedTask;
+
+        // Issue #79: окно развёртывания показывается НЕМОДАЛЬНО (по аналогии с
+        // «Серверы 1С») — пока копия создаётся, можно открыть базу и работать.
+        // Одно окно на базу-источник: повторный вызов активирует существующее.
+        var existingWindow = Application.Current.Windows.OfType<TestDeployWindow>()
+            .FirstOrDefault(w => ReferenceEquals(w.Source, source));
+        if (existingWindow is not null)
+        {
+            existingWindow.Activate();
+            return Task.CompletedTask;
+        }
+
+        var window = new TestDeployWindow(source, Infobases.ToList(), Groups.ToList())
+        {
+            Owner = Application.Current.MainWindow
+        };
+        window.DeployCompleted += ApplyTestDeployResult;
+        window.Show();
+        return Task.CompletedTask;
+    }
+
+    /// <summary>
+    /// Применяет результат успешного развёртывания из немодального окна (issue #79):
+    /// добавляет/обновляет тестовую базу в списке, группу «Тест», сохраняет и
+    /// показывает итоговое сообщение. Пост-обработка идентична прежней модальной.
+    /// </summary>
+    private void ApplyTestDeployResult(TestDeployWindow window)
+    {
+        var source = window.Source;
+        var result = window.DeployResult;
+        if (result is null)
+            return;
+        var target = result.Target;
+        if (target is null)
+            return;
+
+        try
+        {
+            if (result.TargetCreated)
+            {
+                // Убираем запись-тёзку (переименованную тестовую копию) и добавляем новую.
+                foreach (var twin in Infobases
+                             .Where(b => b is not null && TestDeployPlanner.MatchesTargetName(
+                                 target.Name, b.Name, allowPrefixed: true))
+                             .ToList())
+                    Infobases.Remove(twin);
+
+                var index = Infobases.IndexOf(source);
+                if (index >= 0)
+                    Infobases.Insert(index + 1, target);
+                else
+                    Infobases.Add(target);
+            }
+            else if (result.TargetUpdated)
+            {
+                var index = Infobases.IndexOf(target);
+                if (index >= 0)
+                    Infobases[index] = target;
+                else
+                    Infobases.Add(target);
+            }
+
+            if (window.CreatedGroup is not null &&
+                !Groups.Any(g => string.Equals(g.Name, window.CreatedGroup.Name, StringComparison.OrdinalIgnoreCase)))
+            {
+                Groups.Add(window.CreatedGroup);
+            }
+
+            Save();
+            SaveGroups();
+            RebuildGroupTree();
+            ExportToIbasesAfterLocalChange();
+            SelectedInfobase = target;
+            RefreshRunningFlags();
+            _logger.Info($"[testdeploy] «{source.Name}» → «{target.Name}» ({(result.TargetCreated ? "создана" : "обновлена")})");
+
+            // Issue #79 (комментарий 7OH 2026-11-05): DoneCreated/DoneUpdated содержат {0} —
+            // имя тестовой базы; раньше показывалось без string.Format («не подставило имя
+            // в сообщение»). Единая точка форматирования — TestDeployService.DoneMessage.
+            var doneMessage = TestDeployService.DoneMessage(result);
+            if (result.Warnings.Count > 0)
+            {
+                _dialogs.ShowWarning(
+                    doneMessage + "\n\n" + string.Join("\n", result.Warnings),
+                    LocalizationManager.T("TestDeploy.Title"));
+            }
+            else
+            {
+                _dialogs.ShowInfo(doneMessage, LocalizationManager.T("TestDeploy.Title"));
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.Error("Ошибка применения результата развёртывания тестовой копии", ex);
+            _dialogs.ShowError(ex.Message, LocalizationManager.T("TestDeploy.Title"));
+        }
     }
 
     /// <summary>
@@ -1976,70 +2370,60 @@ public string HotkeyEnterprise
     private void ApplyPinToggle(Infobase infobase)
     {
         infobase.IsPinned = !infobase.IsPinned;
+        // Закрепление меняет GroupSortOrder и порядок строк в плоских списках
+        // «Избранное»/«Недавние»: их кэши сбрасываем, чтобы при переключении вкладки
+        // список построился заново. Текущее дерево при этом не пересобирается (issue #173).
+        _listFilter.Invalidate();
         UpdatePinnedSection(infobase);
         ScheduleSave();
     }
 
     /// <summary>
     /// Добавляет или убирает базу в узле «Закреплённые» без RebuildGroupTree.
+    /// <para>
+    /// Узел правится в кэше дерева «Все» (<c>_groupedTreeCache</c>) ВСЕГДА, независимо
+    /// от активной вкладки (issue #173). Раньше при активном фильтре («Недавние»,
+    /// «Избранное», поиск, тег) метод выходил сразу, кэш «Все» оставался прежним, и
+    /// после возврата на «Все базы» закреплённая база не появлялась в «Закреплённых»
+    /// до перезапуска (кэш переиспользовался без пересборки).
+    /// </para>
+    /// <para>
+    /// Видимость узлов применяет <see cref="ApplyStableRoots"/>: в плоском режиме узел
+    /// «Закреплённые» скрыт, а при возврате к группам станет видимым сразу.
+    /// </para>
     /// </summary>
     private void UpdatePinnedSection(Infobase infobase)
     {
-        // При отключённой группировке или активном временном фильтре
-        // (Избранное / Недавние / тег / поиск) закрепление не отображается —
-        // влияет только на данные и проявится после выхода из режима фильтра.
-        if (!_groupByGroup || IsFilterModeActive())
-        {
+        // Стабильный набор корней (issue #21, Этап F): узел «Закреплённые» правится в
+        // кэше «Все» (_groupedTreeCache), а в GroupNodes он попадает через SyncStableRoots
+        // (иначе поштучная синхронизация удалила бы узел, добавленный мимо кэша).
+        // Невалидный кэш не трогаем: ближайшая пересборка построит дерево по данным,
+        // где IsPinned уже переключён.
+        if (!_groupedTreeCacheValid || _groupedTreeCache is not { } cache)
             return;
-        }
 
-        var pinned = GroupNodes.FirstOrDefault(n => n.Group is null &&
-            string.Equals(n.Marker, GroupNodeViewModel.PinnedMarker, StringComparison.Ordinal));
+        // Сначала возвращаем строку на место в её группе (закреплённые идут первыми),
+        // затем точечно правим узел «Закреплённые» — общий код с Avalonia (issue #173).
+        PinnedSectionSync.SortOwningNode(cache, infobase, ApplyCurrentSort, _showEmptyGroups);
+        PinnedSectionSync.Apply(
+            cache,
+            infobase,
+            CreatePinnedNode,
+            _showEmptyGroups,
+            ApplyCurrentSort);
 
-        if (infobase.IsPinned)
-        {
-            if (pinned is null)
-            {
-                pinned = new GroupNodeViewModel(
-                    null,
-                    marker: GroupNodeViewModel.PinnedMarker,
-                    defaultColor: _pinnedColor,
-                    defaultIconColor: _pinnedIconColor,
-                    defaultIcon: _pinnedIcon) { IsExpanded = true };
-                pinned.Infobases.Add(infobase);
-                pinned.PopulateItems(); // NotifyCountChanged внутри
-                GroupNodes.Insert(0, pinned);
-                _groupNodes.Insert(0, pinned);
-                return;
-            }
-
-            if (!pinned.Infobases.Contains(infobase))
-            {
-                pinned.Infobases.Add(infobase);
-                pinned.PopulateItems();
-            }
-            else
-            {
-                pinned.NotifyCountChanged();
-            }
-        }
-        else if (pinned is not null)
-        {
-            pinned.Infobases.Remove(infobase);
-            if (pinned.Infobases.Count == 0)
-            {
-                // Узел «Закреплённые» опустел (issue #21, эксперимент A 1.0.0.34):
-                // отписываем от коллекций перед удалением из обоих списков.
-                pinned.Detach();
-                GroupNodes.Remove(pinned);
-                _groupNodes.Remove(pinned);
-            }
-            else
-            {
-                pinned.PopulateItems();
-            }
-        }
+        // В плоском режиме (фильтр/поиск/без группировки) правится только скрытый узел:
+        // он станет видимым при возврате к группам без пересборки.
+        ApplyStableRoots(flatMode: !_groupByGroup || IsFilterModeActive());
     }
+
+    /// <summary>Создаёт узел «Закреплённые» с сохранённым оформлением (WPF).</summary>
+    private GroupNodeViewModel CreatePinnedNode() => new(
+        null,
+        marker: GroupNodeViewModel.PinnedMarker,
+        defaultColor: _pinnedColor,
+        defaultIconColor: _pinnedIconColor,
+        defaultIcon: _pinnedIcon) { IsExpanded = true };
 
     /// <summary>
     /// Откладывает сохранение списка баз (debounce), чтобы серия быстрых кликов

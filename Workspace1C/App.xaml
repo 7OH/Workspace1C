@@ -25,10 +25,45 @@
                 <ResourceDictionary Source="Themes/IconsWindowsXp.xaml"/>
                 <ResourceDictionary Source="Themes/IconsGlass.xaml"/>
             </ResourceDictionary.MergedDictionaries>
+            <!-- Единый моноширинный стек (аудит UI P2a): журналы, код, технические
+                 значения. Совпадает с ThemeManager.DefaultMonospaceFontFamily. -->
+            <FontFamily x:Key="UiMonospaceFontFamily">Cascadia Mono, Consolas, DejaVu Sans Mono, Liberation Mono, monospace</FontFamily>
             <conv:GroupTextColorConverter x:Key="GroupTextColorConverter"/>
             <conv:IconKeyToGeometryConverter x:Key="IconKeyToGeometryConverter"/>
             <!-- Цвет точки «база запущена» (issue #310): зелёный/оранжевый/красный. -->
             <conv:RunningDotColorConverter x:Key="RunningDotColorConverter"/>
+
+            <!-- Issue #195 (1.0.1.147): дефолт радиуса скругления подложки кнопок окна.
+                 ThemeManager.ApplyWindowButtonStyle переопределяет его по стилю темы
+                 (Fluent/Material/MacOS/Glass — 15, Minimal — 4, Classic/WindowsXp — 0).
+                 Статический дефолт гарантирует, что до применения темы или при её
+                 отсутствии подсветка не станет «квадратной». -->
+            <CornerRadius x:Key="WindowButtonCornerRadius">15</CornerRadius>
+
+            <!-- Issue #195 (1.0.1.167): единый радиус скругления контура окна —
+                 рамка/шапка/содержимое/клип/регион и видимое скругление окон,
+                 рисующих скругление своим контентом (окно обновления, диалог
+                 сообщений). Согласован с WindowSizeMath.DefaultContentCornerRadius (10).
+                 Раньше окно обновления было жёстко зашито значением 12, из-за чего
+                 его радиус отличался от главного/дочерних окон (issue #195, H3 —
+                 «разные размеры скруглений»). Юнит-тест сверяет значение ресурса с
+                 константой, поэтому они не разойдутся. -->
+            <CornerRadius x:Key="WindowContentCornerRadius">10</CornerRadius>
+
+            <!-- Issue #179: тёмный системный заголовок дочерних окон без правки каждого
+                 диалога. Неявный стиль Window ставит attached-поведение, которое
+                 подписывается на SourceInitialized и применяет caption-атрибуты DWM
+                 до первого показа окна (SourceInitialized WPF вызывает до ShowWindow).
+                 ВАЖНО: этот стиль покрывает только экземпляры ровно типа Window —
+                 WPF ищет неявный стиль по точному типу, без обхода базовых типов.
+                 Производные окна (все XAML-диалоги) получают такой же стиль
+                 программно: WindowChromeHelper.RegisterCaptionThemeStyles (вызывается
+                 из RegisterGlobalWindowStyling в App.OnStartup). Иначе поведение не
+                 подключалось, и заголовок применялся только на Loaded — после первого
+                 кадра, что и давало белую вспышку (issue #179, 1.0.1.141). -->
+            <Style TargetType="{x:Type Window}">
+                <Setter Property="local:WindowChromeHelper.CaptionThemeEnabled" Value="True"/>
+            </Style>
 
             <!-- ===================== Значки PackIcon по набору иконок (0.3.12.60) =====================
                  Неявный стиль заменяет шаблон materialDesign:PackIcon: геометрия берётся из
@@ -146,16 +181,33 @@
                 <Setter Property="Background" Value="Transparent"/>
                 <Setter Property="Foreground" Value="{DynamicResource TextSecondaryBrush}"/>
                 <Setter Property="BorderThickness" Value="0"/>
-                <!-- Размер кнопки (ширина) приходит из темы: 46 — Fluent, 40 — Minimal, 34 — Classic.
-                     Высота фиксирована высотой полосы заголовка (34). -->
-                <Setter Property="Width" Value="{DynamicResource WindowButtonSize}"/>
-                <Setter Property="Height" Value="34"/>
+                <!-- Ширина и высота кнопки — единые метрики (issue #179, 1.0.1.130/133):
+                     ширина больше не зависит от темы (46/40/34) и совпадает с Avalonia,
+                     а высота кнопки меньше высоты полосы заголовка. Поэтому кнопки
+                     главного окна и диалогов одинакового размера, центрируются в полосе
+                     и не обрезаются по вертикали на DPI 100/125/150 %. -->
+                <Setter Property="Width" Value="{x:Static themes:WindowChromeMetrics.WindowButtonWidth}"/>
+                <Setter Property="Height" Value="{x:Static themes:WindowChromeMetrics.WindowButtonHeight}"/>
                 <Setter Property="Cursor" Value="Hand"/>
                 <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+                <!-- Issue #194.1: кнопки заголовка не должны попадать в клавиатурный
+                     фокус. Раньше Tab/Alt+Tab оставляли на кнопке акцентную рамку
+                     (триггер IsKeyboardFocused), из-за чего заголовок выглядел
+                     «обречённым» лишним контуром. Кнопки окна — указательные
+                     действия: Focusable=False и IsTabStop=False полностью убирают
+                     их из цепочки фокуса, сохраняя доступность через Automation. -->
+                <Setter Property="Focusable" Value="False"/>
+                <Setter Property="IsTabStop" Value="False"/>
                 <Setter Property="ToolTipService.InitialShowDelay" Value="400"/>
-                <!-- Подложка наведения — из темы. На акцентной шапке (WindowControlButtonOnAccent)
-                     переопределяется полупрозрачным белым, чтобы оставаться читаемой. -->
-                <Setter Property="local:WindowChromeHelper.HoverBrush" Value="{DynamicResource WindowButtonHoverBrush}"/>
+                <!-- Аудит UI P3a: доступное имя и справка берутся из той же строки ToolTip. -->
+                <Setter Property="AutomationProperties.Name" Value="{Binding ToolTip, RelativeSource={RelativeSource Self}}"/>
+                <Setter Property="AutomationProperties.HelpText" Value="{Binding ToolTip, RelativeSource={RelativeSource Self}}"/>
+                <!-- Подложка наведения — из темы. Активный заголовок (WindowControlButtonOnAccent)
+                     переопределяет её полупрозрачным белым, чтобы оставаться читаемой; обычный
+                     стиль (неактивное главное окно, шапка карточки) использует приглушённую
+                     кисть WindowButtonInactiveHoverBrush — в тёмной теме она тёмная, и кнопки
+                     не «светятся белым» (issue #26, комментарий 7OH от 2026-10-29). -->
+                <Setter Property="local:WindowChromeHelper.HoverBrush" Value="{DynamicResource WindowButtonInactiveHoverBrush}"/>
                 <Setter Property="local:WindowChromeHelper.PressedBrush" Value="{DynamicResource AccentPressedBrush}"/>
                 <Setter Property="local:WindowChromeHelper.FocusBrush" Value="{DynamicResource AccentBrush}"/>
                 <Setter Property="Template">
@@ -167,10 +219,14 @@
                                      Fluent — круг (15), Minimal — мягкий квадрат (4), Classic — прямоугольник (0).
                                      Прозрачность слоёв анимируется триггерами (плавная заливка),
                                      масштаб подложки даёт тактильный отклик нажатия. -->
-                                <Grid x:Name="circleRoot" Width="30" Height="30"
+                                <Grid x:Name="circleRoot"
+                                      Width="{x:Static themes:WindowChromeMetrics.WindowButtonCircleDiameter}"
+                                      Height="{x:Static themes:WindowChromeMetrics.WindowButtonCircleDiameter}"
                                       HorizontalAlignment="Center" VerticalAlignment="Center">
                                     <Grid.RenderTransform>
-                                        <ScaleTransform x:Name="circleScale" CenterX="15" CenterY="15"/>
+                                        <ScaleTransform x:Name="circleScale"
+                                                        CenterX="{x:Static themes:WindowChromeMetrics.WindowButtonCircleRadius}"
+                                                        CenterY="{x:Static themes:WindowChromeMetrics.WindowButtonCircleRadius}"/>
                                     </Grid.RenderTransform>
                                     <Border x:Name="hoverLayer" CornerRadius="{DynamicResource WindowButtonCornerRadius}"
                                             Background="{TemplateBinding local:WindowChromeHelper.HoverBrush}" Opacity="0"/>
@@ -207,7 +263,12 @@
                                             </Storyboard>
                                         </BeginStoryboard>
                                     </Trigger.ExitActions>
-                                    <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}"/>
+                                    <!-- Значок под курсором: вторичный, а не основной/белый — при
+                                         неактивном окне (шапка карточки) «белые элементы» больше
+                                         не появляются (issue #26). OnAccent-вариант переопределяет
+                                         Foreground в стиле, но триггер шаблона возвращает вторичный
+                                         цвет; на акцентной шапке вторичный светлый читается. -->
+                                    <Setter Property="Foreground" Value="{DynamicResource TextSecondaryBrush}"/>
                                 </Trigger>
                                 <Trigger Property="IsPressed" Value="True">
                                     <Trigger.EnterActions>
@@ -250,7 +311,9 @@
                  подложка — полупрозрачный белый, чтобы оставаться читаемой на любой теме.
                  Радиус и размер наследуются из базового стиля (ресурсы темы). -->
             <Style x:Key="WindowControlButtonOnAccent" TargetType="Button" BasedOn="{StaticResource WindowControlButton}">
-                <Setter Property="Foreground" Value="{DynamicResource ButtonTextBrush}"/>
+                <!-- Значок контрастен фактическому акценту (issue #26): при тёмном
+                     пользовательском акценте глиф белый, при светлом (например #FFB300) — чёрный. -->
+                <Setter Property="Foreground" Value="{DynamicResource AccentTextBrush}"/>
                 <Setter Property="local:WindowChromeHelper.HoverBrush" Value="#33FFFFFF"/>
                 <Setter Property="local:WindowChromeHelper.PressedBrush" Value="#4DFFFFFF"/>
                 <Setter Property="local:WindowChromeHelper.FocusBrush" Value="#80FFFFFF"/>
@@ -271,10 +334,14 @@
                     <Setter.Value>
                         <ControlTemplate TargetType="Button">
                             <Grid>
-                                <Grid x:Name="circleRoot" Width="30" Height="30"
+                                <Grid x:Name="circleRoot"
+                                      Width="{x:Static themes:WindowChromeMetrics.WindowButtonCircleDiameter}"
+                                      Height="{x:Static themes:WindowChromeMetrics.WindowButtonCircleDiameter}"
                                       HorizontalAlignment="Center" VerticalAlignment="Center">
                                     <Grid.RenderTransform>
-                                        <ScaleTransform x:Name="circleScale" CenterX="15" CenterY="15"/>
+                                        <ScaleTransform x:Name="circleScale"
+                                                        CenterX="{x:Static themes:WindowChromeMetrics.WindowButtonCircleRadius}"
+                                                        CenterY="{x:Static themes:WindowChromeMetrics.WindowButtonCircleRadius}"/>
                                     </Grid.RenderTransform>
                                     <Border x:Name="hoverLayer" CornerRadius="{DynamicResource WindowButtonCornerRadius}"
                                             Background="{TemplateBinding local:WindowChromeHelper.HoverBrush}" Opacity="0"/>
@@ -348,10 +415,10 @@
             </Style>
 
             <!-- Вариант кнопки «закрыть» для акцентной шапки: базовый цвет значка
-                 ButtonTextBrush (читается на акцентном фоне), красная подложка
+                 контрастен фактическому акценту (issue #26), красная подложка
                  при наведении/нажатии наследуется из базового стиля. -->
             <Style x:Key="WindowControlCloseButtonOnAccent" TargetType="Button" BasedOn="{StaticResource WindowControlCloseButton}">
-                <Setter Property="Foreground" Value="{DynamicResource ButtonTextBrush}"/>
+                <Setter Property="Foreground" Value="{DynamicResource AccentTextBrush}"/>
             </Style>
 
             <!-- ===================== Кнопки окна macOS «светофор» (Задача 3) =====================
@@ -369,10 +436,14 @@
                     <Setter.Value>
                         <ControlTemplate TargetType="Button">
                             <Grid>
-                                <Grid x:Name="circleRoot" Width="30" Height="30"
+                                <Grid x:Name="circleRoot"
+                                      Width="{x:Static themes:WindowChromeMetrics.WindowButtonCircleDiameter}"
+                                      Height="{x:Static themes:WindowChromeMetrics.WindowButtonCircleDiameter}"
                                       HorizontalAlignment="Center" VerticalAlignment="Center">
                                     <Grid.RenderTransform>
-                                        <ScaleTransform x:Name="circleScale" CenterX="15" CenterY="15"/>
+                                        <ScaleTransform x:Name="circleScale"
+                                                        CenterX="{x:Static themes:WindowChromeMetrics.WindowButtonCircleRadius}"
+                                                        CenterY="{x:Static themes:WindowChromeMetrics.WindowButtonCircleRadius}"/>
                                     </Grid.RenderTransform>
                                     <!-- Цветной круг «светофора»: всегда видим (Opacity="1"). -->
                                     <Border x:Name="hoverLayer" CornerRadius="{DynamicResource WindowButtonCornerRadius}"

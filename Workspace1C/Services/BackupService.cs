@@ -68,18 +68,41 @@ public class BackupService : IBackupService
                 ? OneCLauncher.DesignerBatchOperation.DumpCfg
                 : OneCLauncher.DesignerBatchOperation.DumpIB;
 
-            var started = OneCLauncher.RunDesignerBatch(infobase, operation, primaryPath, scenario.Credential);
-            if (!started)
+            if (scenario.Engine == BackupEngine.Ibcmd)
             {
-                result.ErrorMessage = LocalizationManager.T("Backup.StartFailed");
-                return result;
+                // Движок ibcmd (1.0.0.84): выгрузка без «Конфигуратора» — без окна и лицензии.
+                var ibcmd = scenario.Format == BackupFormat.Cf
+                    ? await IbcmdService.SaveConfigAsync(infobase, primaryPath, scenario.Credential)
+                    : await IbcmdService.DumpAsync(infobase, primaryPath, scenario.Credential);
+                if (!ibcmd.Success)
+                {
+                    result.ErrorMessage = ibcmd.Error ?? LocalizationManager.T("Backup.Failed");
+                    return result;
+                }
+                if (!File.Exists(primaryPath) || new FileInfo(primaryPath).Length == 0)
+                {
+                    result.ErrorMessage = LocalizationManager.T("Ibcmd.EmptyResult");
+                    return result;
+                }
+                // issue #80 «Настройка логирования»: выгрузка резервной копии — направление
+                // CM_BACKUP (INFO пишется при включённых категории и общем CM_ON).
+                Log.Info(LogCategory.Backup, $"Выгрузка ibcmd «{infobase.Name}» → {primaryPath}");
             }
-
-            var dumpInfo = await WaitForCompletionAsync(operation, primaryPath);
-            if (dumpInfo is null || !dumpInfo.Success)
+            else
             {
-                result.ErrorMessage = dumpInfo?.ErrorMessage ?? LocalizationManager.T("Backup.Timeout");
-                return result;
+                var started = OneCLauncher.RunDesignerBatch(infobase, operation, primaryPath, scenario.Credential);
+                if (!started)
+                {
+                    result.ErrorMessage = LocalizationManager.T("Backup.StartFailed");
+                    return result;
+                }
+
+                var dumpInfo = await WaitForCompletionAsync(operation, primaryPath);
+                if (dumpInfo is null || !dumpInfo.Success)
+                {
+                    result.ErrorMessage = dumpInfo?.ErrorMessage ?? LocalizationManager.T("Backup.Timeout");
+                    return result;
+                }
             }
 
             var finalPath = primaryPath;
@@ -149,6 +172,10 @@ public class BackupService : IBackupService
             result.Success = true;
             result.CreatedFiles = created;
             result.PurgedFiles = purged;
+
+            // ПРО CloudBackup: готовый файл получают загрузчики (S3, шифрование).
+            await RunUploadHooksAsync(created, infobase.Name, scenario.Name, "scenario").ConfigureAwait(false);
+
             // Метка последней успешной копии для колонки «Последняя копия» (0.3.9.86).
             if (infobase is not null)
                 infobase.LastBackupUtc = DateTime.UtcNow;
@@ -162,8 +189,35 @@ public class BackupService : IBackupService
         }
     }
 
+    private static async Task RunUploadHooksAsync(IEnumerable<string> files, string infobaseName,
+        string scenarioName, string kind)
+    {
+        foreach (var file in files)
+        {
+            if (string.IsNullOrWhiteSpace(file) || !File.Exists(file))
+                continue;
+            await BackupUploadHooks.RunAsync(
+                new BackupUploadContext(file, infobaseName ?? string.Empty, scenarioName ?? string.Empty, kind))
+                .ConfigureAwait(false);
+        }
+    }
+
     /// <inheritdoc />
     public async Task<BackupRunResult> RestoreAsync(Infobase infobase, string filePath, BackupCredential? credential = null)
+    {
+        // Единая точка проверки опасных операций (G1/G2): права роли и согласование.
+        var gate = Governance.DangerousOperationGate.Check(
+            Governance.DangerousOperationKind.RestoreBackup, infobase?.Name ?? string.Empty, filePath ?? string.Empty);
+        if (gate.IsBlocked)
+            return new BackupRunResult { ErrorMessage = gate.Message };
+
+        var result = await RestoreCoreAsync(infobase, filePath, credential).ConfigureAwait(false);
+        Audit.AuditHub.Write(Audit.AuditActions.DtRestore, infobase?.Name ?? string.Empty, result.Success,
+            filePath + (result.Success ? string.Empty : "; " + result.ErrorMessage));
+        return result;
+    }
+
+    private async Task<BackupRunResult> RestoreCoreAsync(Infobase infobase, string filePath, BackupCredential? credential)
     {
         var result = new BackupRunResult();
         if (infobase is null)

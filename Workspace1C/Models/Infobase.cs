@@ -49,6 +49,13 @@ public class Infobase : INotifyPropertyChanged
     public string Group { get; set; } = string.Empty;
 
     /// <summary>
+    /// Имя общего списка баз отдела, из которого получена база (выпуск 1.0.0.69);
+    /// пусто — база добавлена пользователем. Базы общего списка обновляются
+    /// и удаляются синхронизацией <c>SharedListService</c>.
+    /// </summary>
+    public string SharedSource { get; set; } = string.Empty;
+
+    /// <summary>
     /// Порядок отображения базы внутри группы (меньше — выше в списке).
     /// Используется при перетаскивании между базами.
     /// </summary>
@@ -131,26 +138,87 @@ public class Infobase : INotifyPropertyChanged
         set => SetProperty(ref _isBatchSelected, value);
     }
 
-    private bool _isRunning;
+    private bool _isEnterpriseRunning;
 
     /// <summary>
-    /// База сейчас запущена (индикатор «зелёная точка»): у процесса платформы 1С
-    /// в командной строке обнаружены параметры подключения этой базы. Значение
-    /// обновляется фоновым монитором вью-модели и в файл списка не сохраняется.
+    /// У базы запущен клиент 1С:Предприятие (индикатор «Play» у имени базы): среди
+    /// процессов платформы 1С, подключённых к базе, есть Предприятие — толстый или
+    /// тонкий клиент (<see cref="RunningKindClassifier"/>). Значение обновляется
+    /// фоновым монитором вью-модели и в файл списка не сохраняется.
     /// </summary>
     [System.Text.Json.Serialization.JsonIgnore]
-    public bool IsRunning
+    public bool IsEnterpriseRunning
     {
-        get => _isRunning;
+        get => _isEnterpriseRunning;
         set
         {
-            if (SetProperty(ref _isRunning, value))
+            if (SetProperty(ref _isEnterpriseRunning, value))
             {
+                OnPropertyChanged(nameof(IsRunning));
                 OnPropertyChanged(nameof(IsRunningTooltip));
+                OnPropertyChanged(nameof(RunningModesTooltip));
                 OnPropertyChanged(nameof(RunningStatus));
+                OnPropertyChanged(nameof(EnterpriseRunningStatus));
             }
         }
     }
+
+    private bool _isEnterpriseDebugRunning;
+
+    /// <summary>
+    /// Issue #103: хотя бы один процесс Предприятия базы запущен с ключом
+    /// <c>/DEBUG</c>. Начиная с v1.0.1.54 флаг кодируется цветом самого значка
+    /// «Предприятие» — синий при отладке, оранжевый без (отдельный янтарный
+    /// маркер удалён). Отладка, подцепленная другим сеансом конфигуратора,
+    /// платформа не показывает — системное ограничение, согласовано в issue.
+    /// Значение обновляется фоновым монитором вью-модели и в файл списка
+    /// не сохраняется.
+    /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool IsEnterpriseDebugRunning
+    {
+        get => _isEnterpriseDebugRunning;
+        set
+        {
+            if (SetProperty(ref _isEnterpriseDebugRunning, value))
+            {
+                OnPropertyChanged(nameof(RunningModesTooltip));
+            }
+        }
+    }
+
+    private bool _isConfiguratorRunning;
+
+    /// <summary>
+    /// У базы запущен Конфигуратор (индикатор «ключ» у имени базы): среди процессов
+    /// платформы 1С, подключённых к базе, есть толстый клиент с ключами DESIGNER/CONFIG
+    /// (<see cref="RunningKindClassifier"/>). Значение обновляется фоновым монитором
+    /// вью-модели и в файл списка не сохраняется.
+    /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool IsConfiguratorRunning
+    {
+        get => _isConfiguratorRunning;
+        set
+        {
+            if (SetProperty(ref _isConfiguratorRunning, value))
+            {
+                OnPropertyChanged(nameof(IsRunning));
+                OnPropertyChanged(nameof(IsRunningTooltip));
+                OnPropertyChanged(nameof(RunningModesTooltip));
+                OnPropertyChanged(nameof(RunningStatus));
+                OnPropertyChanged(nameof(ConfiguratorRunningStatus));
+            }
+        }
+    }
+
+    /// <summary>
+    /// База сейчас запущена (индикатор у имени базы): запущен клиент 1С:Предприятие
+    /// и/или Конфигуратор. Вычисляется по флагам режимов; флаги обновляет фоновый
+    /// монитор вью-модели, в файл списка значение не сохраняется.
+    /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool IsRunning => IsEnterpriseRunning || IsConfiguratorRunning;
 
     /// <summary>Подсказка индикатора запуска (для точки у имени базы).</summary>
     public string IsRunningTooltip
@@ -162,6 +230,44 @@ public class Infobase : INotifyPropertyChanged
             return IsNotResponding
                 ? LocalizationManager.T("Infobase.NotRespondingTooltip")
                 : LocalizationManager.T("Infobase.RunningTooltip");
+        }
+    }
+
+    /// <summary>
+    /// Подсказка компактного индикатора режимов запуска: что именно запущено —
+    /// 1С:Предприятие, Конфигуратор или оба; при зависшем процессе (issue #310)
+    /// к тексту добавляется суффикс «процесс не отвечает».
+    /// </summary>
+    public string RunningModesTooltip
+    {
+        get
+        {
+            if (!IsRunning)
+                return string.Empty;
+
+            var text = (IsEnterpriseRunning, IsConfiguratorRunning) switch
+            {
+                (true, true) => LocalizationManager.T("Infobase.RunningBothTooltip"),
+                (true, false) => LocalizationManager.T("Infobase.RunningEnterpriseTooltip"),
+                (false, true) => LocalizationManager.T("Infobase.RunningConfiguratorTooltip"),
+                _ => LocalizationManager.T("Infobase.RunningTooltip")
+            };
+
+            // issue #101: «процесс не отвечает» относится к конкретному режиму —
+            // называем зависший режим, а не оба; при зависании обоих — общий суффикс.
+            var entHung = IsEnterpriseRunning && IsEnterpriseNotResponding;
+            var cfgHung = IsConfiguratorRunning && IsConfiguratorNotResponding;
+            if (entHung && cfgHung)
+                return text + ", " + LocalizationManager.T("Infobase.NotRespondingSuffix");
+            if (entHung)
+                return text + ", " + LocalizationManager.T("Infobase.EnterpriseNotRespondingSuffix");
+            if (cfgHung)
+                return text + ", " + LocalizationManager.T("Infobase.ConfiguratorNotRespondingSuffix");
+            // Issue #103 (v1.0.1.49): суффикс «под отладкой» — процесс Предприятия
+            // запущен с ключом /DEBUG (свой сеанс).
+            if (IsEnterpriseRunning && IsEnterpriseDebugRunning)
+                return text + ", " + LocalizationManager.T("Infobase.DebugRunningSuffix");
+            return text;
         }
     }
 
@@ -211,6 +317,98 @@ public class Infobase : INotifyPropertyChanged
     /// </summary>
     public RunningDotStatus RunningStatus =>
         RunningDotStatusClassifier.Classify(IsRunning, IsNotResponding, NotRespondingStreak);
+
+    private bool _isEnterpriseNotResponding;
+
+    /// <summary>
+    /// Процесс «1С:Предприятие» этой базы не отвечает (завис, issue #101). Пер-режимный
+    /// флаг: раскрашивает ТОЛЬКО чип «Предприятие», точка у имени базы — по общему
+    /// <see cref="IsNotResponding"/>. Обновляется фоновым монитором вью-модели.
+    /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool IsEnterpriseNotResponding
+    {
+        get => _isEnterpriseNotResponding;
+        set
+        {
+            if (SetProperty(ref _isEnterpriseNotResponding, value))
+            {
+                OnPropertyChanged(nameof(RunningModesTooltip));
+                OnPropertyChanged(nameof(EnterpriseRunningStatus));
+            }
+        }
+    }
+
+    private int _enterpriseNotRespondingStreak;
+
+    /// <summary>
+    /// Подряд идущие опросы монитора, в которых процесс «1С:Предприятие» не отвечал
+    /// (issue #101). Сбрасывается в 0, как только процесс отвечает или не запущен.
+    /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public int EnterpriseNotRespondingStreak
+    {
+        get => _enterpriseNotRespondingStreak;
+        set
+        {
+            if (SetProperty(ref _enterpriseNotRespondingStreak, value))
+                OnPropertyChanged(nameof(EnterpriseRunningStatus));
+        }
+    }
+
+    private bool _isConfiguratorNotResponding;
+
+    /// <summary>
+    /// Процесс «Конфигуратор» этой базы не отвечает (завис, issue #101). Пер-режимный
+    /// флаг: раскрашивает ТОЛЬКО чип «Конфигуратор», точка у имени базы — по общему
+    /// <see cref="IsNotResponding"/>. Обновляется фоновым монитором вью-модели.
+    /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool IsConfiguratorNotResponding
+    {
+        get => _isConfiguratorNotResponding;
+        set
+        {
+            if (SetProperty(ref _isConfiguratorNotResponding, value))
+            {
+                OnPropertyChanged(nameof(RunningModesTooltip));
+                OnPropertyChanged(nameof(ConfiguratorRunningStatus));
+            }
+        }
+    }
+
+    private int _configuratorNotRespondingStreak;
+
+    /// <summary>
+    /// Подряд идущие опросы монитора, в которых процесс «Конфигуратор» не отвечал
+    /// (issue #101). Сбрасывается в 0, как только процесс отвечает или не запущен.
+    /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public int ConfiguratorNotRespondingStreak
+    {
+        get => _configuratorNotRespondingStreak;
+        set
+        {
+            if (SetProperty(ref _configuratorNotRespondingStreak, value))
+                OnPropertyChanged(nameof(ConfiguratorRunningStatus));
+        }
+    }
+
+    /// <summary>
+    /// Статус чипа «Предприятие» (issue #101): классификация по СОБСТВЕННОМУ процессу
+    /// Предприятия — завис только Конфигуратор, этот чип остаётся в своём цвете.
+    /// </summary>
+    public RunningDotStatus EnterpriseRunningStatus =>
+        RunningDotStatusClassifier.Classify(
+            IsEnterpriseRunning, IsEnterpriseNotResponding, EnterpriseNotRespondingStreak);
+
+    /// <summary>
+    /// Статус чипа «Конфигуратор» (issue #101): классификация по СОБСТВЕННОМУ процессу
+    /// Конфигуратора — завис только Предприятие, этот чип остаётся в своём цвете.
+    /// </summary>
+    public RunningDotStatus ConfiguratorRunningStatus =>
+        RunningDotStatusClassifier.Classify(
+            IsConfiguratorRunning, IsConfiguratorNotResponding, ConfiguratorNotRespondingStreak);
 
     private DateTime? _lastLaunchDate;
 

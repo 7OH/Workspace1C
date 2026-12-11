@@ -1,5 +1,6 @@
 #if LINUX
 using System;
+using System.Collections.Concurrent;
 using System.IO;
 using System.Linq;
 using System.Collections.Generic;
@@ -76,6 +77,9 @@ namespace Workspace1C.Themes
             if (CurrentFullTheme is not null)
                 CurrentFullTheme.Scheme = scheme;
             ApplyColors(app, scheme, CurrentTheme == DarkThemeName);
+            // Аудит UI P1-2: пастельные кисти строк групп зависят от фона и текста
+            // схемы — после смены темы их нельзя отдавать из старого кэша.
+            InvalidateGroupRowBrushCache();
         }
 
         /// <summary>
@@ -93,9 +97,21 @@ namespace Workspace1C.Themes
                 CurrentFullTheme = ThemeFeatureMap.WithBaseVariant(CurrentFullTheme, dark);
             if (Application.Current is { } app)
                 app.RequestedThemeVariant = dark ? ThemeVariant.Dark : ThemeVariant.Light;
-            ApplyScheme(CurrentScheme);
+
+            // Оптимизация старта (аудит производительности): при НЕизменном варианте темы
+            // палитра уже наложена (ApplyFullTheme/предыдущим ApplyTheme) — повторное
+            // ApplyScheme + ApplyWindowButtonStyle вызывали полную перерисовку всех
+            // DynamicResource-потребителей без пользы (LoginWindow.ApplyActiveTheme
+            // накладывал палитру дважды). Тяжёлое наложение — только при реальной смене.
             if (changed)
+            {
+                ApplyScheme(CurrentScheme);
+                // issue #26 (1.0.1.6): ресурсы кнопок окна должны обновляться при КАЖДОЙ
+                // реальной смене варианта, иначе после переключения Light/Dark остаётся
+                // подложка от прошлой темы.
+                ApplyWindowButtonStyle();
                 ThemeChanged?.Invoke(null, EventArgs.Empty);
+            }
         }
 
         /// <summary>Применяет вариант темы по имени («Light» / «Dark»).</summary>
@@ -167,6 +183,14 @@ namespace Workspace1C.Themes
             CurrentWindowButtonStyle = ThemeFeatureMap.EffectiveButtonStyle(CurrentFullTheme, WindowButtonStyleOverride);
             CurrentIconSet = ThemeFeatureMap.EffectiveIconSet(CurrentFullTheme, IconSetOverride);
             CurrentTheme = CurrentFullTheme.IsDark ? DarkThemeName : LightThemeName;
+            // Issue #107: базовый вариант задаётся ВСЕГДА явно. ApplyFullTheme раньше не
+            // трогал RequestedThemeVariant — при дефолтных настройках (устаревший Theme
+            // пуст → ResolveDarkVariant == null) вариант оставался Default из App.axaml,
+            // и Fluent-контролы резолвили цвета содержимого по СИСТЕМНОЙ теме: на тёмной
+            // Linux-системе кнопки получали белый текст на ярких подложках светлой
+            // палитры приложения. Легкая тема по умолчанию — поэтому Light при IsDark=false.
+            if (Application.Current is { } app)
+                app.RequestedThemeVariant = CurrentFullTheme.IsDark ? ThemeVariant.Dark : ThemeVariant.Light;
             ApplyScheme(CurrentFullTheme.Scheme);
             ApplyWindowButtonStyle();
             ApplyIconSet();
@@ -183,8 +207,16 @@ namespace Workspace1C.Themes
         {
             if (Application.Current is not { } app)
                 return;
-            var metrics = ThemeFeatureMap.ButtonMetrics(CurrentWindowButtonStyle);
+            // issue #26: в тёмной теме подложка наведения кнопок окна — полупрозрачный
+            // белый, а не «дневная» яркая заливка (#E2E8F0/#FFF3CD — выглядела белой).
+            var dark = CurrentTheme == DarkThemeName;
+            var metrics = ThemeFeatureMap.ButtonMetrics(CurrentWindowButtonStyle, dark);
             app.Resources[ThemeFeatureMap.WindowButtonHoverBrushKey] = ParseBrush(metrics.HoverHex);
+            // issue #26 (7OH, 2026-10-29): подложка наведения кнопок окна при НЕАКТИВНОМ
+            // окне — приглушённая (тёмный slate в тёмной теме), чтобы на тёмной шапке
+            // карточки кнопки не «светились белым».
+            app.Resources[ThemeFeatureMap.WindowButtonInactiveHoverBrushKey] =
+                ParseBrush(ThemeFeatureMap.InactiveHoverHex(CurrentWindowButtonStyle, dark));
             app.Resources[ThemeFeatureMap.WindowButtonCloseHoverBrushKey] = ParseBrush(metrics.CloseHoverHex);
             // Цвета «светофора» macOS (Задача 3): жёлтый круг «свернуть» и зелёный
             // «развернуть». У остальных стилей поля null — кнопки используют общую
@@ -292,11 +324,44 @@ namespace Workspace1C.Themes
         public static ColorScheme? GetBuiltInScheme(string themeName)
             => themeName == DarkThemeName ? ColorScheme.CreateDark() : ColorScheme.CreateLight();
 
-        /// <summary>Шрифт интерфейса по умолчанию.</summary>
-        public const string DefaultFontFamily = "Segoe UI";
+        /// <summary>
+        /// Шрифт интерфейса по умолчанию для Avalonia-сборки. Linux получает
+        /// системный стек Inter/Noto/DejaVu, macOS — SF Pro Text/Helvetica Neue.
+        /// Windows-сборка использует WPF-версию ThemeManager с «Segoe UI».
+        /// </summary>
+        public static readonly string DefaultFontFamily = ResolveDefaultFontFamily();
+
+        private static string ResolveDefaultFontFamily()
+        {
+            if (System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform(
+                    System.Runtime.InteropServices.OSPlatform.OSX))
+                return "SF Pro Text, Helvetica Neue";
+            return "Inter, Noto Sans, DejaVu Sans, sans-serif";
+        }
+
         public const double DefaultFontSize = 13;
         public const string DefaultFontWeight = "Normal";
         public const string DefaultFontStyle = "Normal";
+
+        /// <summary>
+        /// Единый моноширинный стек (аудит UI P2a): журналы, код, технические значения.
+        /// </summary>
+        public const string DefaultMonospaceFontFamily =
+            "Cascadia Mono, Consolas, DejaVu Sans Mono, Liberation Mono, monospace";
+
+        // ---- Токены размеров шрифта (аудит UI P2a) ----
+        /// <summary>Мелкие подписи, бейджи, сноски.</summary>
+        public const double FontSizeCaption = 11;
+        /// <summary>Вторичный текст: подсказки, пояснения, статусы.</summary>
+        public const double FontSizeSecondary = 12;
+        /// <summary>Основной текст интерфейса.</summary>
+        public const double FontSizeBody = 13;
+        /// <summary>Заголовок секции/подзаголовок окна.</summary>
+        public const double FontSizeSubtitle = 15;
+        /// <summary>Заголовок окна.</summary>
+        public const double FontSizeTitle = 18;
+        /// <summary>Крупный заголовок страницы/пустого состояния.</summary>
+        public const double FontSizePage = 24;
 
         /// <summary>
         /// Применяет настройки шрифта к элементу управления. Свойства шрифта в Avalonia
@@ -330,6 +395,14 @@ namespace Workspace1C.Themes
         public static void ApplyFontToAllWindows(
             string fontFamily, double fontSize, string fontWeight, string fontStyle)
         {
+            // Ресурс UiFontFamily (аудит UI 1.0.1.10, п. 1.9): окна следуют ему через
+            // стиль в App.axaml, поэтому новые диалоги, открытые после смены шрифта,
+            // тоже наследуют выбор пользователя без перезапуска.
+            if (Application.Current is { } app)
+            {
+                var family = string.IsNullOrWhiteSpace(fontFamily) ? DefaultFontFamily : fontFamily;
+                app.Resources["UiFontFamily"] = new FontFamily(family);
+            }
             if (Application.Current?.ApplicationLifetime is not IClassicDesktopStyleApplicationLifetime desktop)
                 return;
             foreach (Window window in desktop.Windows)
@@ -522,7 +595,292 @@ namespace Workspace1C.Themes
                 }
             }
 
+            // Issue #193: единая непрозрачная поверхность дочерних окон. В тёмной теме —
+            // CardBackgroundColor (#1E293B, как у главного окна), в светлой —
+            // ContentBackgroundColor. Полупрозрачная «стеклянная» подложка давала #252C3D
+            // поверх белого рабочего стола. Кисть пересоздаётся при каждой схеме, поэтому
+            // DynamicResource/Observe в окнах обновляются сами.
+            if (TryParseColor(ChildWindowSurfacePolicy.ResolveHex(scheme, dark), out var childSurfaceColor))
+                app.Resources[ChildWindowSurfacePolicy.BrushKey] = new SolidColorBrush(childSurfaceColor);
+
+            // Контрастный текст на акцентной и на выбранной (TreeSelected) заливке
+            // выбирается по WCAG-контрасту с фактическим фоном (issue #26): у светлого
+            // акцента — чёрный, у тёмного пользовательского акцента — белый. Иначе
+            // шапки окон, кнопки «на акценте» и выбранная вкладка левой панели
+            // настроек теряют читаемость в тёмной теме.
+            SetContrastBrush(app, scheme, dark, "AccentTextBrush", "AccentColor");
+            SetContrastBrush(app, scheme, dark, "TreeSelectedTextBrush", "TreeSelectedColor");
+            // Выбранный пункт навигации/вкладки (аудит UI P1-1): фон — акцент
+            // темы, подмешанный к фону содержимого, текст — WCAG-контраст к нему.
+            SetNavSelectedBrushes(app, scheme, dark);
+
+            // Текст на плашке избранного (issue #61): контраст по WCAG к фактическому
+            // FavoriteColor — номера Alt+N и подписи бейджей читаемы в обеих темах
+            // и в пользовательских схемах с тёмным янтарём.
+            SetContrastBrush(app, scheme, dark, "FavoriteTextBrush", "FavoriteColor");
+
+            // Текст на акцентных кнопках и плитках (issue #26): из палитры TextOnAccentColor
+            // приходит фиксированный белый и теряет читаемость на тёмных акцентах
+            // пользовательских схем (например #AF6B1D — белый даёт лишь 4.25:1).
+            // Issue #107 п.2: если пользователь явно задал цвет «Текст на акцентном
+            // фоне» и он читаем (контраст к акценту ≥ 3:1) — берём его как есть;
+            // иначе прежний WCAG-пересчёт (сохраняет исправление issue #26).
+            SetTextOnAccentBrush(app, scheme, dark);
+            // Текст на тёмных панелях (статус-бар, меню выбора окна): контраст по WCAG
+            // к фактическому SidebarColor — SidebarBrush всегда тёмный, но пользовательская
+            // схема может его осветлить (issue #26).
+            SetContrastBrush(app, scheme, dark, "SidebarTextBrush", "SidebarColor");
+
+            // Issue #107: кисти содержимого Fluent-кнопок перекрываются цветом текста
+            // схемы — страховка читаемого текста при любом рассогласовании варианта
+            // темы и палитры (см. ApplyFluentForeground).
+            ApplyFluentForeground(app, scheme, dark);
+
             ApplyFluentAccent(app, scheme, dark);
+        }
+
+        /// <summary>
+        /// Перекрывает кисти содержимого кнопочных контролов Fluent цветом текста схемы
+        /// (issue #107, комментарий 7OH 2026-11-07: «куча кнопок с белым текстом при яркой
+        /// подложке»; v1.0.1.44 — «Результата не замечено»). FluentTheme v11 берёт их из
+        /// словарей варианта темы (ThemeDictionaries), и при рассогласовании варианта
+        /// (например Default на тёмной системе) и светлой палитры приложения текст
+        /// оставался белым на ярких подложках. Перекрытие ставится в
+        /// <c>Application.Resources</c>, которые по порядку поиска ресурсов Avalonia
+        /// (Application.Resources → Application.Styles) ВЫШЕ словарей FluentTheme, поэтому
+        /// действует всегда. Перечень ключей — по ControlTheme контролов Avalonia 11.3
+        /// (FluentControlResources.xaml): Button (ButtonForeground*), ToggleButton
+        /// (ToggleButtonForeground*, обычные состояния), RepeatButton
+        /// (RepeatButtonForeground*); в v1.0.1.44 покрывался только Button — Toggle- и
+        /// Repeat-кнопки оставались с белым текстом Fluent. Disabled-варианты не трогаются:
+        /// приглушённый цвет Fluent читаем в обеих темах. Для акцентных кнопок Fluent
+        /// (:accent, ключи AccentButtonForeground* — фиксированный белый Fluent в ОБОИХ
+        /// вариантах) текст — WCAG-контраст к фактическому акценту схемы, как
+        /// TextOnAccentBrush: иначе на светлом акценте белый текст нечитаем.
+        /// </summary>
+        private static void ApplyFluentForeground(Application app, ColorScheme scheme, bool dark)
+        {
+            var textHex = scheme.PaletteValue(dark, "TextPrimaryColor");
+            if (string.IsNullOrWhiteSpace(textHex) || !TryParseColor(textHex, out var textColor))
+                return;
+            var textBrush = new SolidColorBrush(textColor);
+
+            // Обычные состояния кнопочных контролов Fluent: цвет текста схемы.
+            SetFluentBrushes(app, textBrush,
+                "ButtonForeground",
+                "ButtonForegroundPointerOver",
+                "ButtonForegroundPressed",
+                "ToggleButtonForeground",
+                "ToggleButtonForegroundPointerOver",
+                "ToggleButtonForegroundPressed",
+                "RepeatButtonForeground",
+                "RepeatButtonForegroundPointerOver",
+                "RepeatButtonForegroundPressed");
+
+            // Акцентные кнопки Fluent: тот же выбор цвета, что и TextOnAccentBrush
+            // (issue #107 п.2): пользовательский TextOnAccentColor при контрасте ≥ 3:1,
+            // иначе WCAG-контраст к фактическому акценту. Если акцента в палитре нет —
+            // ключи не трогаются (остаётся белый Fluent, как раньше).
+            var accentHex = scheme.PaletteValue(dark, "AccentColor");
+            if (!string.IsNullOrWhiteSpace(accentHex) && TryParseColor(accentHex, out _)
+                && TryParseColor(ResolveOnAccentHex(scheme, dark, accentHex), out var onAccentColor))
+            {
+                SetFluentBrushes(app, new SolidColorBrush(onAccentColor),
+                    "AccentButtonForeground",
+                    "AccentButtonForegroundPointerOver",
+                    "AccentButtonForegroundPressed");
+            }
+        }
+
+        /// <summary>Кладёт кисть в ресурсы приложения под перечнем ключей Fluent.</summary>
+        private static void SetFluentBrushes(Application app, IBrush brush, params string[] keys)
+        {
+            foreach (var key in keys)
+                app.Resources[key] = brush;
+        }
+
+        // ---- Строка группы (аудит UI P1-2): пастельные кисти из цвета группы ----
+
+        /// <summary>Кэш кистей строк групп: ключ включает вид кисти, вариант темы,
+        /// фон/текст схемы и цвет группы — смена темы даёт новые ключи.</summary>
+        private static readonly ConcurrentDictionary<string, SolidColorBrush> GroupRowBrushCache =
+            new(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>
+        /// Текущая доля цвета группы в фоне строки-папки (issue #145): 0..1.
+        /// Задаётся настройкой «Доля цвета папки» (0–100 %) через
+        /// <see cref="ConfigureGroupRowTint"/>; по умолчанию —
+        /// <see cref="ColorScheme.GroupRowTintWeight"/> (30 %).
+        /// </summary>
+        public static double GroupRowTintWeight { get; private set; } = ColorScheme.GroupRowTintWeight;
+
+        /// <summary>
+        /// Текущая доля цвета группы в фоне строки-папки при наведении (issue #145): 0..1.
+        /// Задаётся настройкой «Доля цвета папки при наведении»; по умолчанию —
+        /// <see cref="ColorScheme.GroupRowHoverTintWeight"/> (45 %).
+        /// </summary>
+        public static double GroupRowHoverTintWeight { get; private set; } = ColorScheme.GroupRowHoverTintWeight;
+
+        /// <summary>
+        /// Доли цвета строки-папки изменились (issue #145): уже построенные узлы дерева
+        /// уведомляют привязки о пересчёте кистей без перезапуска.
+        /// </summary>
+        public static event EventHandler? GroupRowTintChanged;
+
+        /// <summary>
+        /// Применяет доли цвета строки-папки из настроек (issue #145): проценты 0–100
+        /// клампятся, кэш кистей сбрасывается, подписчики получают
+        /// <see cref="GroupRowTintChanged"/>. Значение 0 — цвет группы не подмешивается,
+        /// 100 — строка окрашена чистым цветом группы.
+        /// </summary>
+        public static void ConfigureGroupRowTint(int idlePercent, int hoverPercent)
+        {
+            var idle = Math.Clamp(idlePercent, 0, 100) / 100.0;
+            var hover = Math.Clamp(hoverPercent, 0, 100) / 100.0;
+            var changed = Math.Abs(GroupRowTintWeight - idle) > 0.0001
+                || Math.Abs(GroupRowHoverTintWeight - hover) > 0.0001;
+            GroupRowTintWeight = idle;
+            GroupRowHoverTintWeight = hover;
+            InvalidateGroupRowBrushCache();
+            if (changed)
+                GroupRowTintChanged?.Invoke(null, EventArgs.Empty);
+        }
+
+        /// <summary>Сбрасывает кэш кистей строк групп (после смены темы/схемы).</summary>
+        internal static void InvalidateGroupRowBrushCache() => GroupRowBrushCache.Clear();
+
+        /// <summary>
+        /// Фон строки группы (аудит UI P1-2, issue #145): цвет группы, подмешанный к фону
+        /// содержимого темы (ContentBackground, при отсутствии — CardBackground)
+        /// в пропорции <see cref="GroupRowTintWeight"/> (по умолчанию 30 %).
+        /// </summary>
+        public static SolidColorBrush GetGroupRowBackgroundBrush(string groupHex)
+            => GetGroupRowBrush("bg", groupHex, GroupRowTintWeight);
+
+        /// <summary>
+        /// Фон строки группы при наведении: та же смесь с долей
+        /// <see cref="GroupRowHoverTintWeight"/> (по умолчанию 45 %).
+        /// </summary>
+        public static SolidColorBrush GetGroupRowHoverBrush(string groupHex)
+            => GetGroupRowBrush("hover", groupHex, GroupRowHoverTintWeight);
+
+        /// <summary>
+        /// Текст строки группы: TextPrimary темы, если он даёт ≥ 4.5:1 к фактическому
+        /// фону строки при текущей доле цвета; иначе — чёрный/белый с максимальным
+        /// контрастом (WCAG). При 100 % цвета фолбэк гарантирует читаемость.
+        /// </summary>
+        public static SolidColorBrush GetGroupRowTextBrush(string groupHex)
+        {
+            var (surface, textPrimary) = GroupRowThemeColors();
+            var hex = ColorScheme.GroupRowTextHex(groupHex, surface, textPrimary, GroupRowTintWeight);
+            return GroupRowBrushCache.GetOrAdd(
+                $"text|{CurrentTheme}|{surface}|{textPrimary}|{GroupRowTintWeight}|{groupHex}",
+                _ => CreateFrozenBrush(hex));
+        }
+
+        /// <summary>
+        /// Кисть вертикальной полосы-идентификатора (3 px) строки группы: исходный
+        /// цвет группы без смешения — сохраняет узнаваемость пользовательского цвета.
+        /// </summary>
+        public static SolidColorBrush GetGroupRowStripeBrush(string groupHex)
+        {
+            var hex = ColorScheme.GroupRowStripeHex(groupHex);
+            return GroupRowBrushCache.GetOrAdd(
+                $"stripe|{CurrentTheme}|{hex}",
+                _ => CreateFrozenBrush(hex));
+        }
+
+        /// <summary>Фон содержимого и первичный текст активной схемы (фолбэк — светлая тема).</summary>
+        private static (string Surface, string TextPrimary) GroupRowThemeColors()
+        {
+            var dark = CurrentTheme == DarkThemeName;
+            var surface = CurrentScheme.PaletteValue(dark, "ContentBackgroundColor");
+            if (string.IsNullOrWhiteSpace(surface))
+                surface = CurrentScheme.PaletteValue(dark, "CardBackgroundColor");
+            if (string.IsNullOrWhiteSpace(surface))
+                surface = dark ? "#0F172A" : "#F1F5F9";
+            var textPrimary = CurrentScheme.PaletteValue(dark, "TextPrimaryColor");
+            if (string.IsNullOrWhiteSpace(textPrimary))
+                textPrimary = dark ? "#F1F5F9" : "#000000";
+            return (surface, textPrimary);
+        }
+
+        private static SolidColorBrush GetGroupRowBrush(string kind, string groupHex, double weight)
+        {
+            var (surface, _) = GroupRowThemeColors();
+            var key = $"{kind}|{CurrentTheme}|{surface}|{weight}|{groupHex}";
+            return GroupRowBrushCache.GetOrAdd(key, _ =>
+            {
+                var hex = ColorScheme.GroupRowBackgroundHex(groupHex, surface, weight);
+                return CreateFrozenBrush(hex);
+            });
+        }
+
+        private static SolidColorBrush CreateFrozenBrush(string hex)
+        {
+            var color = TryParseColor(hex, out var parsed) ? parsed : Colors.Transparent;
+            return new SolidColorBrush(color);
+        }
+
+        /// <summary>
+        /// Кисти выбранного пункта навигации (аудит UI P1-1): фон получается
+        /// подмешиванием 14 % акцента схемы к фону содержимого, текст —
+        /// WCAG-контраст к этому фону (≥ 4.5:1 для любой схемы). Фиксированные
+        /// янтарные литералы не используются — цвет следует за акцентом темы.
+        /// </summary>
+        private static void SetNavSelectedBrushes(Application app, ColorScheme scheme, bool dark)
+        {
+            var accentHex = scheme.PaletteValue(dark, "AccentColor");
+            var backgroundHex = scheme.PaletteValue(dark, "ContentBackgroundColor");
+            if (string.IsNullOrWhiteSpace(accentHex) || !TryParseColor(accentHex, out _))
+                return;
+            if (string.IsNullOrWhiteSpace(backgroundHex) || !TryParseColor(backgroundHex, out _))
+                return;
+
+            var navHex = ColorScheme.NavSelectedBackgroundHex(accentHex, backgroundHex);
+            if (TryParseColor(navHex, out var navColor))
+                app.Resources["NavSelectedBrush"] = new SolidColorBrush(navColor);
+            if (TryParseColor(ColorScheme.ContrastTextHex(navHex), out var textColor))
+                app.Resources["NavSelectedTextBrush"] = new SolidColorBrush(textColor);
+        }
+
+        /// <summary>Выставляет кисть, контрастную заданному цвету палитры (WCAG 4.5:1).</summary>
+        private static void SetContrastBrush(Application app, ColorScheme scheme, bool dark,
+            string brushKey, string colorKey)
+        {
+            var hex = scheme.PaletteValue(dark, colorKey);
+            if (string.IsNullOrWhiteSpace(hex) || !TryParseColor(hex, out _))
+                return;
+            if (TryParseColor(ColorScheme.ContrastTextHex(hex), out var color))
+                app.Resources[brushKey] = new SolidColorBrush(color);
+        }
+
+        /// <summary>
+        /// Issue #107 п.2: кисть текста на акцентном фоне. Пользовательский цвет
+        /// TextOnAccentColor (отличающийся от встроенного дефолта #FFFFFF, т.е. явно
+        /// заданный в настройках схемы) имеет приоритет при контрасте к фактическому
+        /// акценту ≥ 3:1; иначе прежний WCAG-пересчёт (фолбэк, сохраняющий
+        /// исправление issue #26 для тёмных акцентов).
+        /// </summary>
+        private static void SetTextOnAccentBrush(Application app, ColorScheme scheme, bool dark)
+        {
+            var accentHex = scheme.PaletteValue(dark, "AccentColor");
+            if (string.IsNullOrWhiteSpace(accentHex) || !TryParseColor(accentHex, out _))
+                return;
+            if (TryParseColor(ResolveOnAccentHex(scheme, dark, accentHex), out var color))
+                app.Resources["TextOnAccentBrush"] = new SolidColorBrush(color);
+        }
+
+        /// <summary>
+        /// Issue #107 п.2: выбор HEX цвета текста на акцентном фоне — пользовательский
+        /// TextOnAccentColor (если явно задан) при контрасте ≥ 3:1, иначе WCAG-фолбэк.
+        /// </summary>
+        private static string ResolveOnAccentHex(ColorScheme scheme, bool dark, string accentHex)
+        {
+            var customHex = scheme.PaletteValue(dark, "TextOnAccentColor");
+            var isCustom = !string.IsNullOrWhiteSpace(customHex)
+                && !string.Equals(customHex.Trim(), "#FFFFFF", StringComparison.OrdinalIgnoreCase);
+            return ColorScheme.ResolveTextOnAccentHex(isCustom ? customHex : null, accentHex);
         }
 
         /// <summary>

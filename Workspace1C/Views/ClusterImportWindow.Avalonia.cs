@@ -39,18 +39,21 @@ namespace Workspace1C
     /// </summary>
     public partial class ClusterImportWindow : ModalWindowBase
     {
+        private readonly IRacClient _rac;
         private readonly ClusterImportViewModel _vm;
         private readonly IInfobaseRepository _repository;
         private readonly ComboBox _clusterCombo;
         private readonly ComboBox _serverCombo;
         private readonly TextBlock _summaryText;
         private readonly TextBlock _duplicateSummaryText;
+        private TextBlock? _actionHintText;
         private readonly ProgressBar _progressBar;
         private readonly Button _connectButton;
         private readonly Button _loadBasesButton;
         private readonly Button _selectAllButton;
         private readonly Button _selectNoneButton;
         private readonly Button _importButton;
+        private readonly Button _closeButton;
 
         /// <param name="rac">Клиент rac (кластеры, «cluster info», базы кластера).</param>
         /// <param name="repository">Репозиторий настроек (адрес/порт/логин RAS сохраняются при успешном подключении).</param>
@@ -76,6 +79,7 @@ namespace Workspace1C
         {
             AvaloniaXamlLoader.Load(this);
 
+            _rac = rac;
             _repository = repository;
 
             _vm = new ClusterImportViewModel(
@@ -87,7 +91,15 @@ namespace Workspace1C
             Title = LocalizationManager.T("ClusterImport.Title");
             DataContext = _vm;
             _vm.PropertyChanged += OnVmPropertyChanged;
-            Closed += (_, _) => _vm.PropertyChanged -= OnVmPropertyChanged;
+            // Подсказка над кнопкой «Импортировать» зависит и от числа строк.
+            System.Collections.Specialized.NotifyCollectionChangedEventHandler onRows = (_, _) =>
+                UpdateCommandStates();
+            _vm.Rows.CollectionChanged += onRows;
+            Closed += (_, _) =>
+            {
+                _vm.PropertyChanged -= OnVmPropertyChanged;
+                _vm.Rows.CollectionChanged -= onRows;
+            };
 
             // ---- Выбор сервера из справочника (issue #27): адрес/порт/логин/пароль
             // заполняются из записи через SelectedServer. ----
@@ -158,11 +170,11 @@ namespace Workspace1C
 
             // ---- Кнопки (паттерн BaseSelectionWindow: строятся в коде, хост — в разметке). ----
             // Пароль приходит из выбранной записи справочника (issue #27) — PasswordBox нет.
-            _connectButton = BuildActionButton(LocalizationManager.T("ClusterImport.Connect"), "🔌",
-                () => _ = ConnectAndSaveAsync());
+            _connectButton = BuildActionButton(LocalizationManager.T("ClusterImport.Connect"), "IconLink",
+                () => _ = SafeConnectAndSaveAsync());
             this.FindControl<ContentControl>("ConnectHost")!.Content = _connectButton;
 
-            _loadBasesButton = BuildActionButton(LocalizationManager.T("ClusterImport.LoadBases"), "⟳",
+            _loadBasesButton = BuildActionButton(LocalizationManager.T("ClusterImport.LoadBases"), "IconRefresh",
                 () => _vm.LoadBases());
             this.FindControl<ContentControl>("LoadHost")!.Content = _loadBasesButton;
 
@@ -175,11 +187,20 @@ namespace Workspace1C
             bulk.Children.Add(_selectNoneButton);
             this.FindControl<ContentControl>("BulkHost")!.Content = bulk;
 
+            // «Импортировать» — единственная кнопка действия (миграция вынесена
+            // в отдельное окно «Миграция между кластерами 1С», issue #41).
             _importButton = BuildImportButton();
             this.FindControl<ContentControl>("ImportHost")!.Content = _importButton;
 
+            // «Закрыть» (issue #41): отодвинута дальше, красный шрифт и иконка — по образцу
+            // Windows-версии (окно не обязан закрывать только системной кнопкой).
+            _closeButton = BuildCloseButton();
+            this.FindControl<ContentControl>("CloseHost")!.Content = _closeButton;
+
             // Открытие из окна «Серверы 1С» (issue #27): выбранный сервер + автоподключение.
             _connectButton.IsEnabled = _vm.HasAvailableServers;
+            _actionHintText = this.FindControl<TextBlock>("ActionHintText")!;
+            UpdateCommandStates();
             if (initialServer is not null)
                 _ = _vm.InitializeFromServer(initialServer, autoConnect, initialClusterId);
         }
@@ -200,16 +221,37 @@ namespace Workspace1C
                 SaveRacSettings();
         }
 
+        /// <summary>
+        /// «Подключиться» с гарантией обработки исключений (аудит гонок): ConnectAsync
+        /// сам глотает ошибки rac, но сбои сохранения настроек и прочие исключения не
+        /// должны уходить в «ничто» — показываем их пользователем через IDialogService.
+        /// </summary>
+        private async System.Threading.Tasks.Task SafeConnectAndSaveAsync()
+        {
+            try
+            {
+                await ConnectAndSaveAsync();
+            }
+            catch (Exception ex)
+            {
+                AppServices.GetRequiredService<IDialogService>()
+                    .ShowError(ex.Message, Title);
+            }
+        }
+
         private void OnImportClick()
         {
-            _vm.ImportCommand.Execute(null);
-            if (_vm.SelectedBases.Count == 0)
+            // Проверка выбора ДО запуска команды (аудит гонок): ранее команда выполнялась
+            // первой, а счётчик проверялся после — при пустом выборе импорт всё равно
+            // проходил с ложным «ничего не выбрано» после закрытия.
+            if (_vm.ReadyToImportCount == 0)
             {
                 AppServices.GetRequiredService<IDialogService>()
                     .ShowInfo(LocalizationManager.T("Selection.NothingSelected"), Title);
                 return;
             }
 
+            _vm.ImportCommand.Execute(null);
             DialogResult = true;
             Close();
         }
@@ -233,6 +275,7 @@ namespace Workspace1C
                     SyncSelectedCluster();
                     break;
                 case nameof(ClusterImportViewModel.ReadyToImportCount):
+                case nameof(ClusterImportViewModel.CheckedCount):
                 case nameof(ClusterImportViewModel.DuplicateCount):
                     UpdateSummary();
                     UpdateCommandStates();
@@ -255,6 +298,13 @@ namespace Workspace1C
             _selectNoneButton.IsEnabled = !busy;
             _importButton.IsEnabled = !busy && _vm.ReadyToImportCount > 0;
             _progressBar.IsVisible = busy;
+            // Причина недоступности кнопки «Импортировать» — над кнопками.
+            if (_actionHintText is not null)
+            {
+                var hint = _vm.ActionHint;
+                _actionHintText.Text = hint;
+                _actionHintText.IsVisible = !string.IsNullOrEmpty(hint);
+            }
         }
 
         /// <summary>
@@ -297,13 +347,26 @@ namespace Workspace1C
 
         private Button BuildImportButton()
         {
-            var button = BuildActionButton(LocalizationManager.T("ClusterImport.ImportButton"), "⇩", OnImportClick);
-            button.Background = new SolidColorBrush(Color.Parse("#06B6D4"));
-            button.Foreground = Brushes.White;
+            // Жёсткая циановая заливка и белый текст убраны: акцент темы (issue #26).
+            // Импорт — основное действие окна, поэтому акцентная кнопка SemiBold.
+            var button = BuildActionButton(LocalizationManager.T("ClusterImport.ImportButton"),
+                "IconUpload", OnImportClick, "TextOnAccentBrush", primary: true);
             return button;
         }
 
-        private Button BuildActionButton(string text, string icon, Action onClick)
+        /// <summary>«Закрыть»: отодвинута дальше (хост CloseHost справа),
+        /// красный шрифт и иконка — по образцу Windows-версии.</summary>
+        private Button BuildCloseButton()
+        {
+            var button = BuildActionButton(LocalizationManager.T("Common.Close"), "IconClose", () => Close(), "ErrorBrush");
+            ThemeBrushes.Bind(button, Button.BackgroundProperty, "ItemHoverBrush");
+            // Красный шрифт — на семантической кисти темы (аудит UI, п. 2.9).
+            ThemeBrushes.Bind(button, Button.ForegroundProperty, "ErrorBrush");
+            return button;
+        }
+
+        private Button BuildActionButton(string text, string icon, Action onClick,
+            string iconBrushKey = "TextPrimaryBrush", bool primary = false)
         {
             var button = new Button
             {
@@ -313,17 +376,33 @@ namespace Workspace1C
                     Spacing = 6,
                     Children =
                     {
-                        new TextBlock { Text = icon, VerticalAlignment = VerticalAlignment.Center },
+                        BuildIconOrGlyph(icon, UiMetrics.IconControl, iconBrushKey),
                         new TextBlock { Text = text, VerticalAlignment = VerticalAlignment.Center }
                     }
                 },
                 Padding = new Thickness(12, 5)
             };
-            button.Styled(ControlThemes.ModernButton);
-            ThemeBrushes.Bind(button, Button.BackgroundProperty, "ItemHoverBrush");
+            if (primary)
+            {
+                button.Styled(ControlThemes.DialogConfirmButton);
+            }
+            else
+            {
+                button.Styled(ControlThemes.ModernButton);
+                ThemeBrushes.Bind(button, Button.BackgroundProperty, "ItemHoverBrush");
+            }
             button.Click += (_, _) => onClick();
             return button;
         }
+
+        /// <summary>
+        /// Содержимое кнопки: ключ <c>Icon*</c> — векторная иконка набора темы (P1a),
+        /// иначе — текстовый глиф для обратной совместимости с остальными кнопками окна.
+        /// </summary>
+        private static Control BuildIconOrGlyph(string icon, double size, string brushKey)
+            => icon.StartsWith("Icon", StringComparison.Ordinal)
+                ? IconHelper.MakeIcon(icon, size, brushKey)
+                : new TextBlock { Text = icon, VerticalAlignment = VerticalAlignment.Center };
 
         private Button BuildSecondaryButton(string text, Action onClick)
         {

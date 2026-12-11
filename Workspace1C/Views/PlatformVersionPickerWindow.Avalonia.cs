@@ -1,4 +1,4 @@
-#if LINUX
+﻿#if LINUX
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -30,6 +30,8 @@ namespace Workspace1C
         private bool _sortAscending; // по умолчанию — свежие версии сверху
         private string _archFilter = "all";
         private bool _isRestoringSelection; // перестроение дерева: гасим SelectionChanged(null) (#304)
+        // Статус по каждой версии (issue #135): «оснастка найдена/не найдена».
+        private readonly IReadOnlyDictionary<string, string>? _statusByVariant;
 
         // Целевой узел для первичного выделения текущей версии (и его предки).
         private PlatformVersionGroup? _initialLeaf;
@@ -43,7 +45,21 @@ namespace Workspace1C
         private readonly ToggleButton _sortAsc = new();
         private readonly ToggleButton _sortDesc = new() { IsChecked = true };
 
-        public PlatformVersionPickerWindow(IEnumerable<string> installedPlatformVersions, string currentVersion)
+        /// <param name="installedPlatformVersions">Варианты версий для выбора.</param>
+        /// <param name="currentVersion">Текущая (сохранённая) версия — подсвечивается в дереве.</param>
+        /// <param name="useProvidedVersionsOnly">
+        /// true — показывать только переданный список (issue #135: внешняя консоль предлагает
+        /// лишь переданные версии), не подмешивая все установленные.
+        /// </param>
+        /// <param name="statusByVariant">
+        /// Статус по каждой версии (issue #135): «оснастка найдена: 1CV8Servers64.msc» или
+        /// «оснастка не найдена» — показывается справа от названия сборки. null — без статусов.
+        /// </param>
+        public PlatformVersionPickerWindow(
+            IEnumerable<string> installedPlatformVersions,
+            string currentVersion,
+            bool useProvidedVersionsOnly = false,
+            IReadOnlyDictionary<string, string>? statusByVariant = null)
         {
             Title = LocalizationManager.T("PlatformVersionPicker.Title");
             Width = 520;
@@ -52,9 +68,11 @@ namespace Workspace1C
             MinHeight = 400;
 
             _currentVersion = currentVersion ?? "";
+            _statusByVariant = statusByVariant;
 
             var extras = PlatformVersionService.GetAdditionalSearchPaths();
-            _allInfos = PlatformVersionService.FindInstalledVersionInfos(extras);
+            if (!useProvidedVersionsOnly)
+                _allInfos = PlatformVersionService.FindInstalledVersionInfos(extras);
             if (_allInfos.Count == 0 && installedPlatformVersions != null)
             {
                 _allInfos = installedPlatformVersions
@@ -171,7 +189,7 @@ namespace Workspace1C
                 Padding = new Thickness(8, 6),
                 Margin = new Thickness(0, 0, 0, 8),
                 BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(6),
+                CornerRadius = new CornerRadius(8),
                 Child = topGrid
             };
             ThemeBrushes.Bind(top, Border.BackgroundProperty, "CardBackgroundColorBrush");
@@ -245,7 +263,7 @@ namespace Workspace1C
                     Padding = new Thickness(4)
                 },
                 BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(6)
+                CornerRadius = new CornerRadius(8)
             };
             // Фон и рамка карточки дерева из ресурсов темы
             // (PlatformVersionPickerWindow.xaml:183): без привязки рамка была
@@ -285,13 +303,13 @@ namespace Workspace1C
                 // зелёный куб, x32 сплошной фиолетовый, без метки синее окно.
                 var (iconKey, iconColor) = node.Kind switch
                 {
-                    PlatformNodeKind.Line => ("IconFolder", "#F59E0B"),
-                    PlatformNodeKind.BuildGroup => ("IconFolderOpen", "#3B82F6"),
-                    PlatformNodeKind.LeafX64 => ("IconCubeOutline", "#22C55E"),
-                    PlatformNodeKind.LeafX32 => ("IconCube", "#8B5CF6"),
-                    _ => ("IconApplication", "#0EA5E9")
+                    PlatformNodeKind.Line => ("IconFolder", "@WarningBrush"),
+                    PlatformNodeKind.BuildGroup => ("IconFolderOpen", "@InfoBrush"),
+                    PlatformNodeKind.LeafX64 => ("IconCubeOutline", "@SuccessBrush"),
+                    PlatformNodeKind.LeafX32 => ("IconCube", "@PurpleAccentBrush"),
+                    _ => ("IconApplication", "@InfoBrush")
                 };
-                var icon = IconHelper.MakeIcon(iconKey, 16, new SolidColorBrush(Color.Parse(iconColor)));
+                var icon = IconHelper.MakeIcon(iconKey, 16, Themes.ThemeBrushes.FromSpec(iconColor));
                 icon.Margin = new Thickness(0, 0, 6, 0);
                 icon.VerticalAlignment = VerticalAlignment.Center;
                 panel.Children.Add(icon);
@@ -311,8 +329,26 @@ namespace Workspace1C
                 // Тонкий клиент (issue #33): оранжевая подсветка —
                 // видно, что полные возможности (конфигуратор, сервер) недоступны.
                 if (thin)
-                    text.Foreground = new SolidColorBrush(Color.Parse("#F59E0B"));
+                    text.Foreground = Themes.ThemeBrushes.Get("WarningBrush", "#D97706");
                 panel.Children.Add(text);
+
+                // Статус оснастки консоли администрирования серверов (issue #135):
+                // видно, в каких версиях платформы она реально найдена.
+                if (!string.IsNullOrWhiteSpace(node.StatusHint))
+                {
+                    var status = new TextBlock
+                    {
+                        Text = node.StatusHint,
+                        FontSize = 11,
+                        Margin = new Thickness(8, 0, 0, 0),
+                        VerticalAlignment = VerticalAlignment.Center,
+                        TextTrimming = TextTrimming.CharacterEllipsis,
+                        Foreground = Themes.ThemeBrushes.Get("TextSecondaryBrush", "#6B7280")
+                    };
+                    ToolTip.SetTip(status, LocalizationManager.T("Admin.ServerConsolePickAnyHint"));
+                    panel.Children.Add(status);
+                }
+
                 return panel;
             }
             return new TextBlock { Text = item?.ToString() ?? string.Empty };
@@ -335,6 +371,9 @@ namespace Workspace1C
             if (_sortAscending)
                 tree = ReverseTreeOrder(tree);
 
+            // Статус оснастки по каждой версии (issue #135): видно, где консоль доступна.
+            ApplyStatusHints(tree);
+
             // При замене ItemsSource SelectionChanged приходит с null (старый узел удалён):
             // гасим событие, чтобы не сбрасывать _selectedVersion до восстановления выбора (#304).
             _isRestoringSelection = true;
@@ -353,6 +392,28 @@ namespace Workspace1C
             finally
             {
                 _isRestoringSelection = false;
+            }
+        }
+
+        /// <summary>
+        /// Проставляет статус оснастки листьям дерева (issue #135): пользователь видит,
+        /// в каких версиях платформы внешняя консоль администрирования серверов доступна.
+        /// </summary>
+        private void ApplyStatusHints(IEnumerable<PlatformVersionGroup> nodes)
+        {
+            if (_statusByVariant is null)
+                return;
+
+            foreach (var node in nodes)
+            {
+                if (node.IsLeaf && !string.IsNullOrWhiteSpace(node.Variant)
+                    && _statusByVariant.TryGetValue(node.Variant!, out var status))
+                {
+                    node.StatusHint = status;
+                }
+
+                if (node.Children.Count > 0)
+                    ApplyStatusHints(node.Children);
             }
         }
 

@@ -29,25 +29,8 @@ namespace Workspace1C
 
         private void UpdateThemeButton()
         {
-            if (ThemeToggleButton is null)
-                return;
-
-            // В тёмной теме кнопка предлагает перейти на светлую (иконка солнца), и наоборот.
-            var isDark = ThemeManager.CurrentTheme == ThemeManager.DarkThemeName;
-            ThemeToggleButton.ToolTip = isDark ? LocalizationManager.T("Main.LightTheme") : LocalizationManager.T("Main.DarkTheme");
-
-            if (ThemeToggleIcon is not null)
-            {
-                ThemeToggleIcon.Data = isDark
-                    ? (System.Windows.Media.Geometry)FindResource("IconSun")
-                    : (System.Windows.Media.Geometry)FindResource("IconMoon");
-            }
-            else if (ThemeToggleButton.Content is System.Windows.Shapes.Path path)
-            {
-                path.Data = isDark
-                    ? (System.Windows.Media.Geometry)FindResource("IconSun")
-                    : (System.Windows.Media.Geometry)FindResource("IconMoon");
-            }
+            // Навигация 1.0.1.99: отдельная кнопка темы на панели заменена пунктом
+            // «Ещё» → «Блокировка» → «Сменить тему»; обновлять глиф не нужно.
         }
 
         /// <summary>
@@ -88,6 +71,10 @@ namespace Workspace1C
                     RebuildTrayMenu(menu);
             }
 
+            // Контекстное меню строки базы (issue #56): строится кодом (MainWindow.ContextMenu.cs),
+            // поэтому при смене языка пересобираем его, чтобы подписи/хоткеи обновились сразу.
+            RebuildRowContextMenu();
+
             // Принудительно обновляем целевые значения всех привязок визуального/логического
             // дерева окна. Это чинит элементы, которые не реагируют на PropertyChanged("Item[]")
             // (например MultiBinding-подсказки кнопок запуска с Path="Source" + конвертер).
@@ -101,10 +88,32 @@ namespace Workspace1C
         public void RefreshWindowTitle() => UpdateWindowTitle();
 
         /// <summary>
+        /// Смена редакции (активация/удаление ключа ПРО): метка «★» в заголовке должна
+        /// появляться/исчезать сразу, без перезапуска приложения. Событие
+        /// <see cref="Services.Licensing.EditionService.Changed"/> поднимается в потоке
+        /// активации (может быть фоновым), поэтому заголовок обновляется в UI-потоке.
+        /// </summary>
+        private void OnEditionServiceChanged(object? sender, EventArgs e)
+        {
+            void RefreshEdition()
+            {
+                UpdateWindowTitle();
+                UpdateSectionButtonsVisibility();
+            }
+
+            if (Dispatcher.CheckAccess())
+                RefreshEdition();
+            else
+                Dispatcher.BeginInvoke(new Action(RefreshEdition));
+        }
+
+        /// <summary>
         /// Собирает заголовок программы из базового локализованного имени приложения
         /// и суффикса версии «v<версия>». Метод устойчив к повторному вызову: если
         /// базовый заголовок уже содержит суффикс версии, он не добавляется повторно
         /// (защита от дублирования вида «v0.3.5.68 v0.3.5.68»).
+        /// При действующем ключе ПРО перед названием ставится метка редакции «★»
+        /// (см. <see cref="Services.Licensing.LicenseSummary.ProMark"/>).
         /// Обновляет и системный заголовок окна (Title), и видимую кастомную шапку
         /// (иконка + название, <see cref="AppTitleBlock"/>): система Windows использует
         /// WindowChrome с CaptionHeight="0", поэтому пользователь видит именно шапку,
@@ -119,14 +128,25 @@ namespace Workspace1C
             // App.xaml.cs после создания окна), поэтому без VM дополнение не добавляем.
             var titleSuffixEnabled = false;
             var titleSuffixTemplate = string.Empty;
+            string? appUser = null;
             if (_viewModel is not null)
             {
                 titleSuffixEnabled = _viewModel.TitleSuffixEnabled;
                 titleSuffixTemplate = _viewModel.TitleSuffixTemplate;
+                // %app_user% — имя активной учётной записи (issue #164).
+                appUser = _viewModel.TitleSuffixAppUser;
             }
 
+            // Метка редакции ПРО — признак действующего лицензионного ключа. От VM не
+            // зависит, поэтому выставляется и при первом вызове из конструктора
+            // (_viewModel is null), и после активации/удаления ключа.
+            var proMark = Services.Licensing.EditionService.IsPro
+                ? Services.Licensing.LicenseSummary.ProMark
+                : string.Empty;
+
             var fullTitle = TitleSuffixResolver.Compose(
-                baseTitle, _infoVersion ?? string.Empty, titleSuffixEnabled, titleSuffixTemplate);
+                baseTitle, _infoVersion ?? string.Empty, titleSuffixEnabled, titleSuffixTemplate,
+                proMark: proMark, appUser: appUser);
 
             // Системный заголовок окна (важен для панели задач и перечисления окон).
             Title = fullTitle;

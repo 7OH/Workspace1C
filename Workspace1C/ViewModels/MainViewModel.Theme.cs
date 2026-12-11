@@ -75,6 +75,9 @@ public partial class MainViewModel : ViewModelBase
         RebuildGroupTree();
         if (persist)
             SaveSettings();
+        // Issue #130: тема применена (ресурсы кистей уже заменены) — уведомляем окно,
+        // чтобы оно перерисовало линии сетки новой кистью, а не прежней/чёрной.
+        OnPropertyChanged(nameof(SavedTheme));
         LogTheme($"ApplyFullTheme('{id}', persist:{persist}) -> active='{_activeColorScheme?.Name}'");
     }
 
@@ -170,13 +173,79 @@ public partial class MainViewModel : ViewModelBase
     private void ApplySchemeForTheme(bool dark)
     {
         _savedTheme = dark ? Themes.ThemeManager.DarkThemeName : Themes.ThemeManager.LightThemeName;
-        // Убеждаемся, что активная схема применена, затем задаём вариант темы.
+        // Убеждаемся, что активная схема применена, затем задаёт вариант темы.
         Themes.ThemeManager.ApplyScheme(_activeColorScheme ?? Models.ColorScheme.CreateLight());
         Themes.ThemeManager.ApplyTheme(dark);
         // Переключение базового варианта не меняет полноценную тему (её Id остаётся),
         // но выбор должен сохраниться в настройках.
         _fullTheme = Themes.ThemeManager.CurrentFullTheme?.Id ?? _fullTheme;
+        // Issue #130: смена варианта темы заменила ресурсы кистей — уведомляем окно,
+        // чтобы линии сетки пересоздались с новой кистью (иначе остаются чёрными).
+        OnPropertyChanged(nameof(SavedTheme));
         LogTheme($"ApplySchemeForTheme(dark={dark}) -> active='{_activeColorScheme?.Name}'");
+    }
+
+    // ---- Синхронизация темы с режимом ОС (issue #108, Windows) ----
+
+    /// <summary>
+    /// «Тема приложения следует за режимом ОС»: при смене тёмного/светлого режима
+    /// приложений в Windows переключать базовый вариант темы. Ручная смена темы
+    /// остаётся доступной; опция управляется галочкой «Поведение и язык».
+    /// </summary>
+    public bool ThemeFollowsOs
+    {
+        get => _themeFollowsOs;
+        set
+        {
+            if (SetProperty(ref _themeFollowsOs, value))
+            {
+                UpdateOsThemeWatcher();
+                ScheduleSaveSettings();
+            }
+        }
+    }
+
+    /// <summary>
+    /// Включает/выключает наблюдатель режима ОС в соответствии с опцией. Повторные
+    /// вызовы (в том числе из LoadSettings) безопасны: двойная подписка исключена.
+    /// </summary>
+    private void UpdateOsThemeWatcher()
+    {
+        Services.OsThemeWatcher.AppsThemeChanged -= OnOsAppsThemeChanged;
+        if (_themeFollowsOs)
+        {
+            Services.OsThemeWatcher.Start();
+            Services.OsThemeWatcher.AppsThemeChanged += OnOsAppsThemeChanged;
+            _osThemeWatcherActive = true;
+        }
+        else if (_osThemeWatcherActive)
+        {
+            Services.OsThemeWatcher.Stop();
+            _osThemeWatcherActive = false;
+        }
+    }
+
+    /// <summary>Обработчик смены режима приложений ОС: переключает вариант темы.</summary>
+    private void OnOsAppsThemeChanged(bool dark)
+    {
+        try
+        {
+            // SystemEvents поднимает событие на UI-потоке (подписка установлена из UI),
+            // но тяжёлое переключение темы отдаём диспетчеру, чтобы не блокировать поток.
+            Dispatcher.CurrentDispatcher.BeginInvoke(new Action(() =>
+            {
+                // Применяем только при реальной смене варианта (без лишней перерисовки).
+                if (IsDarkTheme(Themes.ThemeManager.CurrentTheme) == dark)
+                    return;
+                ApplySchemeForTheme(dark);
+                SaveSettings();
+                LogTheme($"OsAppsThemeChanged -> dark={dark}");
+            }));
+        }
+        catch (Exception ex)
+        {
+            LogTheme($"OsAppsThemeChanged error: {ex.Message}");
+        }
     }
 
     /// <summary>
@@ -254,7 +323,10 @@ public partial class MainViewModel : ViewModelBase
     /// <summary>Диагностика переключения/применения темы (пишет в лог и во временный файл).</summary>
     private void LogTheme(string message)
     {
-        try { _logger.Info("[theme-debug] " + message); } catch { /* не критично */ }
+        // issue #80 «Настройка логирования»: применение тем — направление CM_THEMES
+        // (INFO пишется при включённых категории и общем выключателе CM_ON,
+        // по умолчанию выключено; WARN/ERROR не фильтруются).
+        try { Workspace1C.Services.Log.Info(Workspace1C.Services.LogCategory.Themes, "[theme-debug] " + message); } catch { /* не критично */ }
 #if DEBUG
         try
         {
@@ -891,52 +963,95 @@ public partial class MainViewModel : ViewModelBase
     /// </summary>
     private void RebuildGroupTreeCore()
     {
-        // Один проход по базам без CollectionView.Refresh (он дорогой на больших списках).
-        // Учитываем выбранное поле сортировки (_sortField / _sortAscending).
-        var visible = GetVisibleForCurrentMode();
-
-        // Когда группировка отключена или активен временный фильтр
-        // (Избранное / Недавние / отбор по тегу / поиск) — показываем плоский список
-        // в одном узле без групп и закреплений. Так избегаем дублей: закреплённая база
-        // иначе попадает и в «Закреплённые», и в свою группу, а при фильтрации
-        // группировка по группам теряет смысл.
-        if (!_groupByGroup || IsFilterModeActive())
+        // События подняты здесь, а не в ReplaceGroupNodes (issue #21, Этап F): стабильный
+        // набор корней не меняет состав на переключении вкладки, но диагностике
+        // CM_TREESWITCH и окну нужны события смены вкладки (замер vmMs/allocMb, запоминание
+        // прокрутки).
+        TreeRebuilding?.Invoke();
+        try
         {
-            var filterActive = IsFilterModeActive();
-            // Постоянный плоский узел (issue #21, Этап C): переиспользуем один узел и
-            // обновляем только его содержимое (маркер/имя + Items одним Reset) — контейнер
-            // корневого узла в TreeView не пересоздаётся при каждом переключении вкладки.
-            _flatNode ??= new GroupNodeViewModel(null);
-            _flatNode.ResetFlatContent(
-                visible,
-                displayName: filterActive ? LocalizationManager.T("Main.FlatFound") : null,
-                marker: filterActive ? null : GroupNodeViewModel.AllBasesMarker);
-            _flatNode.IsExpanded = true;
-            _groupNodes = new List<GroupNodeViewModel> { _flatNode };
-            ReplaceGroupNodes(_groupNodes);
-            return;
-        }
+            // Один проход по базам без CollectionView.Refresh (он дорогой на больших списках).
+            // Учитываем выбранное поле сортировки (_sortField / _sortAscending).
+            var visible = GetVisibleForCurrentMode();
+            var flatMode = !_groupByGroup || IsFilterModeActive();
 
-        // Кэш группированного дерева режима «Все» (issue #21, Этап C): при чистом
-        // переключении вкладок (например, «Избранное» → «Все» с группировкой) узлы дерева
-        // переиспользуются, а не пересоздаются тысячи объектов GroupNodeViewModel и
-        // обёрток PinnedInfobaseItem (источник роста CPU и памяти с каждым переключением).
-        // Кэш инвалидируется в RebuildGroupTree при любом изменении данных/фильтров.
-        if (_groupedTreeCacheValid && _groupedTreeCache is not null)
+            // Когда группировка отключена или активен временный фильтр
+            // (Избранное / Недавние / отбор по тегу / поиск) — показываем плоский список
+            // в одном узле без групп и закреплений. Так избегаем дублей: закреплённая база
+            // иначе попадает и в «Закреплённые», и в свою группу, а при фильтрации
+            // группировка по группам теряет смысл.
+            if (flatMode)
+            {
+                // Подпись корня (issue #133): при пустом поле поиска — имя раздела
+                // («Все»/«Избранное»/«Недавние»/«Запущенные»), при непустом — «Найдено».
+                // Правило общее для WPF и Avalonia — TreeRootHeaderResolver.
+                var header = TreeRootHeaderResolver.Resolve(
+                    TreeRootHeaderResolver.FromListViewMode(_listViewMode),
+                    !string.IsNullOrWhiteSpace(SearchText));
+                // Постоянный плоский узел (issue #21, Этап C): переиспользуем один узел и
+                // обновляем только его содержимое (маркер/имя + Items одним Reset) — контейнер
+                // корневого узла в TreeView не пересоздаётся при каждом переключении вкладки.
+                _flatNode ??= new GroupNodeViewModel(null);
+                _flatNode.ResetFlatContent(
+                    visible,
+                    displayName: LocalizationManager.T(header.NameKey),
+                    marker: header.UseAllBasesMarker ? GroupNodeViewModel.AllBasesMarker : null);
+                _flatNode.IsExpanded = true;
+            }
+            else if (!(_groupedTreeCacheValid && _groupedTreeCache is not null))
+            {
+                // Кэш группированного дерева режима «Все» (issue #21, Этап C): при чистом
+                // переключении вкладок узлы дерева переиспользуются, а не пересоздаются
+                // тысячи объектов GroupNodeViewModel и обёрток PinnedInfobaseItem (источник
+                // роста CPU и памяти с каждым переключением). Кэш инвалидируется в
+                // RebuildGroupTree при любом изменении данных/фильтров.
+                BuildGroupedTree(visible);
+            }
+            else
+            {
+                // Состояние развёрнутости может отличаться от момента кэширования
+                // (раскрытие/сворачивание на вкладках) — применяем актуальное.
+                ApplyExpandedState(_groupedTreeCache);
+            }
+
+            // Стабильный набор корней (issue #21, Этап F): GroupNodes всегда содержит
+            // плоский узел и все корни кэша «Все»; переключение вкладки меняет только
+            // видимость узлов, а не состав коллекции (нет Reset GroupNodes, collReset=0
+            // в CM_TREESWITCH).
+            ApplyStableRoots(flatMode);
+
+            // Узлы групп пересоздаются при пересборке: ссылка SelectedGroupNode иначе
+            // осталась бы на старый (выброшенный) узел, и после правки настроек группы её
+            // выделение не восстановилось бы. Перепривязываем выбранную группу по её
+            // идентификатору модели.
+            var selectedGroupId = SelectedGroupNode?.Group?.Id;
+            if (!string.IsNullOrEmpty(selectedGroupId)
+                && _groupedTreeCache is not null
+                && FindGroupNodeById(_groupedTreeCache, selectedGroupId) is { } remapped)
+                SelectedGroupNode = remapped;
+
+            // Выбранный узел мог стать скрытым (плоский режим, пустая группа): снимаем
+            // выбор, иначе правая панель продолжила бы показывать группу, которой в дереве нет.
+            if (SelectedGroupNode is { } selected && !selected.IsVisible)
+                SelectedGroupNode = null;
+
+            // Панель тегов обновляем только если набор тегов мог измениться
+            // (не на каждый символ поиска — там уже есть ранний выход, но лишний проход лишний).
+            if (!flatMode)
+                RefreshTagFilterItems();
+        }
+        finally
         {
-            _groupNodes = _groupedTreeCache;
-            // Состояние развёрнутости может отличаться от момента кэширования
-            // (раскрытие/сворачивание на вкладках) — применяем актуальное.
-            ApplyExpandedState(_groupNodes);
-            var cachedSelectedId = SelectedGroupNode?.Group?.Id;
-            if (!string.IsNullOrEmpty(cachedSelectedId)
-                && FindGroupNodeById(_groupNodes, cachedSelectedId) is { } cachedRemapped)
-                SelectedGroupNode = cachedRemapped;
-            ReplaceGroupNodes(_groupNodes);
-            RefreshTagFilterItems();
-            return;
+            TreeRebuilt?.Invoke();
         }
+    }
 
+    /// <summary>
+    /// Строит группированное дерево режима «Все» и заполняет кэш (issue #21, Этап C).
+    /// Узлы переиспользуются при чистом переключении вкладок, а не пересоздаются.
+    /// </summary>
+    private void BuildGroupedTree(IReadOnlyList<Infobase> visible)
+    {
         var roots = GroupNodeViewModel.BuildTree(Groups);
 
         // Сортируем корневые группы и все подгруппы по имени согласно сохранённому направлению.
@@ -1044,20 +1159,6 @@ public partial class MainViewModel : ViewModelBase
             ExpandAllNodesWithContent(next);
         else
             ApplyExpandedState(next);
-
-        // Узлы групп пересоздаются при каждой пересборке: ссылка SelectedGroupNode иначе
-        // осталась бы на старый (выброшенный) узел, и после правки настроек группы её
-        // выделение не восстановилось бы. Перепривязываем выбранную группу по её идентификатору.
-        var selectedGroupId = SelectedGroupNode?.Group?.Id;
-        if (!string.IsNullOrEmpty(selectedGroupId)
-            && FindGroupNodeById(next, selectedGroupId) is { } remapped)
-            SelectedGroupNode = remapped;
-
-        ReplaceGroupNodes(next);
-
-        // Панель тегов обновляем только если набор тегов мог измениться
-        // (не на каждый символ поиска — там уже есть ранний выход, но лишний проход лишний).
-        RefreshTagFilterItems();
     }
 
     /// <summary>
@@ -1069,8 +1170,12 @@ public partial class MainViewModel : ViewModelBase
     private static GroupNodeViewModel? FindGroupNodeById(
         IEnumerable<GroupNodeViewModel> roots, string groupId)
     {
+        // Скрытые корни (issue #21, Этап F) остаются в GroupNodes, но не отображаются:
+        // восстановление выделения ищет только среди видимых узлов.
         foreach (var root in roots)
         {
+            if (!root.IsVisible)
+                continue;
             if (root.Group is not null
                 && string.Equals(root.Group.Id, groupId, StringComparison.OrdinalIgnoreCase))
                 return root;

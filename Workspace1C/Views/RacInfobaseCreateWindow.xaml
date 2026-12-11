@@ -13,13 +13,20 @@
             <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}"/>
         </Style>
         <Style x:Key="FieldLabel" TargetType="TextBlock">
+            <!-- Issue #61: у явного стиля FieldLabel Foreground не наследуется от неявного
+                 стиля окна — задаём кисть подписи формы явно, иначе в тёмной теме
+                 подписи полей остаются чёрными. -->
+            <Setter Property="Foreground" Value="{DynamicResource FormLabelBrush}"/>
             <Setter Property="FontWeight" Value="SemiBold"/>
             <Setter Property="VerticalAlignment" Value="Center"/>
         </Style>
     </Window.Resources>
 
-    <ScrollViewer VerticalScrollBarVisibility="Auto">
-        <StackPanel Margin="16">
+    <!-- Горизонтальная полоса - fallback (issue #55): при узком окне контент не
+         обрезается правым краем, а прокручивается. -->
+    <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto">
+        <!-- Единый отступ каркаса диалога 14 (аудит UI, п. 3.2). -->
+        <StackPanel Margin="14">
             <TextBlock x:Name="EditorTitle" FontSize="15" FontWeight="SemiBold" Margin="0,0,0,12"/>
 
             <Grid Margin="0,4">
@@ -138,12 +145,12 @@
                 <Button x:Name="SaveButton" Style="{StaticResource ModernButton}"
                         Background="{DynamicResource ItemHoverBrush}" Padding="16,6" Margin="0,0,8,0"
                         IsDefault="True" Click="OnSaveClick">
-                    <TextBlock Text="{loc:Loc Updates.Save}" VerticalAlignment="Center"/>
+                    <TextBlock Text="{loc:Loc Common.Save}" VerticalAlignment="Center"/>
                 </Button>
                 <Button x:Name="CancelButton" Style="{StaticResource ModernButton}"
                         Background="{DynamicResource ItemHoverBrush}" Padding="16,6"
                         IsCancel="True" Click="OnCancelClick">
-                    <TextBlock Text="{loc:Loc Updates.Cancel}" VerticalAlignment="Center"/>
+                    <TextBlock Text="{loc:Loc Common.Cancel}" VerticalAlignment="Center"/>
                 </Button>
             </StackPanel>
         </StackPanel>

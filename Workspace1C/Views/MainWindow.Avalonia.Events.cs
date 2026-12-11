@@ -51,6 +51,9 @@ namespace Workspace1C
             // Шаблон дерева готов только после загрузки окна, раньше внутренней
             // прокрутки ещё нет.
             AttachVerticalScrollBar();
+            // issue #182: восстанавливаем последнюю активную строку (базу или группу)
+            // и прокручиваем к ней список. В Avalonia-оболочке этого не было вовсе.
+            RestoreLastSelectionOnStartup();
             // Дедупликация клика, которым закрыли контекстное меню строки (issue #340).
             AttachTreeMenuCloseClickDedup();
             // issue #340 (0.3.9.308): файл диагностики trace.json создаётся при КАЖДОМ
@@ -115,6 +118,9 @@ namespace Workspace1C
             // с оверлеем и окном ввода пароля. Блокировка снимается только верным
             // паролем; закрытие запроса прячет окно обратно.
             try { _vm?.RestoreAppLockOnStartup(); } catch { /* не блокируем запуск */ }
+            // Issue #198: «Сворачивать после запуска» — окно уходит в трей/панель задач.
+            // Выполняется после создания трея (SetupTray выше) и восстановления блокировки.
+            try { ApplyStartupMinimize(); } catch { /* не блокируем запуск */ }
             // Страховка от «зависшего» оверлея загрузки (issue #153): если фоновая
             // инициализация не завершилась за разумное время — например, на медленном
             // программном рендере/в виртуализации индетерминантный индикатор крутится
@@ -498,6 +504,15 @@ namespace Workspace1C
 
         private void OnTreeMenuCloseClickDedup_PointerPressed(object? sender, PointerPressedEventArgs e)
         {
+            // issue #96: сложная логика стабилизации после закрытия меню (issue #340) —
+            // исключение здесь не должно уходить в Dispatcher как «Ошибка интерфейса».
+            UiExceptionGuard.Guard(
+                nameof(OnTreeMenuCloseClickDedup_PointerPressed),
+                () => OnTreeMenuCloseClickDedup_PointerPressedCore(sender, e));
+        }
+
+        private void OnTreeMenuCloseClickDedup_PointerPressedCore(object? sender, PointerPressedEventArgs e)
+        {
             if (_tree is null || e.Source is not Visual source)
                 return;
 
@@ -874,6 +889,19 @@ namespace Workspace1C
             EventHandler onLayoutUpdated = null!;
             onLayoutUpdated = (_, _) =>
             {
+                // issue #96: проход стабилизации обёрнут в try/catch (catch — в конце тела),
+                // зеркало WPF-версии (MainWindow.Tree.cs). Исключение здесь раньше уходило
+                // в Dispatcher.UIThread.UnhandledException; теперь проход завершается
+                // с записью в журнал, UI не роняется.
+                try
+                {
+                    if (_tree is null || _vm is null)
+                    {
+                        // Окно/дерево разобрано до сходимости стабилизации — отписываемся.
+                        _tree?.LayoutUpdated -= onLayoutUpdated;
+                        return;
+                    }
+
                 passes++;
                 var timeSinceStartMs = Environment.TickCount - startTick;
                 if (passes > maxPasses || timeSinceStartMs >= timeoutMs)
@@ -913,6 +941,15 @@ namespace Workspace1C
                                    $"selectedItemId={SelectedItemId()}, " +
                                    $"SelectedInfobase={(_vm.SelectedInfobase?.Id ?? "null")}, " +
                                    $"containerIsSelected={passRow?.IsSelected}, timeSinceStartMs={timeSinceStartMs}");
+                }
+                catch (Exception passEx)
+                {
+                    // issue #96: сбой прохода стабилизации не уходит в Dispatcher —
+                    // отписываемся и пишем полный стек через UiExceptionGuard.
+                    try { _tree?.LayoutUpdated -= onLayoutUpdated; } catch { }
+                    UiExceptionGuard.Report("EnsureSelectionStable.LayoutUpdated", passEx,
+                        $"target={target.Id}, pass={passes}, pinned={isPinnedSection}");
+                }
             };
 
             _tree.LayoutUpdated += onLayoutUpdated;
@@ -1027,15 +1064,35 @@ namespace Workspace1C
             if (_vm is null)
                 return;
             var selected = _tree.SelectedItem;
+
+            // issue #182 (1.0.1.135): пользователь выбрал строку — возвращать прежнюю
+            // подсветку после раскрытия группы больше не нужно. Пустой SelectedItem
+            // (виртуализация/переработка контейнеров) модель выбора не очищает.
+            if (selected is not null)
+            {
+                _selectionHighlightDirty = false;
+                EndGroupExpansionSelectionGuard();
+                // issue #187: пользователь перехватил выбор у программного восстановления.
+                CancelAvaloniaSelectionRestoreIfOther(selected);
+                // issue #189: новый выбор пользователя отменяет возврат строки после
+                // сброса фильтра — отложенный проход не должен перехватить строку.
+                CancelAvaloniaFilterResetIfOther(selected);
+            }
+
             switch (selected)
             {
                 // Обёртка строки узла «Закреплённые» (issue #301): во вьюмодель отдаём
                 // реальную базу, чтобы правая панель и команды работали как раньше.
                 case PinnedInfobaseItem pinned:
+                    // issue #187: запоминаем, что выделение было в «Закреплённых»;
+                    // во время программного восстановления запись подавлена.
+                    _vm.RememberSelectionScope(LastSelectionScope.Pinned);
                     _vm.SelectedInfobase = pinned.Base;
                     _vm.SelectedGroupNode = null;
                     break;
                 case Infobase ib:
+                    // issue #187: обычная строка — физическая группа («Все базы»).
+                    _vm.RememberSelectionScope(LastSelectionScope.Home);
                     _vm.SelectedInfobase = ib;
                     _vm.SelectedGroupNode = null;
                     break;
@@ -1043,9 +1100,74 @@ namespace Workspace1C
                     _vm.SelectedGroupNode = g;
                     _vm.SelectedInfobase = null;
                     break;
+                case null:
+                    // issue #182 (1.0.1.135): пустой SelectedItem — следствие раскрытия
+                    // группы с большим числом элементов (контейнеры строк переработаны).
+                    // Пока открыто окно сохранения выбора, модель выбора НЕ очищаем:
+                    // подсветка вернётся на следующем проходе раскладки.
+                    if (_groupExpansionGuardActive)
+                    {
+                        RevealTrace.Log("Avalonia SelectionCleared: preserve model selection " +
+                                        "(group-expansion in progress)");
+                    }
+                    break;
                 default:
                     break;
             }
+        }
+
+        /// <summary>
+        /// Пользователь выбрал другую строку, пока шёл возврат строки после сброса
+        /// фильтра (issue #189): новый выбор важнее снимка, ожидание reveal снимается.
+        /// Выбор той же цели (собственный reveal) игнорируется.
+        /// </summary>
+        private void CancelAvaloniaFilterResetIfOther(object selected)
+        {
+            if (!_filterResetPending || _filterResetTarget is null)
+                return;
+
+            var same = selected switch
+            {
+                PinnedInfobaseItem pinned =>
+                    _filterResetTarget is Infobase target && ReferenceEquals(pinned.Base, target),
+                Infobase infobase =>
+                    _filterResetTarget is Infobase target && ReferenceEquals(infobase, target),
+                GroupNodeViewModel group => ReferenceEquals(_filterResetTarget, group),
+                _ => false
+            };
+            if (same)
+                return;
+
+            _filterResetPending = false;
+            _filterResetTarget = null;
+            RevealTrace.Log("Avalonia FilterReset: cancelled by user selection");
+        }
+
+        /// <summary>
+        /// Пользователь выбрал другую строку во время программного восстановления
+        /// (issue #187): прекращаем попытки и снимаем подавление записи секции, чтобы
+        /// выбор пользователя сохранился. Выбор той же цели восстановления игнорируется.
+        /// </summary>
+        private void CancelAvaloniaSelectionRestoreIfOther(object selected)
+        {
+            if (!_selectionRestorePending || _selectionRestoreTarget is null)
+                return;
+
+            var same = selected switch
+            {
+                PinnedInfobaseItem pinned =>
+                    _selectionRestoreTarget is Infobase target && ReferenceEquals(pinned.Base, target),
+                Infobase ib =>
+                    _selectionRestoreTarget is Infobase target && ReferenceEquals(ib, target),
+                GroupNodeViewModel gn =>
+                    _selectionRestoreTarget is GroupNodeViewModel target && ReferenceEquals(gn, target),
+                _ => false
+            };
+            if (same)
+                return;
+
+            EndAvaloniaSelectionRestoreState();
+            RevealTrace.Log($"Avalonia RestoreLastSelection: cancelled by user selection {selected.GetType().Name}");
         }
     }
 }

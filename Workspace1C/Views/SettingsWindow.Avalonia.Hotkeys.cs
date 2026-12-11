@@ -1,4 +1,4 @@
-#if LINUX
+﻿#if LINUX
 using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
@@ -88,15 +88,20 @@ namespace Workspace1C
         }
 
         /// <summary>Строка переназначения: подпись действия и поле ввода сочетания.</summary>
-        private static Controls.HotkeyBox HotkeyRow(Panel host, string action, string value)
+        private static Controls.HotkeyBox HotkeyRow(Panel host, string action, string value, string? tooltip = null)
         {
-            // Раскладка строки из разметки WPF: подпись в колонке 170, поле тянется
-            // по остатку ширины, шаг между строками 6.
+            // Расстановка строки как в WPF (issue #86, комментарий 7OH): фиксированная
+            // ширина колонки подписей (260 — достаточно для самой длинной подписи
+            // «Показать главное окно (глобально):»), поле HotkeyBox на остатке ширины —
+            // поля всех строк начинаются в одной позиции, «гребёнка» исчезает.
             var grid = new Grid { Margin = new Thickness(0, 0, 0, 6) };
-            grid.ColumnDefinitions.Add(new ColumnDefinition(new GridLength(170)));
+            grid.ColumnDefinitions.Add(new ColumnDefinition(new GridLength(260)));
             grid.ColumnDefinitions.Add(new ColumnDefinition(new GridLength(1, GridUnitType.Star)));
 
             var label = new TextBlock { Text = action, VerticalAlignment = VerticalAlignment.Center };
+            // Подсказка строки (аналог ToolTip в разметке WPF).
+            if (!string.IsNullOrEmpty(tooltip))
+                ToolTip.SetTip(label, tooltip);
             grid.Children.Add(label);
 
             // Поле сочетания в разметке идёт тем же стилем, что и обычное поле
@@ -124,7 +129,7 @@ namespace Workspace1C
             {
                 Child = new TextBlock { Text = key, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center },
                 Padding = new Thickness(10, 4),
-                CornerRadius = new CornerRadius(6),
+                CornerRadius = new CornerRadius(8),
                 BorderThickness = new Thickness(1),
                 HorizontalAlignment = HorizontalAlignment.Right
             };

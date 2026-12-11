@@ -12,17 +12,23 @@ namespace Workspace1C.Themes
     /// </summary>
     public static class ControlThemes
     {
-        /// <summary>Основная кнопка: акцентная заливка, скругление 6, высота от 36.</summary>
+        /// <summary>Основная кнопка: акцентная заливка, скругление 8, высота от 36.</summary>
         public const string ModernButton = "ModernButton";
 
-        /// <summary>Вторичная кнопка: в светлой теме мягкая заливка, в тёмной карточка в контуре.</summary>
+        /// <summary>Каноническая основная кнопка (P2-2): ModernButton + полужирный текст + padding 14,8.</summary>
+        public const string PrimaryButton = "PrimaryButton";
+
+        /// <summary>Вторичная кнопка: фон карточки, контур и текст темы (единый контракт, issue #26).</summary>
         public const string SecondaryButton = "SecondaryButton";
 
-        /// <summary>Кнопка подтверждения нижней панели диалога: зелёная заливка.</summary>
+        /// <summary>Кнопка подтверждения нижней панели диалога: акцентная ModernButton (issue #26).</summary>
         public const string DialogConfirmButton = "DialogConfirmButton";
 
-        /// <summary>Кнопка отмены нижней панели диалога: красный контур.</summary>
+        /// <summary>Кнопка отмены нижней панели диалога: вторичная SecondaryButton (issue #26).</summary>
         public const string DialogCancelButton = "DialogCancelButton";
+
+        /// <summary>Опасная кнопка (удаление, остановка): красная заливка, белый текст (issue #26).</summary>
+        public const string DangerButton = "DangerButton";
 
         /// <summary>Набор вертикальных вкладок окна подключения.</summary>
         public const string ConnTabControl = "ConnTabControl";
@@ -33,10 +39,10 @@ namespace Workspace1C.Themes
         /// <summary>Карточка варианта выбора: рамка вокруг переключателя с подписью и пояснением.</summary>
         public const string OptionCard = "OptionCard";
 
-        /// <summary>Поле ввода: карточный фон, скругление 6, акцентный контур при наведении и фокусе.</summary>
+        /// <summary>Поле ввода: карточный фон, скругление 8, акцентный контур при наведении и фокусе.</summary>
         public const string ModernTextBox = "ModernTextBox";
 
-        /// <summary>Выпадающий список: карточный фон, скругление 6, акцентный контур при наведении и фокусе.</summary>
+        /// <summary>Выпадающий список: карточный фон, скругление 8, акцентный контур при наведении и фокусе.</summary>
         public const string ModernComboBox = "ModernComboBox";
 
         /// <summary>Колонка вертикальных вкладок окна настроек.</summary>
@@ -44,6 +50,9 @@ namespace Workspace1C.Themes
 
         /// <summary>Вертикальная вкладка окна настроек: та же, что в окне подключения, шириной 235.</summary>
         public const string SettingsTabItem = "SettingsTabItem";
+
+        /// <summary>Заголовок группы «Настройки»: нейтральная подпись без плашки выбранного пункта (аудит UI P1-1).</summary>
+        public const string SettingsGroupTabItem = "SettingsGroupTabItem";
 
         /// <summary>Переключатель настроек: дорожка 40 на 22 с кружком 16.</summary>
         public const string SettingsToggle = "SettingsToggle";
@@ -54,10 +63,25 @@ namespace Workspace1C.Themes
         /// <summary>Пункт меню: отступ 12 на 6, скругление 4, подсветка выделенного.</summary>
         public const string ModernMenuItem = "ModernMenuItem";
 
-        /// <summary>Значковая кнопка: прозрачный фон, скругление 8, подсветка при наведении.</summary>
+        /// <summary>Значковая кнопка: 32×32, прозрачный фон, скругление 8, подсветка ItemHoverBrush.</summary>
         public const string IconButton = "IconButton";
 
-        /// <summary>Значковая кнопка заголовка: скругление 6, своё нажатие и гашение.</summary>
+        /// <summary>
+        /// Кнопка раздела верхней панели «С надписью» (issue #146): вид IconButton,
+        /// но контентного размера (без фиксированных 32×32), чтобы подпись не обрезалась.
+        /// </summary>
+        public const string SectionLabelButton = "SectionLabelButton";
+
+        /// <summary>Кнопка-иконка колонки «Действия»: прозрачная, контент-размера (P2-2).</summary>
+        public const string RowActionButton = "RowActionButton";
+
+        /// <summary>Кнопка-иконка действия в чипе-кружке колонки «Действия» (P2-2).</summary>
+        public const string RowActionChipButton = "RowActionChipButton";
+
+        /// <summary>Плитка палитры редактора группы: 28×28, скругление 4 (P2-2).</summary>
+        public const string PaletteColorButton = "PaletteColorButton";
+
+        /// <summary>Значковая кнопка заголовка: скругление 8, своё нажатие и гашение.</summary>
         public const string HeaderIconButton = "HeaderIconButton";
 
         /// <summary>Значковая кнопка строки состояния: отступ 6 на 4, подсветка боковой панели.</summary>
@@ -80,7 +104,7 @@ namespace Workspace1C.Themes
         /// <summary>Кнопки «Выбрать все» и «Снять все» окна очистки кеша.</summary>
         public const string SelectAllButton = "SelectAllButton";
 
-        /// <summary>Карточка варианта окна добавления: рамка без маркера радиокнопки.</summary>
+        /// <summary>Карточка варианта окна добавления: псевдоним OptionCard (маркер + акцентная рамка).</summary>
         public const string AddOptionCard = "AddOptionCard";
 
         /// <summary>Плитка выбора значка группы: тёмная в обеих темах, как у автора.</summary>

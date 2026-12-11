@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.IO;
+using System.Linq;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -77,6 +78,21 @@ public sealed class PlatformDownloadViewModel : ViewModelBase
     private Services.DownloadEtaTracker? _etaTracker;
     private bool _is64Bit;
     private bool _includeTestVersions;
+    // Issue #167: фильтры списка файлов — разрядность и раздел страницы загрузок.
+    // 1.0.1.124: раздел по умолчанию тоже включён — при наличии разделов выбирается
+    // первый из них (галочка стоит и список сразу отфильтрован).
+    // Issue #167 (1.0.1.127): по умолчанию галочка разрядности снята — разделы уже
+    // фильтруются по разрядности, поэтому список показывает файлы обеих разрядностей.
+    private bool _filterByArchitecture;
+    private IReadOnlyList<string> _availableSections = Array.Empty<string>();
+    private string? _selectedSection;
+    private bool _filterBySection = true;
+    // Issue #167 (1.0.1.128): сохранённый между сессиями выбор применяется ПОСЛЕ
+    // загрузки каталога и вычисления разделов. Раньше раздел восстанавливался до
+    // загрузки — RefreshSections с пустым списком файлов «терял» его, поэтому
+    // сохранялась только галочка. Теперь намерение хранится здесь и применяется
+    // в RefreshSections, когда разделы уже известны.
+    private SavedDownloadSelection? _pendingRestore;
     private PlatformDownloadType _downloadType;
     private IReadOnlyList<PlatformDownloadType> _availableDownloadTypes = new[] { PlatformDownloadType.Auto };
     private PlatformCatalogNode? _selectedVersionNode;
@@ -241,6 +257,78 @@ public sealed class PlatformDownloadViewModel : ViewModelBase
         {
             if (SetProperty(ref _is64Bit, value))
                 RepickFile();
+        }
+    }
+
+    /// <summary>
+    /// True — список файлов фильтруется по выбранной разрядности x64/x86 (issue #167).
+    /// По умолчанию (с 1.0.1.127) галочка снята: показываются файлы обеих разрядностей,
+    /// потому что разделы страницы загрузок уже фильтруются по разрядности. До issue #167
+    /// фильтрация выполнялась всегда, и x86-файлы были недоступны без переключения
+    /// разрядности. Значение запоминается между сессиями.
+    /// </summary>
+    public bool FilterByArchitecture
+    {
+        get => _filterByArchitecture;
+        set
+        {
+            if (SetProperty(ref _filterByArchitecture, value))
+                RepickFile();
+        }
+    }
+
+    /// <summary>
+    /// Доступные разделы страницы загрузок (issue #167): уникальные непустые заголовки
+    /// групп в порядке страницы. Строится из сырых файлов релиза, поэтому не «мигает»
+    /// при смене галочек. Пустой список — разделов на странице нет, строка выбора скрыта
+    /// (<see cref="HasSections"/>).
+    /// </summary>
+    public IReadOnlyList<string> AvailableSections
+    {
+        get => _availableSections;
+        private set
+        {
+            if (SetProperty(ref _availableSections, value ?? Array.Empty<string>()))
+                OnPropertyChanged(nameof(HasSections));
+        }
+    }
+
+    /// <summary>True — на странице загрузок есть разделы (issue #167): только тогда
+    /// показывается строка выбора раздела.</summary>
+    public bool HasSections => _availableSections.Count > 0;
+
+    /// <summary>Выбранный раздел страницы загрузок (issue #167) или null.</summary>
+    public string? SelectedSection
+    {
+        get => _selectedSection;
+        set
+        {
+            var normalized = string.IsNullOrWhiteSpace(value) ? null : value!.Trim();
+            if (!SetProperty(ref _selectedSection, normalized))
+                return;
+            if (_filterBySection)
+                RepickFile();
+        }
+    }
+
+    /// <summary>
+    /// True — список файлов фильтруется по выбранному разделу страницы (issue #167).
+    /// По умолчанию включён (issue #167, 1.0.1.124): при наличии разделов выбирается
+    /// первый из них. Без разделов на странице фильтр игнорируется
+    /// (<see cref="HasSections"/> = false).
+    /// </summary>
+    public bool FilterBySection
+    {
+        get => _filterBySection;
+        set
+        {
+            if (!SetProperty(ref _filterBySection, value))
+                return;
+            // При включении без выбранного раздела сразу выбираем первый доступный —
+            // иначе галочка визуально «ничего не делает».
+            if (value && _selectedSection is null && _availableSections.Count > 0)
+                SetSelectedSectionCore(_availableSections[0]);
+            RepickFile();
         }
     }
 
@@ -651,27 +739,185 @@ public sealed class PlatformDownloadViewModel : ViewModelBase
             SetNodeExpanded(child, isExpanded);
     }
 
+    /// <summary>
+    /// Применяет сохранённый между сессиями выбор (issue #167, 1.0.1.128): галочки
+    /// фильтров, выбранную разрядность, раздел страницы загрузок и тип дистрибутива.
+    /// Вызывается окном ДО загрузки каталога. Галочки/разрядность/тип выставляются
+    /// сразу (без пересчёта — каталог пуст, <see cref="RepickFile"/> обнулил бы выбор),
+    /// а раздел запоминается как намерение и применяется в <see cref="RefreshSections"/>
+    /// после того, как каталог загружен и разделы вычислены. Без этого раздел
+    /// восстанавливался до загрузки и сбрасывался (файлов ещё нет — раздел «исчезал»).
+    /// </summary>
+    public void RestoreSelection(
+        bool filterByArchitecture,
+        bool filterBySection,
+        string? selectedSection,
+        PlatformDownloadType downloadType,
+        bool is64Bit)
+    {
+        var normalizedSection = string.IsNullOrWhiteSpace(selectedSection)
+            ? null
+            : selectedSection!.Trim();
+
+        _pendingRestore = new SavedDownloadSelection(
+            filterByArchitecture, filterBySection, normalizedSection, downloadType, is64Bit);
+
+        // Немедленная часть — напрямую в поля, без RepickFile: раздел применится
+        // в RefreshSections, когда станут известны разделы страницы.
+        SetProperty(ref _filterByArchitecture, filterByArchitecture, nameof(FilterByArchitecture));
+        SetProperty(ref _filterBySection, filterBySection, nameof(FilterBySection));
+        SetProperty(ref _is64Bit, is64Bit, nameof(Is64Bit));
+        SetProperty(ref _downloadType, downloadType, nameof(DownloadType));
+        SetProperty(ref _selectedSection, normalizedSection, nameof(SelectedSection));
+    }
+
+    /// <summary>
+    /// Пересчитывает список разделов страницы загрузок из сырых файлов релиза
+    /// (issue #167). Если выбранный раздел исчез (сменилась версия/платформа),
+    /// выбор сбрасывается и фильтр по разделу снимается — иначе список файлов
+    /// остался бы пустым без видимой причины.
+    /// 1.0.1.124: если фильтр включён, но раздел ещё не выбран (первая загрузка),
+    /// автоматически выбирается первый раздел страницы.
+    /// 1.0.1.128: сохранённый выбор (<see cref="_pendingRestore"/>) применяется здесь,
+    /// когда разделы уже известны; если сохранённого раздела нет в новом каталоге —
+    /// фолбэк на первый раздел, старое значение не «залипает».
+    /// </summary>
+    private void RefreshSections(IReadOnlyList<PlatformReleaseFile> allFiles)
+    {
+        var sections = PlatformDistributionPicker.ExtractSections(allFiles);
+        if (!sections.SequenceEqual(_availableSections, StringComparer.Ordinal))
+            AvailableSections = sections;
+
+        // Issue #167 (1.0.1.128): сохранённый выбор применяется только после того,
+        // как разделы вычислены. Пока разделов нет (каталог ещё грузится или на
+        // странице их нет) — намерение сохраняется и НЕ сбрасывается.
+        if (_pendingRestore is { } pending)
+        {
+            if (sections.Count == 0)
+                return;
+
+            var restored = sections.FirstOrDefault(s =>
+                string.Equals(s, pending.SelectedSection, StringComparison.OrdinalIgnoreCase));
+            if (restored is not null)
+                SetSelectedSectionCore(restored);
+            else if (pending.FilterBySection)
+                SetSelectedSectionCore(sections[0]); // фолбэк: первый раздел
+            else
+                SetSelectedSectionCore(null);
+
+            // Галочка раздела восстанавливается как выбрал пользователь (даже если
+            // сохранённого раздела нет — тогда действует фолбэк на первый раздел).
+            SetFilterBySectionCore(pending.FilterBySection);
+            _pendingRestore = null;
+            return;
+        }
+
+        if (_selectedSection is null)
+        {
+            if (_filterBySection && sections.Count > 0)
+                SetSelectedSectionCore(sections[0]);
+            return;
+        }
+
+        var stillAvailable = sections.Any(s =>
+            string.Equals(s, _selectedSection, StringComparison.OrdinalIgnoreCase));
+        if (stillAvailable)
+        {
+            // Нормализуем написание под фактический раздел страницы.
+            var actual = sections.First(s =>
+                string.Equals(s, _selectedSection, StringComparison.OrdinalIgnoreCase));
+            if (!string.Equals(actual, _selectedSection, StringComparison.Ordinal))
+                SetSelectedSectionCore(actual);
+            return;
+        }
+
+        SetSelectedSectionCore(null);
+        if (_filterBySection)
+            SetFilterBySectionCore(false);
+    }
+
+    /// <summary>Устанавливает выбранный раздел без запуска пересчёта (внутренние сбросы).</summary>
+    private void SetSelectedSectionCore(string? section)
+    {
+        var normalized = string.IsNullOrWhiteSpace(section) ? null : section!.Trim();
+        SetProperty(ref _selectedSection, normalized, nameof(SelectedSection));
+    }
+
+    /// <summary>Устанавливает галочку фильтра по разделу без запуска пересчёта
+    /// (внутренние сбросы/восстановление сохранённого выбора, issue #167, 1.0.1.128).</summary>
+    private void SetFilterBySectionCore(bool value)
+        => SetProperty(ref _filterBySection, value, nameof(FilterBySection));
+
+    /// <summary>Сохранённый между сессиями выбор окна «Скачивание версии платформы»
+    /// (issue #167, 1.0.1.128): намерение применяется после загрузки каталога.</summary>
+    private sealed record SavedDownloadSelection(
+        bool FilterByArchitecture,
+        bool FilterBySection,
+        string? SelectedSection,
+        PlatformDownloadType DownloadType,
+        bool Is64Bit);
+
     /// <summary>Пересчитывает варианты дистрибутива и выбранный файл
-    /// (версия + разрядность + тип → файл, issue #330).</summary>
+    /// (версия + разрядность + тип → файл, issue #330; фильтры issue #167).</summary>
     private void RepickFile()
     {
         var allFiles = SelectedRelease?.Release.Files
             ?? (IReadOnlyList<PlatformReleaseFile>)Array.Empty<PlatformReleaseFile>();
 
-        // Issue #330 п.1: список файлов/вариантов фильтруется по выбранному переключателю
-        // разрядности — в списке остаются только дистрибутивы выбранной битности и файлы
-        // без разрядности (Linux-пакеты, архивы). Правило — в чистом методе FilterByArchitecture.
-        var files = PlatformDistributionPicker.FilterByArchitecture(allFiles, Is64Bit);
+        // Issue #167: разделы берутся из СЫРЫХ файлов выбранного релиза — список
+        // разделов не «мигает» при смене галочек фильтрации.
+        RefreshSections(allFiles);
+
+        // Issue #167: фильтр по разрядности применяется ТОЛЬКО при установленной галочке.
+        // По умолчанию она включена — прежнее поведение сохраняется (в списке остаются
+        // файлы выбранной битности и файлы без разрядности: Linux-пакеты, архивы).
+        IReadOnlyList<PlatformReleaseFile> files = _filterByArchitecture
+            ? PlatformDistributionPicker.FilterByArchitecture(allFiles, Is64Bit)
+            : allFiles;
+
+        // Issue #167: фильтр по разделу — только при включённой галочке, выбранном
+        // разделе и наличии разделов на странице.
+        if (_filterBySection && HasSections && !string.IsNullOrWhiteSpace(_selectedSection))
+            files = PlatformDistributionPicker.FilterBySection(files, _selectedSection);
 
         // Варианты для целевой ОС: реальный выбор (полный/тонкий клиент, x64/x86, пакеты)
         // вместо единственного «Авто». Рекомендуемый помечен и предвыбран по умолчанию.
-        var options = PlatformDistributionPicker.BuildOptions(files, _isWindows, Is64Bit);
+        // Issue #167 (1.0.1.126): контрольные суммы/подписи и текстовые описания релиза
+        // (например, файл «checksum») дистрибутивами не являются и в список не попадают.
+        var options = PlatformDistributionPicker.BuildOptions(files, _isWindows, Is64Bit)
+            .Where(o => !PlatformDistributionPicker.IsNonDistributionFile(o.File.FileName))
+            .ToList();
+
+        // Issue #167 (1.0.1.126): имя раздела к подписи файла НЕ добавляется вообще —
+        // раздел в списке уже отделён строкой-разделителем и выбирается в списке
+        // разделов. Разрядность показывается только когда её учёт выключен.
+        foreach (var option in options)
+        {
+            option.DisplayNameOverride = PlatformFileDisplayName.Compose(
+                option.File,
+                includeArchitecture: !_filterByArchitecture);
+        }
+
+        // Issue #167: сортировка списка по итоговой строке (OrdinalIgnoreCase);
+        // при равенстве — по имени файла, чтобы порядок был детерминированным.
+        options.Sort((a, b) =>
+        {
+            var byLabel = string.Compare(a.DisplayName, b.DisplayName, StringComparison.OrdinalIgnoreCase);
+            return byLabel != 0
+                ? byLabel
+                : string.Compare(a.File.FileName, b.File.FileName, StringComparison.OrdinalIgnoreCase);
+        });
+
         DistributionOptions = options;
 
         // Группировка по заголовкам страницы релиза (issue #330 п.2/#334 п.2):
         // порядок групп/файлов как на странице, фолбэк-группа «Файлы релиза».
+        // Issue #167 (1.0.1.126): пометка « (раздел)» добавляется к заголовкам
+        // групп-разделов (жирная/цветная строка-разделитель), но не к подписям файлов;
+        // пустая фолбэк-группа «Файлы релиза» не выводится.
         var groups = PlatformFileGroupViewModel.Build(
-            options, LocalizationManager.T("PlatformDownload.Group.Default"));
+            options, LocalizationManager.T("PlatformDownload.Group.Default"),
+            LocalizationManager.T("PlatformDownload.SectionSuffix"));
         DistributionFileGroups = groups;
         DistributionOptionsGrouped = PlatformFileGroupViewModel.Flatten(groups);
 
@@ -701,11 +947,19 @@ public sealed class PlatformDownloadViewModel : ViewModelBase
             return;
         }
 
-        // Сохраняем выбор пользователя; при смене версии/разрядности выбираем рекомендуемый.
-        if (SelectedDistribution is null || !options.Any(o => ReferenceEquals(o, SelectedDistribution)))
-        {
-            SelectedDistribution = options.FirstOrDefault(o => o.IsRecommended) ?? options.FirstOrDefault();
-        }
+        // Issue #167: выбор пользователя сохраняется, если выбранный файл проходит
+        // новые фильтры; иначе выбирается рекомендуемый вариант. Сравнение — по URL
+        // файла: варианты пересоздаются при каждом пересчёте (ReferenceEquals бесполезен).
+        var previous = SelectedDistribution?.File;
+        var preserved = previous is null
+            ? null
+            : options.FirstOrDefault(o => ReferenceEquals(o.File, previous)
+                || (!string.IsNullOrWhiteSpace(previous.Url)
+                    && string.Equals(o.File.Url, previous.Url, StringComparison.OrdinalIgnoreCase)));
+
+        SelectedDistribution = preserved
+            ?? options.FirstOrDefault(o => o.IsRecommended)
+            ?? options.FirstOrDefault();
 
         PickedFile = SelectedDistribution?.File
             ?? PlatformDistributionPicker.PickFile(files, Is64Bit, DownloadType, _isWindows);
@@ -950,9 +1204,14 @@ public sealed class PlatformFileGroupViewModel
     /// (<see cref="PlatformReleaseFile.Group"/>); файлы без группы (null/пусто —
     /// старые релизы без заголовков) попадают в одну фолбэк-группу
     /// <paramref name="defaultGroupTitle"/>. Чистый метод, покрыт юнит-тестами.
+    /// <paramref name="sectionSuffix"/> (issue #167, 1.0.1.125) добавляется только к
+    /// заголовкам настоящих разделов — фолбэк-группа «Файлы релиза» остаётся без пометки.
+    /// Не-дистрибутивы (контрольные суммы/подписи, например <c>checksum</c>) в группы
+    /// не попадают, а пустая фолбэк-группа не выводится (issue #167, 1.0.1.126).
     /// </summary>
     public static IReadOnlyList<PlatformFileGroupViewModel> Build(
-        IReadOnlyList<PlatformDistributionOption> options, string defaultGroupTitle)
+        IReadOnlyList<PlatformDistributionOption> options, string defaultGroupTitle,
+        string? sectionSuffix = null)
     {
         var result = new List<PlatformFileGroupViewModel>();
         if (options is null || options.Count == 0)
@@ -965,23 +1224,40 @@ public sealed class PlatformFileGroupViewModel
         // Порядок групп — по первому вхождению на странице.
         var order = new List<string>();
         var byGroup = new Dictionary<string, List<PlatformDistributionOption>>(StringComparer.Ordinal);
+        // Настоящие разделы (есть Group) помечаются суффиксом, фолбэк — нет.
+        var isSection = new Dictionary<string, bool>(StringComparer.Ordinal);
         foreach (var option in options)
         {
-            var key = string.IsNullOrWhiteSpace(option.File.Group)
-                ? fallback
-                : option.File.Group!.Trim();
+            // Issue #167 (1.0.1.126): контрольные суммы/подписи и текстовые описания
+            // релиза не являются дистрибутивами — в списке файлов их быть не должно.
+            if (option?.File is null ||
+                PlatformDistributionPicker.IsNonDistributionFile(option.File.FileName))
+                continue;
+
+            var hasSection = !string.IsNullOrWhiteSpace(option.File.Group);
+            var key = hasSection ? option.File.Group!.Trim() : fallback;
             if (!byGroup.TryGetValue(key, out var list))
             {
                 list = new List<PlatformDistributionOption>();
                 byGroup[key] = list;
                 order.Add(key);
+                isSection[key] = hasSection;
             }
 
             list.Add(option);
         }
 
         foreach (var key in order)
-            result.Add(new PlatformFileGroupViewModel(key, byGroup[key]));
+        {
+            // Пустая фолбэк-группа «Файлы релиза» не выводится (issue #167, 1.0.1.126).
+            if (byGroup[key].Count == 0)
+                continue;
+
+            var title = isSection[key]
+                ? PlatformSectionDisplayName.Compose(key, sectionSuffix)
+                : key;
+            result.Add(new PlatformFileGroupViewModel(title, byGroup[key]));
+        }
         return result;
     }
 

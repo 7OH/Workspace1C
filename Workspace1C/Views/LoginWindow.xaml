@@ -7,10 +7,11 @@
         mc:Ignorable="d"
         Title="{loc:Loc Auth.Title}"
         Icon="{StaticResource AppIcon}"
-        Height="360" Width="460"
+        Width="460"
+        SizeToContent="Height"
+        MinHeight="220"
         WindowStartupLocation="CenterScreen"
         ResizeMode="NoResize"
-        FontFamily="Segoe UI"
         FontSize="13"
         ShowInTaskbar="False"
         Background="{DynamicResource ContentBackgroundBrush}">
@@ -23,9 +24,12 @@
     </Window.Resources>
 
     <Grid Margin="16">
+        <!-- Issue #164 (1.0.1.121): высота окна — по содержимому (SizeToContent="Height").
+             Строка списка профилей — Auto и именована, чтобы при одной записи схлопнуть
+             её в ноль (иначе *-строка оставляла пустоту над полем пароля). -->
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto"/>
-            <RowDefinition Height="*"/>
+            <RowDefinition x:Name="ProfilesListRow" Height="Auto"/>
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="Auto"/>
@@ -36,12 +40,14 @@
                    TextWrapping="Wrap" Margin="0,0,0,12" Opacity="0.85"/>
 
         <!-- ============ Список учётных записей ============ -->
-        <ListBox x:Name="ProfilesList" Grid.Row="1" Margin="0,0,0,12"
+        <!-- MaxHeight: при многих профилях прокрутка остаётся внутри списка, а окно
+             (SizeToContent="Height") не выходит за экран. -->
+        <ListBox x:Name="ProfilesList" Grid.Row="1" Margin="0,0,0,12" MaxHeight="280"
                  SelectionChanged="OnProfilesList_SelectionChanged">
             <ListBox.ItemTemplate>
                 <DataTemplate>
                     <StackPanel Orientation="Horizontal">
-                        <TextBlock x:Name="LockIcon" Text="🔒" Margin="0,0,8,0" VerticalAlignment="Center" Opacity="0.0"/>
+                        <Path Data="{DynamicResource IconLock}" Width="16" Height="16" Stretch="Uniform" Fill="{DynamicResource TextPrimaryBrush}" Margin="0,0,8,0" VerticalAlignment="Center" x:Name="LockIcon" Opacity="0.0"/>
                         <TextBlock Text="{Binding Name}" VerticalAlignment="Center"/>
                     </StackPanel>
                 </DataTemplate>
@@ -49,34 +55,43 @@
         </ListBox>
 
         <!-- ============ Поле пароля ============ -->
+        <!-- Подпись показывает, в какую запись входим (issue #164): префикс из локализации,
+             имя активной записи — жирным. Текст собирается в ApplySelectionState по формату
+             Auth.PasswordForAccountFormat («Пароль учётной записи {0}»). -->
         <StackPanel Grid.Row="2" x:Name="PasswordPanel" Visibility="Collapsed" Margin="0,0,0,12">
-            <TextBlock Text="{loc:Loc Auth.Password}" Margin="0,0,0,4"/>
+            <TextBlock Margin="0,0,0,4">
+                <Run x:Name="PasswordLabelPrefix" Text="{loc:Loc Auth.Password}"/>
+                <Run x:Name="PasswordLabelAccount" FontWeight="Bold"/>
+                <Run x:Name="PasswordLabelSuffix"/>
+            </TextBlock>
             <PasswordBox x:Name="PasswordInput" Padding="8,6" KeyDown="OnPasswordInput_KeyDown"/>
         </StackPanel>
 
         <!-- ============ Ошибка ============ -->
-        <TextBlock Grid.Row="3" x:Name="ErrorLabel" Foreground="#E53935" TextWrapping="Wrap"
+        <TextBlock Grid.Row="3" x:Name="ErrorLabel" Foreground="{DynamicResource ErrorBrush}" TextWrapping="Wrap"
                    Margin="0,0,0,12" Visibility="Collapsed"/>
 
         <!-- ============ Кнопки ============ -->
+        <!-- Порядок кнопок приведён к конвенции проекта (issue #98): главная кнопка —
+             слева, «Отмена» — справа (последней), как во всех остальных окнах. -->
         <StackPanel Grid.Row="4" Orientation="Horizontal" HorizontalAlignment="Right">
-            <Button Width="110" Margin="0,0,8,0"
-                    IsCancel="True"
+            <Button x:Name="LoginButton" Width="130" Margin="0,0,8,0"
+                    IsDefault="True" KeyboardNavigation.TabIndex="900"
+                    Style="{StaticResource PrimaryButton}"
+                    Click="OnLogin_Click">
+                <StackPanel Orientation="Horizontal">
+                    <Path Data="{DynamicResource IconCheck}" Width="16" Height="16" Stretch="Uniform" Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" Margin="0,0,6,0" VerticalAlignment="Center"/>
+                    <TextBlock Text="{loc:Loc Auth.Login}" VerticalAlignment="Center"/>
+                </StackPanel>
+            </Button>
+            <Button Width="110"
+                    IsCancel="True" KeyboardNavigation.TabIndex="1000"
                     Style="{StaticResource ModernButton}"
                     Background="{DynamicResource ItemHoverBrush}"
                     Foreground="{DynamicResource TextPrimaryBrush}">
                 <StackPanel Orientation="Horizontal">
-                    <TextBlock Text="✖" Margin="0,0,6,0" VerticalAlignment="Center"/>
+                    <Path Data="{DynamicResource IconClose}" Width="16" Height="16" Stretch="Uniform" Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" Margin="0,0,6,0" VerticalAlignment="Center"/>
                     <TextBlock Text="{loc:Loc Common.Cancel}" VerticalAlignment="Center"/>
-                </StackPanel>
-            </Button>
-            <Button x:Name="LoginButton" Width="130"
-                    IsDefault="True"
-                    Style="{StaticResource ModernButton}"
-                    Click="OnLogin_Click">
-                <StackPanel Orientation="Horizontal">
-                    <TextBlock Text="✔" Margin="0,0,6,0" VerticalAlignment="Center"/>
-                    <TextBlock Text="{loc:Loc Auth.Login}" VerticalAlignment="Center"/>
                 </StackPanel>
             </Button>
         </StackPanel>

@@ -2,6 +2,7 @@
 using System;
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Data;
 using Avalonia.Layout;
 using Avalonia.Media;
 using Workspace1C.Localization;
@@ -50,7 +51,9 @@ namespace Workspace1C
             {
                 HelpText = LocalizationManager.T("AddEdit.HelpText"),
                 Margin = new Thickness(8, 0, 0, 0),
-                VerticalAlignment = VerticalAlignment.Center
+                VerticalAlignment = VerticalAlignment.Center,
+                // Аудит UI P3a: справка — первый элемент порядка табуляции.
+                TabIndex = 0
             });
             Grid.SetRow(header, 0);
             grid.Children.Add(header);
@@ -58,13 +61,13 @@ namespace Workspace1C
             var options = new StackPanel();
 
             options.Children.Add(BuildOption("IconList", LocalizationManager.T("AddEdit.ExistingBase"),
-                LocalizationManager.T("AddEdit.ExistingBaseDescription"), "Infobase", true));
+                LocalizationManager.T("AddEdit.ExistingBaseDescription"), "Infobase", true, tabIndex: 1));
             options.Children.Add(BuildOption("IconSave", LocalizationManager.T("AddEdit.CreateEmpty"),
-                LocalizationManager.T("AddEdit.CreateEmptyDescription"), "CreateEmpty"));
+                LocalizationManager.T("AddEdit.CreateEmptyDescription"), "CreateEmpty", tabIndex: 2));
             options.Children.Add(BuildOption("IconPackage", LocalizationManager.T("AddEdit.CreateFromTemplate"),
-                LocalizationManager.T("AddEdit.CreateFromTemplateDescription"), "CreateFromTemplate"));
+                LocalizationManager.T("AddEdit.CreateFromTemplateDescription"), "CreateFromTemplate", tabIndex: 3));
             options.Children.Add(BuildOption("IconFolder", LocalizationManager.T("AddEdit.Group"),
-                LocalizationManager.T("AddEdit.GroupDescription"), "Group"));
+                LocalizationManager.T("AddEdit.GroupDescription"), "Group", tabIndex: 4));
 
             Grid.SetRow(options, 1);
             grid.Children.Add(options);
@@ -90,35 +93,45 @@ namespace Workspace1C
             return grid;
         }
 
-        private RadioButton BuildOption(string iconKey, string title, string description, string tag, bool isChecked = false)
+        private RadioButton BuildOption(string iconKey, string title, string description, string tag,
+            bool isChecked = false, int tabIndex = 0)
         {
             var radio = new RadioButton
             {
                 Tag = tag,
                 GroupName = "AddType",
-                IsChecked = isChecked
+                IsChecked = isChecked,
+                // Аудит UI P3a: порядок табуляции совпадает с визуальным.
+                TabIndex = tabIndex
             };
-            // Карточка без маркера, с акцентной рамкой у выбранного варианта
-            // (AddEditWindow.xaml:26). Отступы и поля задаёт сама тема.
+            // Аудит UI P1c: AddOptionCard — псевдоним общей OptionCard, поэтому
+            // у карточки есть маркер-точка, тонированный фон и акцентная рамка
+            // у выбранного варианта (AddEditWindow.xaml:26). Отступы задаёт тема.
             radio.Styled(Themes.ControlThemes.AddOptionCard);
 
             var content = new Grid { Margin = new Thickness(0) };
             content.ColumnDefinitions.Add(new ColumnDefinition(new GridLength(36)));
             content.ColumnDefinitions.Add(new ColumnDefinition(new GridLength(1, GridUnitType.Star)));
 
-            var iconBlock = IconHelper.MakeIcon(iconKey, 24, "AccentColorBrush");
+            // Issue #107 п.1 (v1.0.1.49): значок и описание следуют Foreground карточки —
+            // на акцентной заливке выбранного варианта акцентный значок был бы невидим.
+            var iconBlock = IconHelper.MakeIcon(iconKey, 24, out var iconPath);
+            iconPath.Bind(Avalonia.Controls.Shapes.Path.FillProperty,
+                new Binding(nameof(RadioButton.Foreground)) { Source = radio });
             Grid.SetColumn(iconBlock, 0);
             content.Children.Add(iconBlock);
 
             var textPanel = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
-            textPanel.Children.Add(new TextBlock { Text = title, FontWeight = FontWeight.SemiBold, FontSize = 14 });
+            textPanel.Children.Add(new TextBlock { Text = title, FontWeight = FontWeight.SemiBold, FontSize = ThemeManager.FontSizeSubtitle });
             var descriptionBlock = new TextBlock
             {
                 Text = description,
                 TextWrapping = TextWrapping.Wrap,
-                FontSize = 12
+                FontSize = 12,
+                Opacity = 0.85
             };
-            Themes.ThemeBrushes.Bind(descriptionBlock, TextBlock.ForegroundProperty, "TextSecondaryBrush");
+            descriptionBlock.Bind(TextBlock.ForegroundProperty,
+                new Binding(nameof(RadioButton.Foreground)) { Source = radio });
             textPanel.Children.Add(descriptionBlock);
             Grid.SetColumn(textPanel, 1);
             content.Children.Add(textPanel);

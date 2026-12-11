@@ -7,8 +7,9 @@ namespace Workspace1C.Services;
 
 /// <summary>
 /// Проверка наличия новых версий приложения через GitHub Releases API.
-/// Кроссплатформенный: имя искомого asset выбирается по текущей ОС (Windows — exe,
-/// Linux — self-contained single-file бинарник без расширения).
+/// Кроссплатформенный: имя искомого asset выбирается по текущей ОС (Windows —
+/// self-contained single-file «Workspace1C.exe», Linux — «Workspace1C-linux-x64»,
+/// см. release.yml). Имена asset'ов согласованы с публикацией релизов (issue #89).
 /// </summary>
 public class GitHubReleaseService
 {
@@ -22,9 +23,18 @@ public class GitHubReleaseService
     /// <summary>Имя Windows-сборки (self-contained exe), на которую указывает прямая ссылка загрузки.</summary>
     private const string AssetName = "Workspace1C.exe";
 #else
-    /// <summary>Имя Linux-сборки (self-contained single-file бинарник без расширения, см. build-linux-single-file.sh).</summary>
-    private const string AssetName = "Workspace1C";
+    /// <summary>Имя Linux-сборки (self-contained single-file ELF, см. release.yml: Workspace1C-linux-x64).</summary>
+    private const string AssetName = "Workspace1C-linux-x64";
 #endif
+
+    /// <summary>
+    /// Отображаемое имя скачиваемого ассета текущей платформы (issue #89): используется
+    /// сервисом обновления для записи в менеджер фоновых загрузок, чтобы в индикаторе
+    /// главного окна пользователь видел реальное имя файла своей платформы
+    /// («Workspace1C-linux-x64» на Linux), а не захардкоженное «Workspace1C.exe»,
+    /// которое выглядело как загрузка Windows-версии.
+    /// </summary>
+    internal static string AssetDisplayName => AssetName;
 
     /// <summary>Шаблон прямой ссылки на asset release в GitHub Releases (без нормализации тега).</summary>
     private const string DownloadUrlTemplate =
@@ -51,6 +61,40 @@ public class GitHubReleaseService
 
         // Резервный источник — Atom-лента релизов через обычный github.com.
         return await GetLatestFromAtomAsync(ct).ConfigureAwait(false);
+    }
+
+    /// <summary>Шаблон URL выпуска по тегу в GitHub Releases API.</summary>
+    private const string ApiTagUrlTemplate = "https://api.github.com/repos/sivatorov/Workspace1C/releases/tags/{0}";
+
+    /// <summary>
+    /// Описание изменений выпуска по тегу (issue #44): для уведомления «Приложение
+    /// обновлено до версии X», когда маркер обновления описания не содержит (маркер
+    /// записан прежней версией приложения). Возвращает (описание, ссылка) или null
+    /// при любой ошибке; исключения наружу не бросает.
+    /// </summary>
+    public virtual async Task<(string Body, string HtmlUrl)?> GetReleaseNotesByTagAsync(string tag, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(tag))
+            return null;
+        try
+        {
+            var url = string.Format(System.Globalization.CultureInfo.InvariantCulture,
+                ApiTagUrlTemplate, Uri.EscapeDataString(tag.Trim()));
+            using var response = await HttpClient.GetAsync(url, ct).ConfigureAwait(false);
+            if (!response.IsSuccessStatusCode)
+                return null;
+
+            await using var stream = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+            using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: ct).ConfigureAwait(false);
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+                return null;
+            return (GetString(root, "body"), GetString(root, "html_url"));
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     /// <summary>Получает последний выпуск через GitHub Releases API.</summary>
@@ -190,17 +234,43 @@ public class GitHubReleaseService
     /// При невозможности распарсить одну из версий возвращает false.
     /// </summary>
     public static bool IsNewerThan(ReleaseInfo release, string currentVersion)
+        => TryCompareVersions(release, currentVersion, out var comparison) && comparison > 0;
+
+    /// <summary>
+    /// Совпадает ли версия выпуска с указанной версией (issue #129). Тег нормализуется
+    /// так же, как в <see cref="IsNewerThan"/>. Нужно, чтобы отличить «тот же релиз»
+    /// (например, реальную сборку при включённом «Считать версию прошлой») от
+    /// действительно более новой версии. При невозможности распарсить — false.
+    /// </summary>
+    public static bool IsSameVersion(ReleaseInfo release, string version)
+        => TryCompareVersions(release, version, out var comparison) && comparison == 0;
+
+    /// <summary>
+    /// Сравнивает версию выпуска с произвольной версией по правилам
+    /// <see cref="IsNewerThan"/> (issue #155): нормализация тега, разбор через
+    /// <see cref="Version"/> и дополнение отсутствующих частей нулями.
+    /// Возвращает false, если хотя бы одна из версий не распознана — вызывающий код
+    /// сам решает, что делать с нераспознанной версией (для пропуска это «не пропущено»).
+    /// </summary>
+    /// <param name="release">Выпуск GitHub.</param>
+    /// <param name="version">Версия для сравнения (например, пропущенная).</param>
+    /// <param name="comparison">Результат сравнения: <0 — выпуск старше,
+    /// 0 — равен, >0 — новее.</param>
+    internal static bool TryCompareVersions(
+        ReleaseInfo release, string version, out int comparison)
     {
+        comparison = 0;
         if (release is null)
             return false;
 
         if (!TryParseVersion(NormalizeTag(release.TagName), out var releaseVer))
             return false;
 
-        if (!TryParseVersion(NormalizeTag(currentVersion), out var currentVer))
+        if (!TryParseVersion(NormalizeTag(version), out var versionVer))
             return false;
 
-        return releaseVer > currentVer;
+        comparison = releaseVer.CompareTo(versionVer);
+        return true;
     }
 
     /// <summary>
@@ -244,13 +314,27 @@ public class GitHubReleaseService
 
     private static bool TryParseVersion(string text, out Version version)
     {
+        version = new Version(0, 0, 0, 0);
+        if (string.IsNullOrWhiteSpace(text))
+            return false;
+
         // Защита от хвостовых суффиксов вида «+sha», если они не были обрезаны ранее.
         var plus = text.IndexOf('+');
         if (plus >= 0)
             text = text.Substring(0, plus);
 
         // Устойчиво и к 3-частным, и к 4-частным версиям (например «0.3.5.75»).
-        return Version.TryParse(text.Trim(), out version!);
+        if (!Version.TryParse(text.Trim(), out var parsed))
+            return false;
+
+        // Issue #155: приводим к 4 частям, иначе «1.0.1» (Build = -1) сравнивался бы
+        // как МЕНЬШИЙ, чем «1.0.1.0» — релиз выглядел бы «прошлым» из-за формы записи.
+        version = new Version(
+            parsed.Major,
+            parsed.Minor,
+            parsed.Build >= 0 ? parsed.Build : 0,
+            parsed.Revision >= 0 ? parsed.Revision : 0);
+        return true;
     }
 
     /// <summary>
@@ -260,10 +344,11 @@ public class GitHubReleaseService
     /// (issue #302).
     /// <para>
     /// Поиск двухпроходный (issue #358): сначала ищется ассет с ТОЧНЫМ именем
-    /// <see cref="AssetName"/> (bare-exe «Workspace1C.exe» для Windows) —
-    /// он имеет жёсткий приоритет; лишь если его нет, принимаются прочие ассеты по
-    /// признакам <see cref="IsPlatformAsset"/> (но не ZIP-архивы: они не могут быть
-    /// поданы загрузчику напрямую и разрывали бы автообновление).
+    /// <see cref="AssetName"/> (для Windows — «Workspace1C.exe», для Linux —
+    /// «Workspace1C-linux-x64») — он имеет жёсткий приоритет; лишь если его нет,
+    /// принимаются прочие ассеты по признакам <see cref="IsPlatformAsset"/> (но не
+    /// ZIP-архивы: они не могут быть поданы загрузчику напрямую и разрывали бы
+    /// автообновление; на Linux также отбрасываются любые «.exe», issue #89).
     /// </para>
     /// </summary>
     internal static (string Url, long Size) FindAsset(JsonElement root)
@@ -282,7 +367,10 @@ public class GitHubReleaseService
                 continue;
 
             if (TryGetAssetDownload(asset, out var result))
+            {
+                LogSelectedAsset(asset, name, exact: true);
                 return result;
+            }
         }
 
         // Проход 2: прочие ассеты по признакам платформы (ZIP-архивы исключены —
@@ -297,10 +385,30 @@ public class GitHubReleaseService
                 continue;
 
             if (TryGetAssetDownload(asset, out var result))
+            {
+                LogSelectedAsset(asset, name, exact: false);
                 return result;
+            }
         }
 
         return (string.Empty, 0);
+    }
+
+    /// <summary>
+    /// Диагностика выбора ассета (issue #89): пишет в журнал приложения имя выбранного
+    /// ассета и его размер — чтобы по логу пользователя было видно, какой файл выбрал
+    /// загрузчик и на какой платформе. Пишется только результат выбора, без спама;
+    /// гейт — диагностический флаг CM_UPDATES (trace.json, как у проверки обновлений
+    /// конфигураций), включается во вкладке «Логирование».
+    /// </summary>
+    private static void LogSelectedAsset(JsonElement asset, string name, bool exact)
+    {
+        var size = asset.TryGetProperty("size", out var sizeEl) && sizeEl.ValueKind == JsonValueKind.Number
+            && sizeEl.TryGetInt64(out var parsed)
+            ? parsed
+            : 0;
+        Log.Info(TraceFlags.UpdatesFlag,
+            $"Выбран {(exact ? "точный" : "запасной")} ассет для обновления: {name} ({size} байт).");
     }
 
     /// <summary>Проверяет, совпадает ли имя ассета с точным именем сборки текущей платформы.</summary>
@@ -346,14 +454,19 @@ public class GitHubReleaseService
 #else
     /// <summary>
     /// Признак Linux-ассета. ZIP-архивы исключены: загрузчик ставит скачанный файл
-    /// напрямую (issue #358). Linux-сборка — single-file исполняемый файл
-    /// «Workspace1C» без расширения (build-linux-single-file.sh),
-    /// либо AppImage/архив с признаком linux-x64.
+    /// напрямую (issue #358). Любые «.exe» (Windows-сборка) тоже исключены (issue #89):
+    /// на Linux автообновление должно получать ELF-бинарник, а не Windows-EXE.
+    /// Штатная Linux-сборка — single-file исполняемый файл «Workspace1C-linux-x64»
+    /// (см. release.yml); как запасные признаки принимаются «linux-x64» в имени,
+    /// старое имя «Workspace1C» без суффикса (build-linux-single-file.sh),
+    /// AppImage или архив .tar.gz.
     /// </summary>
     internal static bool IsPlatformAsset(string name)
     {
         var lower = name.ToLowerInvariant();
         if (lower.EndsWith(".zip", StringComparison.Ordinal))
+            return false;
+        if (lower.EndsWith(".exe", StringComparison.Ordinal))
             return false;
         return string.Equals(name.Trim(), "Workspace1C", StringComparison.OrdinalIgnoreCase)
             || lower.Contains("linux-x64", StringComparison.Ordinal)

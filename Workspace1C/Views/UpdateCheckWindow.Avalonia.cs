@@ -1,4 +1,4 @@
-#if LINUX
+﻿#if LINUX
 using System;
 using System.IO;
 using System.Linq;
@@ -296,16 +296,16 @@ namespace Workspace1C
             UpdateUrlLinkDisplay();
             _statusText.Text = StatusTextLocalized(_row.Status);
 
-            IBrush? brush = new SolidColorBrush(Colors.Gray);
+            IBrush? brush = TryGetBrush("TextSecondaryBrush") ?? new SolidColorBrush(Colors.Gray);
             var primary = TryGetBrush("TextPrimaryBrush");
             if (primary is not null) brush = primary;
             if (_row.HasNewer)
             {
-                brush = TryGetBrush("AccentBrush") ?? new SolidColorBrush(Color.Parse("#16A34A"));
+                brush = TryGetBrush("SuccessBrush") ?? new SolidColorBrush(Color.Parse("#16A34A"));
             }
             else if (_row.Status == ConfigUpdateStatus.Failed)
             {
-                brush = new SolidColorBrush(Color.Parse("#EF4444"));
+                brush = TryGetBrush("ErrorBrush") ?? new SolidColorBrush(Color.Parse("#DC2626"));
             }
             _statusText.Foreground = brush;
 
@@ -507,7 +507,16 @@ namespace Workspace1C
 
         private async void OnCheckClick()
         {
-            await RunCheckAsync();
+            // v100120: async void — исключение не должно уходить в глобальный обработчик
+            // без контекста операции (аудит async void, шаблон RelayCommand.Execute).
+            try
+            {
+                await RunCheckAsync();
+            }
+            catch (Exception ex)
+            {
+                try { AppServices.TryGetService<Services.IAppLogger>()?.Error("Ошибка проверки обновлений конфигураций", ex); } catch { /* лог не роняет обработчик */ }
+            }
         }
 
         /// <summary>Загружает дистрибутив обновления по ссылке каталога релизов (кнопка «Скачать»).
@@ -1100,7 +1109,16 @@ namespace Workspace1C
         /// <summary>Кнопка «Скачать цепочку» (issue #352).</summary>
         private async void OnDownloadChainClick()
         {
-            await DownloadChainAsync();
+            // v100120: async void — исключение не должно уходить в глобальный обработчик
+            // без контекста операции (аудит async void, шаблон RelayCommand.Execute).
+            try
+            {
+                await DownloadChainAsync();
+            }
+            catch (Exception ex)
+            {
+                try { AppServices.TryGetService<Services.IAppLogger>()?.Error("Ошибка скачивания цепочки обновлений", ex); } catch { /* лог не роняет обработчик */ }
+            }
         }
 
         /// <summary>
@@ -1370,7 +1388,8 @@ namespace Workspace1C
                 extra.FontSize = 12;
                 extra.FontWeight = FontWeight.SemiBold;
                 extra.TextWrapping = TextWrapping.Wrap;
-                extra.Foreground = new Avalonia.Media.SolidColorBrush(Avalonia.Media.Color.Parse("#DC2626"));
+                // Ошибка — на семантической кисти темы (аудит UI, п. 2.9).
+                ThemeBrushes.Bind(extra, Avalonia.Controls.TextBlock.ForegroundProperty, "ErrorBrush");
                 Grid.SetRow(extra, 2);
                 grid.Children.Add(extra);
             }
@@ -1400,7 +1419,7 @@ namespace Workspace1C
                 Margin = new Thickness(0, 12, 0, 0),
                 Padding = new Thickness(14, 12),
                 BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(6)
+                CornerRadius = new CornerRadius(8)
             };
             Themes.ThemeBrushes.Bind(card, Border.BackgroundProperty, "CardBackgroundColorBrush");
             Themes.ThemeBrushes.Bind(card, Border.BorderBrushProperty, "BorderColorBrush");
@@ -1412,11 +1431,11 @@ namespace Workspace1C
             summary.ColumnDefinitions.Add(new ColumnDefinition(new GridLength(0.8, GridUnitType.Star)));
             summary.ColumnDefinitions.Add(new ColumnDefinition(new GridLength(0.8, GridUnitType.Star)));
             summary.ColumnDefinitions.Add(new ColumnDefinition(new GridLength(1.6, GridUnitType.Star)));
-            _currentVersionText.FontSize = 14;
+            _currentVersionText.FontSize = ThemeManager.FontSizeSubtitle;
             _currentVersionText.FontWeight = FontWeight.SemiBold;
-            _latestVersionText.FontSize = 14;
+            _latestVersionText.FontSize = ThemeManager.FontSizeSubtitle;
             _latestVersionText.FontWeight = FontWeight.SemiBold;
-            _statusText.FontSize = 14;
+            _statusText.FontSize = ThemeManager.FontSizeSubtitle;
             _statusText.FontWeight = FontWeight.SemiBold;
             // issue #371: статус переносится по словам — длинные сообщения («каталог доступен,
             // но версия не распарсена») не обрезаются и не раздвигают колонки версий.
@@ -1440,13 +1459,13 @@ namespace Workspace1C
             fields.Children.Add(noBumpRow);
 
             _baseNameText.FontWeight = FontWeight.SemiBold;
-            _baseNameText.FontSize = 14;
+            _baseNameText.FontSize = ThemeManager.FontSizeSubtitle;
             fields.Children.Add(MakeFieldRow(T("Updates.Name"), _baseNameText));
 
             fields.Children.Add(MakeFieldRow(T("Updates.Url"), _urlText));
 
             _errorText.TextWrapping = TextWrapping.Wrap;
-            _errorText.Foreground = new SolidColorBrush(Color.Parse("#EF4444"));
+            _errorText.Foreground = TryGetBrush("ErrorBrush") ?? new SolidColorBrush(Color.Parse("#DC2626"));
             fields.Children.Add(MakeFieldRow(string.Empty, _errorText));
 
             // Панель действий при ошибке авторизации (issue #323/#330/#334): имя учётной
@@ -1605,7 +1624,8 @@ namespace Workspace1C
             {
                 Content = T("Updates.OpenConfigList"),
                 MinWidth = 160,
-                Height = 40,
+                // Аудит UI P1c: нижняя панель диалога — 36 px.
+                Height = 36,
                 HorizontalAlignment = HorizontalAlignment.Left
             };
             configListButton.Styled(ControlThemes.SecondaryButton);
@@ -1621,7 +1641,7 @@ namespace Workspace1C
             };
             // Ширины кнопок не фиксированы (только минимальные): при любом шрифте и масштабе
             // кнопка растягивается под текст и не обрезается (issue #323).
-            _checkButton = new Button { Content = T("Updates.Check"), MinWidth = 160, Height = 40 };
+            _checkButton = new Button { Content = T("Updates.Check"), MinWidth = 160, Height = 36 };
             _checkButton.Styled(ControlThemes.SecondaryButton);
             _checkButton.Click += (_, _) => OnCheckClick();
 
@@ -1629,18 +1649,18 @@ namespace Workspace1C
             {
                 Content = T("Updates.Chain.Download"),
                 MinWidth = 170,
-                Height = 40,
+                Height = 36,
                 IsVisible = false,
                 IsEnabled = false,
             };
             _downloadChainButton.Styled(ControlThemes.DialogConfirmButton);
             _downloadChainButton.Click += (_, _) => OnDownloadChainClick();
 
-            _downloadButton = new Button { Content = T("Updates.Download"), MinWidth = 150, Height = 40, IsEnabled = false };
+            _downloadButton = new Button { Content = T("Updates.Download"), MinWidth = 150, Height = 36, IsEnabled = false };
             _downloadButton.Styled(ControlThemes.DialogConfirmButton);
             _downloadButton.Click += (_, _) => OnDownloadRow(_row);
 
-            var close = BuildCancelActionButton(150, 40);
+            var close = BuildCancelActionButton(150, 36);
             close.Click += (_, _) => Close();
 
             buttons.Children.Add(_checkButton);

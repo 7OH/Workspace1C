@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using Workspace1C.Models;
+using Workspace1C.Services;
 
 namespace Workspace1C.ViewModels;
 
@@ -56,8 +57,10 @@ public static class RevealPlanner
     /// <item>база при revealToHome — узел во «Все базы» (настоящая группа, «Без группы»
     /// или плоский узел), см. <see cref="GroupNodeViewModel.FindInfobaseHomeNode"/> —
     /// узел «Закреплённые» пропускается;</item>
-    /// <item>база при обычной пересборке — ПЕРВЫЙ узел, содержащий базу (в т.ч. копия
-    /// в «Закреплённых») — поведение прежнее;</item>
+    /// <item>база при обычной пересборке — ВИДИМОЕ вхождение строки: копия в
+    /// «Закреплённых», если база там показана, иначе первый узел с базой (issue #187 —
+    /// для закреплённой базы домашним листом должен быть именно узел «Закреплённые»,
+    /// а не её физическая группа);</item>
     /// <item>группа — её родитель (цепочка раскрытия предков);</item>
     /// <item>прочие цели (спец-узлы) — null.</item>
     /// </list>
@@ -69,10 +72,69 @@ public static class RevealPlanner
         {
             Infobase ib => revealToHome
                 ? GroupNodeViewModel.FindInfobaseHomeNode(roots, ib)
-                : FindNodeByInfobase(roots, ib),
+                : FindVisibleOccurrenceNode(roots, ib),
             GroupNodeViewModel gn => gn.Parent,
             _ => null
         };
+    }
+
+    /// <summary>
+    /// Домашний узел для восстановления строки с учётом сохранённой секции выделения
+    /// (issue #187). В отличие от <see cref="PlanLeaf"/> с <c>revealToHome: false</c>,
+    /// учитывает, где именно пользователь работал со строкой:
+    /// <list type="bullet">
+    /// <item><see cref="LastSelectionScope.Home"/> — физическая группа («Все базы»,
+    /// «Без группы»); копия в «Закреплённых» не используется, даже если она есть;</item>
+    /// <item><see cref="LastSelectionScope.Pinned"/> — узел «Закреплённые»;</item>
+    /// <item><see cref="LastSelectionScope.Auto"/> — прежнее поведение: видимая копия
+    /// в «Закреплённых», иначе первый узел с базой.</item>
+    /// </list>
+    /// Для группы возвращается её родитель (как в <see cref="PlanLeaf"/>).
+    /// </summary>
+    public static GroupNodeViewModel? PlanRestoreLeaf(
+        IEnumerable<GroupNodeViewModel> roots, object target, LastSelectionScope scope)
+    {
+        if (target is not Infobase infobase)
+            return PlanLeaf(roots, target, revealToHome: false);
+
+        return scope switch
+        {
+            // Строка физической группы; если её в дереве нет (фильтр/удаление) —
+            // запасной вариант: «Закреплённые», затем любой видимый узел с базой.
+            LastSelectionScope.Home => GroupNodeViewModel.FindInfobaseHomeNode(roots, infobase)
+                ?? FindPinnedOccurrenceNode(roots, infobase)
+                ?? FindNodeByInfobase(roots, infobase),
+            LastSelectionScope.Pinned => FindPinnedOccurrenceNode(roots, infobase)
+                ?? FindNodeByInfobase(roots, infobase),
+            _ => FindVisibleOccurrenceNode(roots, infobase)
+        };
+    }
+
+    /// <summary>
+    /// Видимое вхождение строки базы для восстановления после перезапуска (issue #187):
+    /// если база показана в узле «Закреплённые», выбирается именно он (это то место, где
+    /// пользователь видел выделение), иначе — первый видимый узел, содержащий базу.
+    /// </summary>
+    private static GroupNodeViewModel? FindVisibleOccurrenceNode(
+        IEnumerable<GroupNodeViewModel> roots, Infobase infobase)
+    {
+        return FindPinnedOccurrenceNode(roots, infobase)
+            ?? FindNodeByInfobase(roots, infobase);
+    }
+
+    /// <summary>Видимый узел «Закреплённые», содержащий базу, либо null.</summary>
+    private static GroupNodeViewModel? FindPinnedOccurrenceNode(
+        IEnumerable<GroupNodeViewModel> roots, Infobase infobase)
+    {
+        foreach (var root in roots)
+        {
+            if (!root.IsVisible || !GroupNodeViewModel.IsPinnedNode(root))
+                continue;
+            if (root.Infobases.Any(item => ReferenceEquals(item, infobase)))
+                return root;
+        }
+
+        return null;
     }
 
     /// <summary>Присутствует ли цель в текущем дереве данных (без визуального дерева): база —
@@ -91,8 +153,12 @@ public static class RevealPlanner
     private static GroupNodeViewModel? FindNodeByInfobase(
         IEnumerable<GroupNodeViewModel> roots, Infobase infobase)
     {
+        // Скрытые корни (issue #21, Этап F) остаются в GroupNodes, но не отображаются:
+        // reveal обязан искать цель только среди видимых узлов.
         foreach (var root in roots)
         {
+            if (!root.IsVisible)
+                continue;
             var found = FindInNode(root, infobase);
             if (found is not null)
                 return found;
@@ -116,8 +182,12 @@ public static class RevealPlanner
     private static GroupNodeViewModel? FindGroupNodeById(
         IEnumerable<GroupNodeViewModel> roots, string id)
     {
+        // Скрытые корни (issue #21, Этап F) остаются в GroupNodes, но не отображаются:
+        // reveal обязан искать цель только среди видимых узлов.
         foreach (var root in roots)
         {
+            if (!root.IsVisible)
+                continue;
             var found = FindById(root, id);
             if (found is not null)
                 return found;

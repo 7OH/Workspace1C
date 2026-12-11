@@ -622,7 +622,7 @@ namespace Workspace1C
             var appDark = Themes.ThemeManager.CurrentTheme == Themes.ThemeManager.DarkThemeName;
             var backgroundHex = Themes.ThemeManager.CurrentScheme is { } appScheme
                 ? appScheme.PaletteValue(appDark, "CardBackgroundColor")
-                : (appDark ? "#1E293B" : "#FFFFFF");
+                : (appDark ? "#1E293B" : "#FFFFFF"); // fallback при отсутствии схемы
             var hexForeground = Parse(Models.ColorScheme.ContrastTextHex(backgroundHex));
             foreach (var (key, label, hex) in _settings.GetEditableColors())
             {
@@ -752,10 +752,13 @@ namespace Workspace1C
         {
             string V(string key) => scheme.PaletteValue(dark, key);
 
-            // Окно: подложка-карточка с рамкой и акцентная шапка.
+            // Окно: подложка-карточка с рамкой и акцентная шапка. Заголовок на шапке —
+            // тот же цвет, что и TextOnAccentBrush в ThemeManager (issue #26, а с
+            // v1.0.1.49 и issue #107 п.2: пользовательский TextOnAccentColor при
+            // контрасте ≥ 3:1, иначе WCAG), иначе предпросмотр расходится с реальностью.
             PaintBorder(PreviewShell, V("CardBackgroundColor"), V("BorderColor"));
             Paint(PreviewTitleBar, V("AccentColor"));
-            PaintText(PreviewTitleText, V("TextOnAccentColor"));
+            PaintText(PreviewTitleText, OnAccentPreviewHex(scheme, dark));
 
             // Боковая панель: тёмный фон, контрастный текст, акцентная/фоновая подсветка пунктов.
             var sidebar = ParseColor(V("SidebarColor"));
@@ -804,6 +807,17 @@ namespace Workspace1C
         {
             try { return new SolidColorBrush((Color)ColorConverter.ConvertFromString(hex)); }
             catch { return Brushes.Transparent; }
+        }
+
+        /// <summary>Issue #107 п.2: цвет текста на акценте в предпросмотре — та же логика,
+        /// что и TextOnAccentBrush в ThemeManager.</summary>
+        private static string OnAccentPreviewHex(ColorScheme scheme, bool dark)
+        {
+            var customHex = scheme.PaletteValue(dark, "TextOnAccentColor");
+            var isCustom = !string.IsNullOrWhiteSpace(customHex)
+                && !string.Equals(customHex.Trim(), "#FFFFFF", StringComparison.OrdinalIgnoreCase);
+            return ColorScheme.ResolveTextOnAccentHex(isCustom ? customHex : null,
+                scheme.PaletteValue(dark, "AccentColor"));
         }
 
         private static Color ParseColor(string hex)

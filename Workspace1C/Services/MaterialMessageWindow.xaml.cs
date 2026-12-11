@@ -1,5 +1,6 @@
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Input;
 using Workspace1C.Localization;
 using MaterialDesignThemes.Wpf;
 
@@ -15,7 +16,16 @@ public partial class MaterialMessageWindow : Window
     /// <summary>Результат: true — пользователь подтвердил действие (OK/Да).</summary>
     public bool Confirmed { get; private set; } = true;
 
-    public MaterialMessageWindow(string message, string title, MaterialMessageKind kind)
+    /// <param name="okButtonText">
+    /// Необязательная подпись основной кнопки (issue #197): например «Продолжить».
+    /// Пустая строка — стандартная подпись «Да» (для вопроса).
+    /// </param>
+    /// <param name="cancelButtonText">
+    /// Необязательная подпись кнопки отмены (issue #197): например «Отмена».
+    /// Пустая строка — стандартная подпись «Нет».
+    /// </param>
+    public MaterialMessageWindow(string message, string title, MaterialMessageKind kind,
+        string? okButtonText = null, string? cancelButtonText = null)
     {
         InitializeComponent();
         Title = title;
@@ -42,7 +52,13 @@ public partial class MaterialMessageWindow : Window
             // искал бы статический ресурс "Common.Yes", которого в ResourceDictionary нет
             // (локализация идёт через LocalizationManager), и оставлял бы текст пустым —
             // кнопка выглядела бы полностью зелёной.
-            OkText.Text = LocalizationManager.T("Common.Yes");
+            // issue #197: при заданных пользовательских подписях (например «Продолжить»/
+            // «Отмена») используем их вместо стандартных «Да»/«Нет».
+            OkText.Text = string.IsNullOrWhiteSpace(okButtonText)
+                ? LocalizationManager.T("Common.Yes")
+                : okButtonText;
+            if (!string.IsNullOrWhiteSpace(cancelButtonText))
+                CancelText.Text = cancelButtonText;
             CancelButton.Visibility = Visibility.Visible;
             // Обработчики кликов уже подключены в разметке через Click="OnOkClick"/"OnCancelClick".
         }
@@ -58,6 +74,18 @@ public partial class MaterialMessageWindow : Window
         }
 
         Loaded += (_, _) => { OkButton.Focus(); };
+
+        // ESC закрывает окно и для информационных сообщений (issue #47): у
+        // подтверждений это делает кнопка «Нет» (IsCancel), а в информационных
+        // режимах кнопка отмены скрыта (Visibility.Collapsed).
+        PreviewKeyDown += (_, e) =>
+        {
+            if (e.Key == Key.Escape && CancelButton.Visibility != Visibility.Visible)
+            {
+                e.Handled = true;
+                Close();
+            }
+        };
     }
 
     /// <summary>

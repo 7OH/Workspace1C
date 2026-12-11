@@ -6,58 +6,14 @@
         Width="520" SizeToContent="Height" MaxWidth="640"
         WindowStartupLocation="CenterOwner" ResizeMode="NoResize"
         ShowInTaskbar="False" Background="{DynamicResource ContentBackgroundBrush}"
-        FontFamily="Segoe UI" FontSize="13">
+        FontSize="13">
 
     <Window.Resources>
         <Style TargetType="TextBlock">
             <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}"/>
         </Style>
-        <Style x:Key="OutlineButtonStyle" TargetType="Button">
-            <Setter Property="Background" Value="Transparent"/>
-            <Setter Property="BorderThickness" Value="1.5"/>
-            <Setter Property="BorderBrush" Value="{DynamicResource BorderBrushColor}"/>
-            <Setter Property="Cursor" Value="Hand"/>
-            <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}"/>
-            <Setter Property="FontWeight" Value="SemiBold"/>
-            <Setter Property="Template">
-                <Setter.Value>
-                    <ControlTemplate TargetType="Button">
-                        <Border x:Name="bd" Background="{TemplateBinding Background}"
-                                BorderBrush="{TemplateBinding BorderBrush}"
-                                BorderThickness="{TemplateBinding BorderThickness}"
-                                CornerRadius="8" Padding="14,8">
-                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                        </Border>
-                        <ControlTemplate.Triggers>
-                            <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="bd" Property="Background" Value="{DynamicResource ItemHoverBrush}"/>
-                            </Trigger>
-                        </ControlTemplate.Triggers>
-                    </ControlTemplate>
-                </Setter.Value>
-            </Setter>
-        </Style>
-        <Style x:Key="PrimaryButtonStyle" TargetType="Button">
-            <Setter Property="Background" Value="#16A34A"/>
-            <Setter Property="BorderThickness" Value="0"/>
-            <Setter Property="Cursor" Value="Hand"/>
-            <Setter Property="Foreground" Value="White"/>
-            <Setter Property="FontWeight" Value="SemiBold"/>
-            <Setter Property="Template">
-                <Setter.Value>
-                    <ControlTemplate TargetType="Button">
-                        <Border x:Name="bd" Background="{TemplateBinding Background}" CornerRadius="8" Padding="14,8">
-                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                        </Border>
-                        <ControlTemplate.Triggers>
-                            <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="bd" Property="Background" Value="#15803D"/>
-                            </Trigger>
-                        </ControlTemplate.Triggers>
-                    </ControlTemplate>
-                </Setter.Value>
-            </Setter>
-        </Style>
+        <!-- Кнопки — единый контракт (issue #26): акцентная ModernButton и вторичная
+             SecondaryButton. Имена PrimaryButtonStyle/SecondaryButton сохранены. -->
     </Window.Resources>
 
     <StackPanel Margin="16">
@@ -69,16 +25,16 @@
             </Grid.ColumnDefinitions>
             <StackPanel Grid.Column="1" Orientation="Horizontal">
                 <Button x:Name="CancelAndRestartButton" MinWidth="150" Height="34" Margin="0,0,8,0"
-                        Style="{StaticResource PrimaryButtonStyle}" Click="OnCancelAndRestartClick">
+                        Style="{StaticResource PrimaryButton}" Click="OnCancelAndRestartClick">
                     <TextBlock Text="{loc:Loc Updates.FileAlreadyDownloadingCancel}" VerticalAlignment="Center" TextWrapping="Wrap"/>
                 </Button>
                 <Button MinWidth="110" Height="34" Margin="0,0,8,0"
-                        Style="{StaticResource OutlineButtonStyle}" Click="OnWaitClick">
+                        Style="{StaticResource SecondaryButton}" FontWeight="SemiBold" Click="OnWaitClick">
                     <TextBlock Text="{loc:Loc Updates.FileAlreadyDownloadingWait}" VerticalAlignment="Center"/>
                 </Button>
-                <Button MinWidth="110" Height="34" Style="{StaticResource OutlineButtonStyle}"
+                <Button MinWidth="110" Height="34" Style="{StaticResource SecondaryButton}" FontWeight="SemiBold"
                         Click="OnCancelClick" IsCancel="True">
-                    <TextBlock Text="{loc:Loc Updates.Cancel}" VerticalAlignment="Center"/>
+                    <TextBlock Text="{loc:Loc Common.Cancel}" VerticalAlignment="Center"/>
                 </Button>
             </StackPanel>
         </Grid>

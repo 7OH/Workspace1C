@@ -22,6 +22,55 @@ public sealed class ListSwitchPerformanceTests
 
     public ListSwitchPerformanceTests(ITestOutputHelper output) => _output = output;
 
+    /// <summary>Число итераций замера после прогрева (JIT/GC «холодного» пути).</summary>
+    private const int PerfIterations = 200;
+
+    /// <summary>
+    /// Относительный допуск на медиану: «после» не должно быть более чем в 1,5 раза
+    /// медленнее «до». Жёсткие +5 мс ловили единичный «холодный» прогон, а не
+    /// реальную деградацию.
+    /// </summary>
+    private const double MedianToleranceFactor = 1.5;
+
+    /// <summary>Абсолютный запас на шум для очень быстрых операций (доли миллисекунды).</summary>
+    private const double MedianToleranceFloorMs = 0.5;
+
+    /// <summary>Допустимая медиана «после» относительно медианы «до».</summary>
+    private static double MedianLimit(double baselineMedianMs)
+        => baselineMedianMs * MedianToleranceFactor + MedianToleranceFloorMs;
+
+    /// <summary>Число прогревочных прогонов каждого пути до включения секундомера.</summary>
+    private const int WarmupIterations = 10;
+
+    /// <summary>Прогрев: JIT, первые аллокации и рост коллекций — до замера.</summary>
+    private static void Warmup(Action action)
+    {
+        for (var i = 0; i < WarmupIterations; i++)
+            action();
+    }
+
+    /// <summary>
+    /// Замер: суммарное время и медиана одной итерации. Медиана нечувствительна
+    /// к единичным выбросам (JIT/GC/фоновая нагрузка), сумма — к систематической
+    /// деградации на всём прогоне.
+    /// </summary>
+    private static (double TotalMs, double MedianMs) Measure(Action action, int iterations)
+    {
+        var samples = new double[iterations];
+        var total = Stopwatch.StartNew();
+        for (var i = 0; i < iterations; i++)
+        {
+            var sw = Stopwatch.StartNew();
+            action();
+            sw.Stop();
+            samples[i] = sw.Elapsed.TotalMilliseconds;
+        }
+        total.Stop();
+
+        Array.Sort(samples);
+        return (total.Elapsed.TotalMilliseconds, samples[samples.Length / 2]);
+    }
+
     private static List<Infobase> CreateBases(int count)
     {
         var list = new List<Infobase>(count);
@@ -64,8 +113,7 @@ public sealed class ListSwitchPerformanceTests
         var favorites = bases.Where(b => b.IsFavorite).ToList();
 
         // «До» (Этап C не применён): новый узел + заполнение Infobases + PopulateItems на каждый вызов.
-        var swOld = Stopwatch.StartNew();
-        for (var i = 0; i < 20; i++)
+        void RebuildWithNewNode()
         {
             var flatNode = new GroupNodeViewModel(null, displayName: "Найдено", marker: null);
             flatNode.SetNotificationsSuppressed(true);
@@ -74,22 +122,32 @@ public sealed class ListSwitchPerformanceTests
             flatNode.PopulateItems();
             flatNode.SetNotificationsSuppressed(false);
         }
-        swOld.Stop();
 
         // «После» (Этап C): один постоянный узел + ResetFlatContent (массовая замена одним Reset).
-        var swNew = Stopwatch.StartNew();
         var persistent = new GroupNodeViewModel(null);
-        for (var i = 0; i < 20; i++)
-            persistent.ResetFlatContent(favorites, displayName: "Найдено", marker: null);
-        swNew.Stop();
+        void ReusePersistentNode()
+            => persistent.ResetFlatContent(favorites, displayName: "Найдено", marker: null);
+
+        // Прогрев обоих путей: JIT и первые аллокации не должны попадать в замер
+        // (именно «холодный» ResetFlatContent давал ложные 9 мс против 1 мс).
+        Warmup(RebuildWithNewNode);
+        Warmup(ReusePersistentNode);
+
+        var rebuilt = Measure(RebuildWithNewNode, PerfIterations);
+        var reused = Measure(ReusePersistentNode, PerfIterations);
 
         _output.WriteLine(
-            $"Плоский узел ×20 ({favorites.Count} баз): до (новый узел) = {swOld.ElapsedMilliseconds} мс, " +
-            $"после (переиспользование) = {swNew.ElapsedMilliseconds} мс");
+            $"Плоский узел ×{PerfIterations} ({favorites.Count} баз): " +
+            $"до (новый узел) = {rebuilt.TotalMs:F1} мс (медиана {rebuilt.MedianMs:F3} мс), " +
+            $"после (переиспользование) = {reused.TotalMs:F1} мс (медиана {reused.MedianMs:F3} мс)");
 
-        // Переиспользование не должно быть медленнее пересоздания (иначе Этап C бессмысленен).
-        Assert.True(swNew.ElapsedMilliseconds <= swOld.ElapsedMilliseconds + 5,
-            $"Переиспользование плоского узла ({swNew.ElapsedMilliseconds} мс) медленнее пересоздания ({swOld.ElapsedMilliseconds} мс)");
+        // Переиспользование не должно деградировать относительно пересоздания (иначе
+        // Этап C бессмысленен). Сравниваем медианы — они нечувствительны к единичным
+        // выбросам JIT/GC/планировщика; суммарное время только печатается в лог.
+        var limit = MedianLimit(rebuilt.MedianMs);
+        Assert.True(reused.MedianMs <= limit,
+            $"Переиспользование плоского узла медленнее пересоздания: медиана {reused.MedianMs:F3} мс " +
+            $"против {rebuilt.MedianMs:F3} мс (допуск {limit:F3} мс)");
     }
 
     [Fact]
@@ -205,28 +263,35 @@ public sealed class ListSwitchPerformanceTests
         var favorites = bases.Where(b => b.IsFavorite).ToList();
 
         // «До»: полное пересоздание группированного дерева на каждый проход.
-        var swOld = Stopwatch.StartNew();
-        for (var i = 0; i < 20; i++)
-            BuildGroupedTree(bases);
-        swOld.Stop();
+        void RebuildGroupedTree() => BuildGroupedTree(bases);
 
-        // «После»: дерево построено один раз; возврат на «Все» — раздача кэша.
-        var swNew = Stopwatch.StartNew();
+        // «После»: дерево построено один раз; возврат на «Все» — раздача кэша,
+        // «Избранное» — переиспользование постоянного плоского узла.
         var cached = BuildGroupedTree(bases);
-        for (var i = 0; i < 20; i++)
+        void ReuseCachedTree()
         {
             var flat = new GroupNodeViewModel(null);
             flat.ResetFlatContent(favorites, displayName: "Найдено", marker: null); // «Избранное»
             _ = cached; // «Все» из кэша (в тесте не пересоздаётся)
         }
-        swNew.Stop();
+
+        Warmup(RebuildGroupedTree);
+        Warmup(ReuseCachedTree);
+
+        var rebuilt = Measure(RebuildGroupedTree, PerfIterations);
+        var reused = Measure(ReuseCachedTree, PerfIterations);
 
         _output.WriteLine(
-            $"Кэш дерева «Все» ×20 ({bases.Count} баз): пересоздание = {swOld.ElapsedMilliseconds} мс, " +
-            $"переиспользование = {swNew.ElapsedMilliseconds} мс");
+            $"Кэш дерева «Все» ×{PerfIterations} ({bases.Count} баз): " +
+            $"пересоздание = {rebuilt.TotalMs:F1} мс (медиана {rebuilt.MedianMs:F3} мс), " +
+            $"переиспользование = {reused.TotalMs:F1} мс (медиана {reused.MedianMs:F3} мс)");
 
-        Assert.True(swNew.ElapsedMilliseconds <= swOld.ElapsedMilliseconds + 5,
-            $"Переиспользование кэша дерева ({swNew.ElapsedMilliseconds} мс) медленнее пересоздания ({swOld.ElapsedMilliseconds} мс)");
+        // Та же методика, что и у плоского узла: медиана + относительный допуск,
+        // суммарное время лишь информативно (его искажают единичные GC-паузы).
+        var limit = MedianLimit(rebuilt.MedianMs);
+        Assert.True(reused.MedianMs <= limit,
+            $"Переиспользование кэша дерева медленнее пересоздания: медиана {reused.MedianMs:F3} мс " +
+            $"против {rebuilt.MedianMs:F3} мс (допуск {limit:F3} мс)");
     }
 
     [Fact]
@@ -262,6 +327,45 @@ public sealed class ListSwitchPerformanceTests
         // Мягкий порог «нет роста»: последняя декада не хуже удвоенной первой (+5 мс).
         Assert.True(medianLast <= Math.Max(medianFirst * 2 + 5, 15),
             $"Медиана последних 10 циклов {medianLast:F1} мс растёт относительно первых {medianFirst:F1} мс");
+    }
+
+    [Fact]
+    public void FlatNodeSwitch_DisjointComposition_EmitsSingleResetOnItemsAndNoEventsOnRoots()
+    {
+        // 1.0.0.46/1.0.0.50, resetMode=reset в логах CM_TREESWITCH: смена состава плоского
+        // узла («Все»(600) → «Недавние»(10), составы почти не пересекаются) уходит в ОДИН
+        // Reset коллекции Items узла (collReset=1 за смену — как в логах 7OH на 1.0.0.33–46),
+        // а корневая коллекция GroupNodes не порождает событий вовсе (тот же постоянный
+        // узел, ReplaceGroupNodes задетектил идентичный состав). Именно полный Reset строк
+        // заставляет WPF складывать старые контейнеры в Recycling-пул вложенного
+        // ItemsControl — пул обязан разбираться сбросом VirtualizationMode (синхронный
+        // флаш 1.0.0.50), иначе контейнеры копятся и heapAfterGcMb растёт.
+        var bases = CreateBases(600);
+        var recents = bases.Take(10).ToList();
+        var flat = new GroupNodeViewModel(null);
+        flat.ResetFlatContent(bases, displayName: null, marker: GroupNodeViewModel.AllBasesMarker); // «Все»
+
+        var rootEvents = 0;
+        var collection = new ObservableRangeCollection<object> { flat };
+        collection.CollectionChanged += (_, _) => rootEvents++;
+
+        var itemsResets = 0;
+        var itemsPointwise = 0;
+        flat.Items.CollectionChanged += (_, e) =>
+        {
+            // Reset — один счётчик; поштучные Add/Remove — другой.
+            if (e.Action == NotifyCollectionChangedAction.Reset) itemsResets++;
+            else itemsPointwise++;
+        };
+
+        // «Все» (600) → «Недавние» (10): признак Reset по политике ReplaceItemWise
+        // (сохраняется менее 1/4 состава → один Reset вместо сотен поштучных Remove).
+        flat.ResetFlatContent(recents, displayName: null, marker: GroupNodeViewModel.AllBasesMarker);
+
+        Assert.Equal(1, itemsResets);
+        Assert.Equal(0, itemsPointwise);
+        Assert.Equal(0, rootEvents);
+        Assert.Equal(10, flat.Items.Count);
     }
 
     [Fact]

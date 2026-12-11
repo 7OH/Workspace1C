@@ -182,6 +182,15 @@ namespace Workspace1C
             // списке, что и порядок: флажки заполняются в InitializeColumnOrder.
             ShowNameColumnCheck.IsChecked = true;
 
+            // «Действия только при наведении» (issue #128).
+            if (ActionsHoverOnlyCheck != null)
+                ActionsHoverOnlyCheck.IsChecked = _viewModel.ActionsHoverOnly;
+            // Линии сетки списка баз (issue #130).
+            if (ShowHorizontalGridLinesCheck != null)
+                ShowHorizontalGridLinesCheck.IsChecked = _viewModel.ShowHorizontalGridLines;
+            if (ShowVerticalGridLinesCheck != null)
+                ShowVerticalGridLinesCheck.IsChecked = _viewModel.ShowVerticalGridLines;
+
             InitializeColumnOrder();
 
             ShowFavoritesButtonCheck.IsChecked = _showFavoritesButton;
@@ -191,18 +200,53 @@ namespace Workspace1C
                 ShowTagFilterPanelCheck.IsChecked = _viewModel.ShowTagFilterPanel;
             if (AllowMultipleInstancesCheck != null)
                 AllowMultipleInstancesCheck.IsChecked = _viewModel.AllowMultipleInstances;
-            if (CheckForUpdatesOnStartupCheck != null)
-                CheckForUpdatesOnStartupCheck.IsChecked = _viewModel.CheckForUpdatesOnStartup;
-            if (AutoUpdateEnabledCheck != null)
-                AutoUpdateEnabledCheck.IsChecked = _viewModel.AutoUpdateEnabled;
+            // Режим обновления (issue #116): порядок вариантов ComboBox совпадает
+            // с порядком значений enum AppUpdateMode.
+            if (UpdateModeComboBox != null)
+                UpdateModeComboBox.SelectedIndex = (int)_viewModel.UpdateMode;
+            // Периодичность проверки обновлений (issue #116 v1.0.1.54): интервал
+            // хранится в минутах и раскладывается на «значение + единица»
+            // (минуты/часы/дни) для поля «Интервал», как в планировщике заданий.
+            if (UpdateIntervalValueBox != null)
+            {
+                AppSettings.DecomposeUpdateInterval(
+                    _viewModel.UpdateCheckIntervalMinutes, out var intervalValue, out var intervalUnit);
+                UpdateIntervalValueBox.Text = intervalValue.ToString();
+                if (UpdateIntervalUnitCombo != null)
+                    UpdateIntervalUnitCombo.SelectedIndex = (int)intervalUnit;
+            }
             if (ShowTrayIconCheck != null)
                 ShowTrayIconCheck.IsChecked = _viewModel.ShowTrayIcon;
             if (CloseToTrayCheck != null)
                 CloseToTrayCheck.IsChecked = _viewModel.CloseToTray;
             if (EscapeToTrayCheck != null)
                 EscapeToTrayCheck.IsChecked = _viewModel.EscapeToTray;
+            // Тема приложения следует за режимом ОС (issue #108).
+            if (ThemeFollowsOsCheck != null)
+                ThemeFollowsOsCheck.IsChecked = _viewModel.ThemeFollowsOs;
+            // Системный заголовок окна (issue #183): на Windows показывает действующее
+            // значение — при первом запуске это системная рамка (дефолт для существующих
+            // профилей), после явного выбора — сохранённое пользователем.
+            if (SystemTitleBarCheck != null)
+                SystemTitleBarCheck.IsChecked = _viewModel.UseSystemTitleBar;
             if (ShowSystemNotificationsCheck != null)
                 ShowSystemNotificationsCheck.IsChecked = _viewModel.ShowSystemNotifications;
+            // Уведомления о длительных операциях (issue #131).
+            if (LongOperationNotificationsCheck != null)
+                LongOperationNotificationsCheck.IsChecked = _viewModel.LongOperationNotificationsEnabled;
+            if (LongOperationChannelCombo != null)
+                LongOperationChannelCombo.SelectedIndex = string.Equals(
+                    _viewModel.LongOperationNotificationsChannel,
+                    Models.LongOperationNotificationChannels.Telegram, StringComparison.Ordinal)
+                    ? 1
+                    : 0;
+            if (LongOperationTelegramTargetBox != null)
+                LongOperationTelegramTargetBox.Text = _viewModel.LongOperationTelegramTarget;
+            if (LongOperationThresholdBox != null)
+                LongOperationThresholdBox.Text = _viewModel.LongOperationThresholdValue.ToString();
+            if (LongOperationThresholdUnitCombo != null)
+                LongOperationThresholdUnitCombo.SelectedIndex = (int)Services.LongOperationThreshold.ParseUnit(
+                    _viewModel.LongOperationThresholdUnit);
             if (CatchUpMissedTasksCheck != null)
                 CatchUpMissedTasksCheck.IsChecked = _viewModel.CatchUpMissedTasks;
             if (AfterLaunchActionCombo != null)
@@ -283,7 +327,9 @@ namespace Workspace1C
             if (TitleSuffixPreviewText is null)
                 return;
             var template = TitleSuffixTemplateBox?.Text ?? string.Empty;
-            var resolved = Services.TitleSuffixResolver.Resolve(template);
+            // %app_user% — имя активной учётной записи (issue #164).
+            var appUser = AppServices.TryGetService<Services.IProfileService>()?.CurrentProfile?.Name;
+            var resolved = Services.TitleSuffixResolver.Resolve(template, appUser);
             TitleSuffixPreviewText.Text = string.Format(
                 LocalizationManager.T("Settings.Display.TitleSuffixPreviewFormat"),
                 resolved.Length == 0

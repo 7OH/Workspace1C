@@ -25,10 +25,12 @@ namespace Workspace1C
         private readonly IDialogService _dialogs = AppServices.GetRequiredService<IDialogService>();
         private readonly string _originalId;
 
-        private readonly TextBox _descriptionBox = new() { Height = 32, VerticalContentAlignment = VerticalAlignment.Center };
-        private readonly TextBox _addressBox = new() { Height = 32, VerticalContentAlignment = VerticalAlignment.Center };
-        private readonly TextBox _portBox = new() { Height = 32, VerticalContentAlignment = VerticalAlignment.Center };
-        private readonly TextBox _userBox = new() { Height = 32, VerticalContentAlignment = VerticalAlignment.Center };
+        // Поля со стилем ModernTextBox — акцентный контур при фокусе из темы (issue #51),
+        // как в WPF-разметке (ServerEditWindow.xaml:32-68).
+        private readonly TextBox _descriptionBox = new TextBox { Height = 32, VerticalContentAlignment = VerticalAlignment.Center }.Styled(ControlThemes.ModernTextBox);
+        private readonly TextBox _addressBox = new TextBox { Height = 32, VerticalContentAlignment = VerticalAlignment.Center }.Styled(ControlThemes.ModernTextBox);
+        private readonly TextBox _portBox = new TextBox { Height = 32, VerticalContentAlignment = VerticalAlignment.Center }.Styled(ControlThemes.ModernTextBox);
+        private readonly TextBox _userBox = new TextBox { Height = 32, VerticalContentAlignment = VerticalAlignment.Center }.Styled(ControlThemes.ModernTextBox);
         private readonly PasswordBox _passwordBox = new PasswordBox { Height = 32 }.Styled(ControlThemes.ModernPasswordBox);
 
         /// <summary>Готовая запись сервера при подтверждении, иначе <c>null</c>.</summary>
@@ -86,6 +88,9 @@ namespace Workspace1C
                 FontSize = 15,
                 FontWeight = FontWeight.SemiBold
             };
+            // Китая темы: заголовок окна не должен оставаться чёрным в тёмной схеме
+            // (issue #61, замечание 7OH «заголовки полей по-прежнему чёрные»).
+            Themes.ThemeBrushes.Bind(title, TextBlock.ForegroundProperty, "TextPrimaryBrush");
             panel.Children.Add(title);
 
             panel.Children.Add(MakeFieldRow(T("ServerMonitor.Servers.Description"), _descriptionBox));
@@ -109,6 +114,9 @@ namespace Workspace1C
             revealButton.Click += (_, _) =>
             {
                 revealed = !revealed;
+                // Issue #49: RevealPassword снимает маску в шаблоне TextBox Avalonia 11
+                // надёжнее смены PasswordChar; оба значения держим согласованными.
+                _passwordBox.RevealPassword = revealed;
                 _passwordBox.PasswordChar = revealed ? '\0' : '•';
             };
 
@@ -131,7 +139,7 @@ namespace Workspace1C
                 Spacing = 10,
                 Margin = new Thickness(0, 12, 0, 0)
             };
-            var save = new Button { Content = T("Updates.Save"), Width = 130, Height = 36, IsDefault = true };
+            var save = new Button { Content = T("Common.Save"), Width = 130, Height = 36, IsDefault = true };
             save.Styled(ControlThemes.DialogConfirmButton);
             save.Click += (_, _) => OnSaveClick();
             var cancel = BuildCancelActionButton(120);
@@ -146,7 +154,9 @@ namespace Workspace1C
         private static Control MakeFieldRow(string label, Control editor)
         {
             var grid = new Grid();
-            grid.ColumnDefinitions.Add(new ColumnDefinition(new GridLength(140, GridUnitType.Pixel)));
+            // Подпись Auto с минимумом (issue #55): длинная подпись не обрезается,
+            // короткая сохраняет выравнивание по минимальной ширине.
+            grid.ColumnDefinitions.Add(new ColumnDefinition(GridLength.Auto) { MinWidth = 130 });
             grid.ColumnDefinitions.Add(new ColumnDefinition(new GridLength(1, GridUnitType.Star)));
             grid.Margin = new Thickness(0, 4, 0, 4);
 
@@ -156,6 +166,10 @@ namespace Workspace1C
                 FontWeight = FontWeight.SemiBold,
                 VerticalAlignment = VerticalAlignment.Center
             };
+            // Подписи полей в тёмной теме (issue #61): фиксированный «чёрный» текст
+            // нечитаем — привязываем единую кисть подписи формы (FormLabelBrush),
+            // как в остальных окнах Avalonia (RacInfobasePropertiesWindow и др.).
+            Themes.ThemeBrushes.Bind(caption, TextBlock.ForegroundProperty, "FormLabelBrush");
             Grid.SetColumn(caption, 0);
             grid.Children.Add(caption);
 

@@ -1,4 +1,5 @@
 #if WINDOWS
+using System.Collections.Concurrent;
 using System.IO;
 using System.Windows;
 using System.Windows.Controls;
@@ -6,6 +7,7 @@ using System.Windows.Controls.Primitives;
 using System.Windows.Data;
 using System.Windows.Documents;
 using System.Windows.Media;
+using Workspace1C.Converters;
 using Workspace1C.Localization;
 using Workspace1C.Models;
 
@@ -79,6 +81,9 @@ namespace Workspace1C.Themes
             var uri = dark ? DarkUri : LightUri;
             var dictionary = new ResourceDictionary { Source = uri };
             ApplyColors(dictionary, scheme, dark);
+            // Аудит UI P1-2: пастельные кисти строк групп зависят от фона и текста
+            // схемы — после смены темы их нельзя отдавать из старого кэша.
+            InvalidateGroupRowBrushCache();
 
             // Ищем существующий словарь темы (Light/Dark), не трогаем MaterialDesign.
             var merged = app.Resources.MergedDictionaries;
@@ -113,9 +118,21 @@ namespace Workspace1C.Themes
             CurrentTheme = themeName;
             if (CurrentFullTheme is not null)
                 CurrentFullTheme = ThemeFeatureMap.WithBaseVariant(CurrentFullTheme, dark);
-            ApplyScheme(CurrentScheme);
+
+            // Оптимизация старта (аудит производительности): при НЕизменном варианте темы
+            // палитра уже наложена (ApplyFullTheme/предыдущим ApplyTheme) — повторное
+            // ApplyScheme + ApplyWindowButtonStyle вызывали полную перерисовку всех
+            // DynamicResource-потребителей без пользы (LoginWindow.ApplyActiveTheme
+            // накладывал палитру дважды). Тяжёлое наложение — только при реальной смене.
             if (changed)
+            {
+                ApplyScheme(CurrentScheme);
+                // issue #26 (1.0.1.6): ресурсы кнопок окна должны обновляться при КАЖДОЙ
+                // реальной смене варианта, иначе после переключения Light/Dark остаётся
+                // подложка от прошлой темы.
+                ApplyWindowButtonStyle();
                 ThemeChanged?.Invoke(null, EventArgs.Empty);
+            }
         }
 
         /// <summary>Применяет вариант темы по имени («Light» / «Dark»).</summary>
@@ -205,8 +222,17 @@ namespace Workspace1C.Themes
             var app = Application.Current;
             if (app is null)
                 return;
-            var metrics = ThemeFeatureMap.ButtonMetrics(CurrentWindowButtonStyle);
+            // issue #26: в тёмной теме подложка наведения кнопок окна — полупрозрачный
+            // белый, а не «дневная» яркая заливка (#E2E8F0/#FFF3CD — выглядела белой).
+            var dark = CurrentTheme == DarkThemeName;
+            var metrics = ThemeFeatureMap.ButtonMetrics(CurrentWindowButtonStyle, dark);
             app.Resources[ThemeFeatureMap.WindowButtonHoverBrushKey] = ParseBrush(metrics.HoverHex);
+            // issue #26 (7OH, 2026-10-29): подложка наведения кнопок окна при НЕАКТИВНОМ
+            // окне — приглушённая (тёмный slate в тёмной теме), чтобы на тёмной шапке
+            // карточки кнопки не «светились белым». Активная шапка остаётся на
+            // полупрозрачном белом (WindowButtonHoverBrush / OnAccent-варианты).
+            app.Resources[ThemeFeatureMap.WindowButtonInactiveHoverBrushKey] =
+                ParseBrush(ThemeFeatureMap.InactiveHoverHex(CurrentWindowButtonStyle, dark));
             app.Resources[ThemeFeatureMap.WindowButtonCloseHoverBrushKey] = ParseBrush(metrics.CloseHoverHex);
             // Цвета «светофора» macOS (Задача 3): жёлтый круг «свернуть» и зелёный
             // «развернуть». У остальных стилей поля null — кнопки используют общую
@@ -338,6 +364,30 @@ namespace Workspace1C.Themes
         public const string DefaultFontStyle = "Normal";
 
         /// <summary>
+        /// Единый моноширинный стек (аудит UI P2a): журналы, код, технические значения.
+        /// Одинаков на обеих платформах, чтобы вид не «прыгал» при переносе окна.
+        /// </summary>
+        public const string DefaultMonospaceFontFamily =
+            "Cascadia Mono, Consolas, DejaVu Sans Mono, Liberation Mono, monospace";
+
+        // ---- Токены размеров шрифта (аудит UI P2a) ----
+        // Единая шкала вместо разрозненных 10/12.5/14/16/20/24:
+        // подпись 11, вторичный текст 12, основной 13, подзаголовок 15,
+        // заголовок 18, заголовок страницы 24.
+        /// <summary>Мелкие подписи, бейджи, сноски.</summary>
+        public const double FontSizeCaption = 11;
+        /// <summary>Вторичный текст: подсказки, пояснения, статусы.</summary>
+        public const double FontSizeSecondary = 12;
+        /// <summary>Основной текст интерфейса.</summary>
+        public const double FontSizeBody = 13;
+        /// <summary>Заголовок секции/подзаголовок окна.</summary>
+        public const double FontSizeSubtitle = 15;
+        /// <summary>Заголовок окна.</summary>
+        public const double FontSizeTitle = 18;
+        /// <summary>Крупный заголовок страницы/пустого состояния.</summary>
+        public const double FontSizePage = 24;
+
+        /// <summary>
         /// Применяет настройки шрифта интерфейса к указанному элементу (окну).
         /// Семейство, размер, начертание и стиль шрифта задаются через наследуемые
         /// свойства <see cref="TextElement"/>, поэтому распространяются на все дочерние
@@ -421,13 +471,24 @@ namespace Workspace1C.Themes
         /// (устанавливает локальные значения, перекрывающие фиксированные размеры в XAML).
         /// </summary>
         public static void ApplyFontToTree(DependencyObject root, ElementFontSettings? fs)
+            => ApplyFontToTree(root, fs, null);
+
+        /// <summary>
+        /// То же, но с исключением поддерева <paramref name="skipSubtree"/> из обхода
+        /// (issue #132). Нужно проходу «По умолчанию»: он не должен добираться до строк
+        /// списка, у которых размеры заданы привязками Row*FontSize, а начертание —
+        /// локальными значениями (SemiBold, курсив). Исключённый элемент не получает
+        /// значений вовсе: его шрифт задаётся отдельно, на корне дерева (для списка —
+        /// областью «Список баз»), а строки наследуют его как обычные потомки.
+        /// </summary>
+        public static void ApplyFontToTree(DependencyObject root, ElementFontSettings? fs, DependencyObject? skipSubtree)
         {
-            if (root is null)
+            if (root is null || ReferenceEquals(root, skipSubtree))
                 return;
             ApplyFontProps(root as FrameworkElement, fs);
             int count = VisualTreeHelper.GetChildrenCount(root);
             for (int i = 0; i < count; i++)
-                ApplyFontToTree(VisualTreeHelper.GetChild(root, i), fs);
+                ApplyFontToTree(VisualTreeHelper.GetChild(root, i), fs, skipSubtree);
         }
 
         private static void ApplyFontProps(FrameworkElement? fe, ElementFontSettings? fs)
@@ -441,10 +502,29 @@ namespace Workspace1C.Themes
             var style = string.Equals(fs?.FontStyle, "Italic", StringComparison.OrdinalIgnoreCase)
                 ? FontStyles.Italic : FontStyles.Normal;
 
-            fe.SetValue(TextElement.FontFamilyProperty, new FontFamily(family));
-            fe.SetValue(TextElement.FontSizeProperty, size);
-            fe.SetValue(TextElement.FontWeightProperty, weight);
-            fe.SetValue(TextElement.FontStyleProperty, style);
+            SetFontValueUnlessBound(fe, TextElement.FontFamilyProperty, new FontFamily(family));
+            SetFontValueUnlessBound(fe, TextElement.FontSizeProperty, size);
+            SetFontValueUnlessBound(fe, TextElement.FontWeightProperty, weight);
+            SetFontValueUnlessBound(fe, TextElement.FontStyleProperty, style);
+        }
+
+        /// <summary>
+        /// Записывает значение шрифта, только если свойство не задано привязкой (issue #132).
+        /// SetValue на привязанном свойстве заменяет Binding локальным значением — именно так
+        /// «ОК» в настройках снимал привязки RowNameFontSize / RowSecondaryFontSize /
+        /// RowBadgeFontSize / RowHotkeyFontSize / GroupNameFontSize / GroupCountFontSize
+        /// и затирал начертание SemiBold у уже созданных строк списка (после пересоздания
+        /// строк привязки возвращались, поэтому дефект «лечился» отбором).
+        /// Предохранитель тот же, что в <see cref="IsCompactable"/>: пока у свойства есть
+        /// BindingExpressionBase, хозяином значения остаётся привязка, и она продолжает
+        /// обновляться. TemplateBinding сюда не попадает (у него нет BindingExpressionBase),
+        /// и локальная запись по-прежнему перекрывает значение шаблона — как раньше.
+        /// </summary>
+        private static void SetFontValueUnlessBound(DependencyObject d, DependencyProperty property, object value)
+        {
+            if (BindingOperations.GetBindingExpressionBase(d, property) is not null)
+                return;
+            d.SetValue(property, value);
         }
 
         /// <summary>
@@ -465,8 +545,13 @@ namespace Workspace1C.Themes
                 return null;
             }
 
+            // Корень списка баз: шрифт области «Список баз» ставится только ему (issue #132).
+            var listRoot = window.FindName("MainTree") as FrameworkElement;
+
+            // «По умолчанию» применяется ко всему окну, кроме поддерева списка: строки
+            // получают шрифт наследованием от корня дерева, а не локальной записью.
             if (window.Content is FrameworkElement content)
-                ApplyFontToTree(content, Scope(FontDefault) ?? new ElementFontSettings());
+                ApplyFontToTree(content, Scope(FontDefault) ?? new ElementFontSettings(), listRoot);
 
             ApplyFontToType(window, typeof(Button), Scope(FontButtons));
             ApplyFontToType(window, typeof(TextBoxBase), Scope(FontInputs));
@@ -475,9 +560,47 @@ namespace Workspace1C.Themes
 
             ApplyFontToNamed(window, "TabsPanel", Scope(FontTabs));
             ApplyFontToNamed(window, "HeaderGrid", Scope(FontListHeader));
-            ApplyFontToNamed(window, "MainTree", Scope(FontList));
+            // Обход поддерева списка заменён записью на его корень (issue #132). Дальше
+            // работает наследование: элементы строк без явных значений получают шрифт
+            // области, а элементы с привязками и локальными значениями сохраняют своё.
+            if (listRoot is not null)
+                ApplyFontProps(listRoot, Scope(FontList) ?? Scope(FontDefault) ?? new ElementFontSettings());
             ApplyFontToNamed(window, "RightPanelBorder", Scope(FontRightPanel));
             ApplyFontToNamed(window, "StatusBarBorder", Scope(FontStatusBar));
+
+            // Шапка окна (issue #179): проход «По умолчанию» выше принудительно ставит
+            // Normal через SetFontValueUnlessBound и затирает SemiBold из разметки,
+            // из-за чего заголовок главного окна выглядел тоньше, чем у дочерних окон
+            // (у диалогов начертание локальное и не перекрывается). Возвращаем общий
+            // с диалогами шрифт: семейство — из настроек, размер — из метрик шапки,
+            // начертание — полужирное.
+            RestoreTitleBarTypography(window);
+        }
+
+        /// <summary>
+        /// Восстанавливает типографику заголовка главного окна после применения
+        /// пользовательских шрифтов (issue #179). До этой правки обход «По умолчанию»
+        /// записывал в <c>AppTitleBlock</c> локальное значение <c>Normal</c>, и шапка
+        /// главного окна переставала быть полужирной, тогда как у дочерних окон
+        /// (WindowChromeHelper.BuildTitleBar / ModalWindowBase.BuildTitleStrip) она
+        /// оставалась <c>SemiBold</c> — шрифт заголовков визуально расходился.
+        /// </summary>
+        private static void RestoreTitleBarTypography(MainWindow window)
+        {
+            if (window.FindName("AppTitleBlock") is not TextBlock title)
+                return;
+
+            // Семейство — из настроек пользователя (как наследуют диалоги), но не
+            // перекрываем явную привязку, если она появится.
+            if (BindingOperations.GetBindingExpressionBase(title, TextBlock.FontFamilyProperty) is null)
+                title.SetValue(TextBlock.FontFamilyProperty, TextElement.GetFontFamily(window));
+            // Размер — общая метрика шапки, а не пользовательский размер интерфейса:
+            // так он совпадает с дочерними окнами.
+            if (BindingOperations.GetBindingExpressionBase(title, TextBlock.FontSizeProperty) is null)
+                title.SetValue(TextBlock.FontSizeProperty, WindowChromeMetrics.TitleBarFontSize);
+            // Начертание — полужирное, единое с диалогами.
+            if (BindingOperations.GetBindingExpressionBase(title, TextBlock.FontWeightProperty) is null)
+                title.SetValue(TextBlock.FontWeightProperty, FontWeights.SemiBold);
         }
 
         private static void ApplyFontToNamed(MainWindow window, string name, ElementFontSettings? fs)
@@ -514,10 +637,49 @@ namespace Workspace1C.Themes
         // из ресурсов нет, но при их появлении правило надо уточнить.
         private readonly record struct CompactMetric(Thickness Value, bool WasLocal);
 
-        private static readonly Dictionary<FrameworkElement, CompactMetric> _compactMargin = new();
-        private static readonly Dictionary<Control, CompactMetric> _compactPadding = new();
-        private static readonly Dictionary<DependencyObject, double> _compactFont = new();
-        private static readonly Dictionary<ColumnDefinition, double> _compactColumn = new();
+        // Issue #21: таблицы со СЛАБЫМИ ключами. Раньше это были Dictionary с сильными
+        // ссылками: каждая строка списка баз, созданная в компактном режиме, оставалась
+        // в них навсегда после ухода из визуального дерева (переключение вкладок
+        // пересоздаёт строки) — утечка ~5 МБ на переключение и растущие задержки.
+        private static readonly Workspace1C.Collections.WeakKeyTable<FrameworkElement, CompactMetric> _compactMargin = new();
+        private static readonly Workspace1C.Collections.WeakKeyTable<Control, CompactMetric> _compactPadding = new();
+        private static readonly Workspace1C.Collections.WeakKeyTable<DependencyObject, double> _compactFont = new();
+        private static readonly Workspace1C.Collections.WeakKeyTable<ColumnDefinition, double> _compactColumn = new();
+
+        /// <summary>
+        /// Действует ли сейчас компактный режим (issue #179). Нужен построителям шапки
+        /// дочерних окон: они создаются позже главного и не участвуют в обходе
+        /// <see cref="ApplyCompact"/>, поэтому иначе всегда рисовали бы обычную шапку.
+        /// </summary>
+        public static bool IsCompactMode { get; private set; }
+
+        /// <summary>
+        /// Поддеревья, которые НЕ участвуют в общем масштабировании компактного режима
+        /// (<see cref="ApplyCompact"/>). Issue #194 (1.0.1.147): полоса заголовка
+        /// главного окна уже переключает метрики кнопок на компактные явно (из
+        /// <see cref="WindowButtonMetricsPolicy"/>), поэтому повторное умножение её
+        /// отступов на 0.7 сдвигало группу кнопок относительно дочерних окон. Полоса
+        /// исключается из обхода — метрики берутся ровно из политики.
+        /// </summary>
+        private static readonly HashSet<DependencyObject> _compactExcludedRoots = new();
+
+        /// <summary>
+        /// Исключает поддерево (полосу заголовка) из масштабирования компактного режима.
+        /// Идемпотентно: повторный вызов для того же корня ничего не меняет.
+        /// </summary>
+        public static void ExcludeFromCompactScaling(DependencyObject root)
+        {
+            if (root is not null)
+                _compactExcludedRoots.Add(root);
+        }
+
+        /// <summary>Является ли элемент корнем исключённого из компакт-масштабирования поддерева.</summary>
+        private static bool IsCompactExcluded(DependencyObject d)
+            => _compactExcludedRoots.Count > 0 && _compactExcludedRoots.Contains(d);
+
+        /// <summary>Число живых записей метрик компактного режима (диагностика issue #21).</summary>
+        public static int CompactMetricEntries
+            => _compactMargin.Count + _compactPadding.Count + _compactFont.Count + _compactColumn.Count;
 
         // Колонки, навсегда исключённые из компактизации ширины (колонка-компенсатор
         // заголовка, ширина которой целиком управляется AlignHeaderToData). В отличие от
@@ -536,6 +698,11 @@ namespace Workspace1C.Themes
         /// </summary>
         public static void ApplyCompact(bool compact)
         {
+            // Состояние компактного режима доступно и дочерним окнам (issue #179):
+            // WPF-диалоги строят шапку в WindowChromeHelper уже после старта и должны
+            // брать компактные метрики (30/30/40/24/8), а не обычные 34/46/12.
+            IsCompactMode = compact;
+
             var window = Application.Current?.MainWindow;
             if (window is null)
                 return;
@@ -586,8 +753,8 @@ namespace Workspace1C.Themes
         /// в обычный режим нечего, и обход поддерева строки можно не делать вовсе.
         /// </summary>
         public static bool HasCompactMetrics
-            => _compactMargin.Count > 0 || _compactPadding.Count > 0
-               || _compactFont.Count > 0 || _compactColumn.Count > 0;
+            => !_compactMargin.IsEmpty || !_compactPadding.IsEmpty
+               || !_compactFont.IsEmpty || !_compactColumn.IsEmpty;
 
         /// <summary>
         /// Применяет метрики компактного режима к поддереву в два прохода: сначала по всему
@@ -620,6 +787,12 @@ namespace Workspace1C.Themes
         /// </summary>
         private static void CaptureCompactMetrics(DependencyObject d)
         {
+            // Issue #194 (1.0.1.147): полоса заголовка исключена из обхода — её метрики
+            // задаются политикой WindowButtonMetricsPolicy, а повторное масштабирование
+            // сдвигало бы группу кнопок главного окна относительно дочерних.
+            if (IsCompactExcluded(d))
+                return;
+
             if (d is FrameworkElement fe && IsCompactable(fe, FrameworkElement.MarginProperty)
                 && !_compactMargin.ContainsKey(fe))
             {
@@ -667,6 +840,11 @@ namespace Workspace1C.Themes
         /// </summary>
         private static void WriteCompactMetrics(DependencyObject d, double factor, double fontFactor)
         {
+            // Issue #194 (1.0.1.147): исключённые поддеревья (полоса заголовка) не
+            // масштабируются — их метрики уже компактные из политики.
+            if (IsCompactExcluded(d))
+                return;
+
             var compacting = factor < 1.0;
 
             if (d is FrameworkElement fe && _compactMargin.TryGetValue(fe, out var margin))
@@ -841,6 +1019,219 @@ namespace Workspace1C.Themes
                     }
                 }
             }
+
+            // Контрастный текст на акцентной и на выбранной (TreeSelected) заливке
+            // выбирается по WCAG-контрасту с фактическим фоном (issue #26): у светлого
+            // акцента (например #FFB300) — чёрный, у тёмного пользовательского акцента
+            // (например #13522C) — белый. Иначе шапки окон, кнопки «на акценте» и
+            // выбранная вкладка левой панели настроек теряют читаемость в тёмной теме.
+            SetContrastBrush(dict, scheme, dark, "AccentTextBrush", "AccentColor");
+            SetContrastBrush(dict, scheme, dark, "TreeSelectedTextBrush", "TreeSelectedColor");
+            // Выбранный пункт навигации/вкладки (аудит UI P1-1): фон — акцент
+            // темы, подмешанный к фону содержимого, текст — WCAG-контраст к нему.
+            SetNavSelectedBrushes(dict, scheme, dark);
+            // Текст на плашке избранного (issue #61): контраст по WCAG к фактическому
+            // FavoriteColor, чтобы номера Alt+N и подписи бейджей были читаемыми
+            // и в тёмной теме, и в пользовательских схемах с тёмным «янтарём».
+            SetContrastBrush(dict, scheme, dark, "FavoriteTextBrush", "FavoriteColor");
+
+            // Текст на акцентных кнопках и плитках (issue #26): из палитры TextOnAccentColor
+            // приходит фиксированный белый и теряет читаемость на тёмных акцентах
+            // пользовательских схем (например #AF6B1D — белый даёт лишь 4.25:1).
+            // Issue #107 п.2: если пользователь явно задал цвет «Текст на акцентном
+            // фоне» и он читаем (контраст к акценту ≥ 3:1) — берём его как есть;
+            // иначе прежний WCAG-пересчёт (сохраняет исправление issue #26).
+            SetTextOnAccentBrush(dict, scheme, dark);
+            // Текст на тёмных панелях (статус-бар, меню выбора окна): контраст по WCAG
+            // к фактическому SidebarColor — SidebarBrush всегда тёмный, но пользовательская
+            // схема может его осветлить (issue #26).
+            SetContrastBrush(dict, scheme, dark, "SidebarTextBrush", "SidebarColor");
+
+            // Issue #193: единая непрозрачная поверхность дочерних окон. В тёмной теме —
+            // CardBackgroundColor (#1E293B, как у главного окна), в светлой —
+            // ContentBackgroundColor. Полупрозрачная «стеклянная» подложка давала #252C3D
+            // поверх белого рабочего стола. Кисть пересоздаётся при каждой схеме, поэтому
+            // DynamicResource в окнах обновляется сам.
+            if (TryParseColor(ChildWindowSurfacePolicy.ResolveHex(scheme, dark), out var childSurfaceColor))
+                dict[ChildWindowSurfacePolicy.BrushKey] = new SolidColorBrush(childSurfaceColor);
+        }
+
+        // ---- Строка группы (аудит UI P1-2): пастельные кисти из цвета группы ----
+
+        /// <summary>Кэш кистей строк групп: ключ включает вид кисти, вариант темы,
+        /// фон/текст схемы и цвет группы — смена темы даёт новые ключи.</summary>
+        private static readonly ConcurrentDictionary<string, SolidColorBrush> GroupRowBrushCache =
+            new(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>
+        /// Текущая доля цвета группы в фоне строки-папки (issue #145): 0..1.
+        /// Задаётся настройкой «Доля цвета папки» (0–100 %) через
+        /// <see cref="ConfigureGroupRowTint"/>; по умолчанию —
+        /// <see cref="ColorScheme.GroupRowTintWeight"/> (30 %).
+        /// </summary>
+        public static double GroupRowTintWeight { get; private set; } = ColorScheme.GroupRowTintWeight;
+
+        /// <summary>
+        /// Текущая доля цвета группы в фоне строки-папки при наведении (issue #145): 0..1.
+        /// Задаётся настройкой «Доля цвета папки при наведении»; по умолчанию —
+        /// <see cref="ColorScheme.GroupRowHoverTintWeight"/> (45 %).
+        /// </summary>
+        public static double GroupRowHoverTintWeight { get; private set; } = ColorScheme.GroupRowHoverTintWeight;
+
+        /// <summary>
+        /// Доли цвета строки-папки изменились (issue #145): уже построенные узлы дерева
+        /// уведомляют привязки о пересчёте кистей без перезапуска.
+        /// </summary>
+        public static event EventHandler? GroupRowTintChanged;
+
+        /// <summary>
+        /// Применяет доли цвета строки-папки из настроек (issue #145): проценты 0–100
+        /// клампятся, кэш кистей сбрасывается, подписчики получают
+        /// <see cref="GroupRowTintChanged"/>. Значение 0 — цвет группы не подмешивается,
+        /// 100 — строка окрашена чистым цветом группы.
+        /// </summary>
+        public static void ConfigureGroupRowTint(int idlePercent, int hoverPercent)
+        {
+            var idle = Math.Clamp(idlePercent, 0, 100) / 100.0;
+            var hover = Math.Clamp(hoverPercent, 0, 100) / 100.0;
+            var changed = Math.Abs(GroupRowTintWeight - idle) > 0.0001
+                || Math.Abs(GroupRowHoverTintWeight - hover) > 0.0001;
+            GroupRowTintWeight = idle;
+            GroupRowHoverTintWeight = hover;
+            InvalidateGroupRowBrushCache();
+            if (changed)
+                GroupRowTintChanged?.Invoke(null, EventArgs.Empty);
+        }
+
+        /// <summary>Сбрасывает кэш кистей строк групп (после смены темы/схемы).</summary>
+        internal static void InvalidateGroupRowBrushCache() => GroupRowBrushCache.Clear();
+
+        /// <summary>
+        /// Фон строки группы (аудит UI P1-2, issue #145): цвет группы, подмешанный к фону
+        /// содержимого темы (ContentBackground, при отсутствии — CardBackground)
+        /// в пропорции <see cref="GroupRowTintWeight"/> (по умолчанию 30 %).
+        /// </summary>
+        public static SolidColorBrush GetGroupRowBackgroundBrush(string groupHex)
+            => GetGroupRowBrush("bg", groupHex, GroupRowTintWeight);
+
+        /// <summary>
+        /// Фон строки группы при наведении: та же смесь с долей
+        /// <see cref="GroupRowHoverTintWeight"/> (по умолчанию 45 %).
+        /// </summary>
+        public static SolidColorBrush GetGroupRowHoverBrush(string groupHex)
+            => GetGroupRowBrush("hover", groupHex, GroupRowHoverTintWeight);
+
+        /// <summary>
+        /// Текст строки группы: TextPrimary темы, если он даёт ≥ 4.5:1 к фактическому
+        /// фону строки при текущей доле цвета; иначе — чёрный/белый с максимальным
+        /// контрастом (WCAG). При 100 % цвета фолбэк гарантирует читаемость.
+        /// </summary>
+        public static SolidColorBrush GetGroupRowTextBrush(string groupHex)
+        {
+            var (surface, textPrimary) = GroupRowThemeColors();
+            var hex = ColorScheme.GroupRowTextHex(groupHex, surface, textPrimary, GroupRowTintWeight);
+            return GroupRowBrushCache.GetOrAdd(
+                $"text|{CurrentTheme}|{surface}|{textPrimary}|{GroupRowTintWeight}|{groupHex}",
+                _ => CreateFrozenBrush(hex));
+        }
+
+        /// <summary>
+        /// Кисть вертикальной полосы-идентификатора (3 px) строки группы: исходный
+        /// цвет группы без смешения — сохраняет узнаваемость пользовательского цвета.
+        /// </summary>
+        public static SolidColorBrush GetGroupRowStripeBrush(string groupHex)
+        {
+            var hex = ColorScheme.GroupRowStripeHex(groupHex);
+            return GroupRowBrushCache.GetOrAdd(
+                $"stripe|{CurrentTheme}|{hex}",
+                _ => CreateFrozenBrush(hex));
+        }
+
+        /// <summary>Фон содержимого и первичный текст активной схемы (фолбэк — светлая тема).</summary>
+        private static (string Surface, string TextPrimary) GroupRowThemeColors()
+        {
+            var dark = CurrentTheme == DarkThemeName;
+            var surface = CurrentScheme.PaletteValue(dark, "ContentBackgroundColor");
+            if (string.IsNullOrWhiteSpace(surface))
+                surface = CurrentScheme.PaletteValue(dark, "CardBackgroundColor");
+            if (string.IsNullOrWhiteSpace(surface))
+                surface = dark ? "#0F172A" : "#F1F5F9";
+            var textPrimary = CurrentScheme.PaletteValue(dark, "TextPrimaryColor");
+            if (string.IsNullOrWhiteSpace(textPrimary))
+                textPrimary = dark ? "#F1F5F9" : "#000000";
+            return (surface, textPrimary);
+        }
+
+        private static SolidColorBrush GetGroupRowBrush(string kind, string groupHex, double weight)
+        {
+            var (surface, _) = GroupRowThemeColors();
+            var key = $"{kind}|{CurrentTheme}|{surface}|{weight}|{groupHex}";
+            return GroupRowBrushCache.GetOrAdd(key, _ =>
+            {
+                var hex = ColorScheme.GroupRowBackgroundHex(groupHex, surface, weight);
+                return CreateFrozenBrush(hex);
+            });
+        }
+
+        private static SolidColorBrush CreateFrozenBrush(string hex)
+        {
+            var brush = new SolidColorBrush(GroupColorConverter.ParseColor(hex));
+            if (brush.CanFreeze)
+                brush.Freeze();
+            return brush;
+        }
+
+        /// <summary>
+        /// Кисти выбранного пункта навигации (аудит UI P1-1): фон получается
+        /// подмешиванием 14 % акцента схемы к фону содержимого, текст —
+        /// WCAG-контраст к этому фону (≥ 4.5:1 для любой схемы). Фиксированные
+        /// янтарные литералы не используются — цвет следует за акцентом темы.
+        /// </summary>
+        private static void SetNavSelectedBrushes(ResourceDictionary dict, ColorScheme scheme, bool dark)
+        {
+            var accentHex = scheme.PaletteValue(dark, "AccentColor");
+            var backgroundHex = scheme.PaletteValue(dark, "ContentBackgroundColor");
+            if (string.IsNullOrWhiteSpace(accentHex) || !TryParseColor(accentHex, out _))
+                return;
+            if (string.IsNullOrWhiteSpace(backgroundHex) || !TryParseColor(backgroundHex, out _))
+                return;
+
+            var navHex = ColorScheme.NavSelectedBackgroundHex(accentHex, backgroundHex);
+            if (TryParseColor(navHex, out var navColor))
+                dict["NavSelectedBrush"] = new SolidColorBrush(navColor);
+            if (TryParseColor(ColorScheme.ContrastTextHex(navHex), out var textColor))
+                dict["NavSelectedTextBrush"] = new SolidColorBrush(textColor);
+        }
+
+        /// <summary>Выставляет кисть, контрастную заданному цвету палитры (WCAG 4.5:1).</summary>
+        private static void SetContrastBrush(ResourceDictionary dict, ColorScheme scheme, bool dark,
+            string brushKey, string colorKey)
+        {
+            var hex = scheme.PaletteValue(dark, colorKey);
+            if (string.IsNullOrWhiteSpace(hex) || !TryParseColor(hex, out _))
+                return;
+            if (TryParseColor(ColorScheme.ContrastTextHex(hex), out var color))
+                dict[brushKey] = new SolidColorBrush(color);
+        }
+
+        /// <summary>
+        /// Issue #107 п.2: кисть текста на акцентном фоне. Пользовательский цвет
+        /// TextOnAccentColor (отличающийся от встроенного дефолта #FFFFFF, т.е. явно
+        /// заданный в настройках схемы) имеет приоритет при контрасте к фактическому
+        /// акценту ≥ 3:1; иначе прежний WCAG-пересчёт (фолбэк, сохраняющий
+        /// исправление issue #26 для тёмных акцентов).
+        /// </summary>
+        private static void SetTextOnAccentBrush(ResourceDictionary dict, ColorScheme scheme, bool dark)
+        {
+            var accentHex = scheme.PaletteValue(dark, "AccentColor");
+            if (string.IsNullOrWhiteSpace(accentHex) || !TryParseColor(accentHex, out _))
+                return;
+            var customHex = scheme.PaletteValue(dark, "TextOnAccentColor");
+            var isCustom = !string.IsNullOrWhiteSpace(customHex)
+                && !string.Equals(customHex.Trim(), "#FFFFFF", StringComparison.OrdinalIgnoreCase);
+            var chosen = ColorScheme.ResolveTextOnAccentHex(isCustom ? customHex : null, accentHex);
+            if (TryParseColor(chosen, out var color))
+                dict["TextOnAccentBrush"] = new SolidColorBrush(color);
         }
 
         private static bool TryParseColor(string hex, out Color color)

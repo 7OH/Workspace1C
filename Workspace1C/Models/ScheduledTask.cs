@@ -1,4 +1,5 @@
 using System.Linq;
+using Workspace1C.Services;
 
 namespace Workspace1C.Models;
 
@@ -35,7 +36,71 @@ public enum ScheduledTaskKind
     /// версия по списку баз сравнивается с доступными релизами — без установки,
     /// только уведомление о версиях выше установленной (issue #367).
     /// </summary>
-    ConfigurationUpdateCheck
+    ConfigurationUpdateCheck,
+
+    /// <summary>
+    /// Установка (обновление) расширения конфигурации из файла .cfe в базу
+    /// (<c>/LoadCfg -Extension</c> + <c>/UpdateDBCfg -Extension</c>, выпуск 1.0.0.69).
+    /// Путь к файлу — в <see cref="ScheduledTask.ConfigFilePath"/>, имя расширения —
+    /// имя файла без расширения.
+    /// </summary>
+    InstallExtension,
+
+    /// <summary>
+    /// Выгрузка конфигурации базы в XML и коммит в Git по настройкам окна
+    /// «Версионирование в Git» (выпуск 1.0.0.69).
+    /// </summary>
+    GitCommitConfig,
+
+    /// <summary>
+    /// Резервная копия клиент-серверной базы средствами СУБД (pg_dump / BACKUP DATABASE)
+    /// по профилю окна «Резервные копии СУБД» (выпуск 1.0.0.69).
+    /// </summary>
+    DbmsBackup,
+
+    /// <summary>
+    /// Двусторонняя синхронизация своих настроек между компьютерами (п.9, 1.0.0.91):
+    /// выполняется <see cref="Services.Sync.SettingsSyncRunner"/> по настройкам окна
+    /// «Синхронизация настроек» (settings_sync.json). Дополнительный способ запуска
+    /// к интервальному таймеру окна — задание планировщика в удобное время.
+    /// </summary>
+    SettingsSync,
+
+    /// <summary>
+    /// Развёртывание тестовой копии (п.10, 1.0.0.92): сценарий
+    /// <see cref="TestDeployScenario"/> из <c>test_deploy.json</c>, ссылка — в
+    /// <see cref="ScheduledTask.ScenarioId"/>. Например, «каждый понедельник обновлять
+    /// тест из прода». Источник — база сценария, выполняет
+    /// <see cref="Services.TestDeployService"/>.
+    /// </summary>
+    TestDeploy,
+
+    /// <summary>
+    /// Конвейер обслуживания (ПРО 2.x): имя конвейера — в
+    /// <see cref="ScheduledTask.ScenarioId"/>, исполнитель регистрируется модулем
+    /// <c>Pipelines</c> через <see cref="Services.SchedulerExecutors"/>.
+    /// </summary>
+    Pipeline,
+
+    /// <summary>
+    /// Автотесты в тестовом контуре (ПРО 2.x): Vanessa Automation / YAXUnit,
+    /// исполнитель регистрируется модулем <c>AutoTests</c>.
+    /// </summary>
+    AutoTests,
+
+    /// <summary>
+    /// Снимок трендов производительности по ТЖ (ПРО 2.x): дневная сводка по базам,
+    /// исполнитель регистрируется модулем <c>PerformanceTrends</c>.
+    /// </summary>
+    PerformanceSnapshot,
+
+    /// <summary>
+    /// Авто-отчёт о состоянии парка баз (ПРО 2.x, C2): формирование отчёта
+    /// (PDF/HTML) и его доставка по каналам, исполнитель регистрируется модулем
+    /// <c>ScheduledReports</c>. Параметры отчёта (разделы, формат, канал,
+    /// хранить N) — в <c>scheduled_reports.json</c>.
+    /// </summary>
+    ScheduledReport
 }
 
 /// <summary>
@@ -92,7 +157,9 @@ public class ScheduledTask
     public bool Enabled { get; set; } = true;
 
     /// <summary>
-    /// Время запуска в формате «HH:mm». Невалидное значение трактуется как 00:00.
+    /// Время (времена) запуска: «HH:mm» либо список через запятую — «08:00, 13:00, 18:30»
+    /// (issue #199). Допускаются пробелы, час с ведущим нулём и без («9:00»). Невалидные
+    /// значения трактуются как 00:00. Разбор/нормализация — <see cref="ScheduleTimeList"/>.
     /// </summary>
     public string Time { get; set; } = "02:00";
 
@@ -195,8 +262,23 @@ public class ScheduledTask
     /// <summary>Подходит ли день недели под расписание (пустой список — любой день).</summary>
     public bool MatchesDay(DayOfWeek day) => DaysOfWeek.Count == 0 || DaysOfWeek.Contains(day);
 
-    /// <summary>Время запуска как TimeSpan («HH:mm»), при ошибке парсинга — 00:00.</summary>
-    public TimeSpan GetTime() => TimeSpan.TryParse(Time, out var t) ? t : TimeSpan.Zero;
+    /// <summary>
+    /// Времена запуска задания (issue #199): список моментов суток, разобранный из
+    /// <see cref="Time"/> (поддерживается несколько значений через запятую). Невалидные
+    /// значения отбрасываются, дубликаты удаляются, результат отсортирован по возрастанию.
+    /// Пустой список трактуется планировщиком как 00:00.
+    /// </summary>
+    public IReadOnlyList<TimeSpan> GetTimes() => ScheduleTimeList.Parse(Time);
+
+    /// <summary>
+    /// Первое время запуска как TimeSpan («HH:mm») — обратная совместимость с одиночным
+    /// значением; при ошибке парсинга или пустом списке — 00:00.
+    /// </summary>
+    public TimeSpan GetTime()
+    {
+        var times = GetTimes();
+        return times.Count > 0 ? times[0] : TimeSpan.Zero;
+    }
 
     /// <summary>Интервал повтора как <see cref="TimeSpan"/> (при выключенном повторе — нулевой).</summary>
     public TimeSpan GetRepeatInterval() => GetRepeatInterval(RepeatIntervalValue, RepeatIntervalUnit);

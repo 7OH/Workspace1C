@@ -1,4 +1,4 @@
-#if LINUX
+﻿#if LINUX
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -194,7 +194,11 @@ namespace Workspace1C
             header.Children.Add(help);
 
             var titleStack = new StackPanel { Spacing = 2 };
-            titleStack.Children.Add(ThemedText(LocalizationManager.T(TitleKey), 17, secondary: false, FontWeight.SemiBold));
+            // Перенос заголовка/подзаголовка (issue #55): в DockPanel при уменьшении
+            // ширины окна текст переносится, а не обрезается правым краем.
+            var title = ThemedText(LocalizationManager.T(TitleKey), 17, secondary: false, FontWeight.SemiBold);
+            title.TextWrapping = TextWrapping.Wrap;
+            titleStack.Children.Add(title);
             var subtitle = ThemedText(LocalizationManager.T(SubtitleKey), 12.5, secondary: true, FontWeight.Normal);
             subtitle.TextWrapping = TextWrapping.Wrap;
             titleStack.Children.Add(subtitle);
@@ -260,7 +264,7 @@ namespace Workspace1C
 
             _clearSearch = new Button
             {
-                Content = IconHelper.MakeIcon("IconClose", 13, "TextSecondaryBrush"),
+                Content = IconHelper.MakeIcon("IconClose", UiMetrics.IconInline, "TextSecondaryBrush"),
                 Background = Brushes.Transparent,
                 BorderThickness = new Thickness(0),
                 Padding = new Thickness(4, 0),
@@ -357,14 +361,15 @@ namespace Workspace1C
 
             // Цветной чип со значком группы: размер задаётся отступом, как
             // в разметке (GroupPickerWindow.xaml:271), а не фиксированной
-            // шириной с высотой.
+            // шириной с высотой. Аудит UI P1-2: чип остаётся исходным цветом
+            // группы (HeaderStripeBrush), а не пастелью строки дерева.
             var chip = new Border
             {
                 Padding = new Thickness(6, 3),
                 Margin = new Thickness(0, 0, 8, 0),
-                CornerRadius = new CornerRadius(6),
+                CornerRadius = new CornerRadius(8),
                 VerticalAlignment = VerticalAlignment.Center,
-                Background = node.HeaderBrush,
+                Background = node.HeaderStripeBrush,
                 Child = new Avalonia.Controls.Shapes.Path
                 {
                     Width = 18,
@@ -399,7 +404,7 @@ namespace Workspace1C
                 Spacing = 6,
                 VerticalAlignment = VerticalAlignment.Center
             };
-            pathPanel.Children.Add(IconHelper.MakeIcon("IconChevronRight", 15, "TextSecondaryBrush"));
+            pathPanel.Children.Add(IconHelper.MakeIcon("IconChevronRight", UiMetrics.IconControl, "TextSecondaryBrush"));
             _pathLabel = ThemedText(string.Empty, 12.5, secondary: true, FontWeight.Normal);
             _pathLabel.VerticalAlignment = VerticalAlignment.Center;
             _pathLabel.TextTrimming = TextTrimming.CharacterEllipsis;
@@ -420,9 +425,10 @@ namespace Workspace1C
                 minWidth: 116, isCancel: false, isDefault: true, onClick: OnSelect_Click);
             buttons.Children.Add(_selectButton);
 
+            // Отмена — вторичная: фон карточки, контур и текст темы (issue #26).
             buttons.Children.Add(BuildActionButton(
-                "", "SecondaryButtonHoverBrush", "SecondaryButtonPressedBrush", "SecondaryButtonBackgroundBrush",
-                ActionContent("IconClose", LocalizationManager.T("Common.Cancel"), "ButtonTextBrush", iconSize: 15),
+                "CardBackgroundBrush", "ItemHoverBrush", "SidebarHoverBrush", "BorderColorBrush",
+                ActionContent("IconClose", LocalizationManager.T("Common.Cancel"), "SecondaryButtonTextBrush", iconSize: 15),
                 minWidth: 116, isCancel: true, isDefault: false, onClick: () => Close()));
             Grid.SetColumn(buttons, 1);
             footer.Children.Add(buttons);

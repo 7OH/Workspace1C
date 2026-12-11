@@ -20,6 +20,15 @@ public class AppSettings
     /// <summary>Показывать только запущенные базы (issue #339).</summary>
     public bool ShowRunningOnly { get; set; }
 
+    /// <summary>
+    /// Единый режим списка главного окна (issue #52): "All" / "Favorites" / "Recent" / "Running".
+    /// Канонические значения — <see cref="ListViewModes"/>. Пустое значение означает «Все базы»
+    /// (обратная совместимость со старыми файлами, где режим задавался флагами
+    /// <see cref="ShowFavoritesOnly"/>/<see cref="ShowRunningOnly"/>; миграция — в
+    /// <see cref="NormalizeListMode"/>).
+    /// </summary>
+    public string ListMode { get; set; } = "";
+
     /// <summary>Группировать базы по группам.</summary>
     public bool GroupByGroup { get; set; } = true;
 
@@ -50,8 +59,30 @@ public class AppSettings
     /// <summary>Ключ иконки узла «Закреплённые» (имя Geometry из Icons.xaml, пусто — по умолчанию).</summary>
     public string PinnedIcon { get; set; } = string.Empty;
 
+    /// <summary>
+    /// Доля цвета группы в фоне строки-папки (issue #145), проценты 0–100.
+    /// 0 — цвет группы не подмешивается в фон строки (обычный фон строки),
+    /// 100 — строка окрашена чистым цветом группы. Значение по умолчанию 30
+    /// сохраняет прежнее поведение, поэтому старые файлы настроек читаются без миграции.
+    /// </summary>
+    public int GroupColorTintPercent { get; set; } = 30;
+
+    /// <summary>
+    /// Доля цвета группы в фоне строки-папки при наведении (issue #145), проценты 0–100.
+    /// 0 — цвет не подмешивается, 100 — чистый цвет группы. Значение по умолчанию 45
+    /// сохраняет прежнее поведение.
+    /// </summary>
+    public int GroupColorHoverTintPercent { get; set; } = 45;
+
     /// <summary>Название выбранной темы оформления.</summary>
     public string Theme { get; set; } = string.Empty;
+
+    /// <summary>
+    /// Тема приложения следует за режимом ОС (issue #108): при смене тёмного/светлого
+    /// режима в Windows переключать светлый/тёмный вариант темы приложения. По умолчанию
+    /// ЛОЖЬ — ручной выбор сохраняется. Действует только на Windows (см. OsThemeWatcher).
+    /// </summary>
+    public bool ThemeFollowsOs { get; set; }
 
     /// <summary>
     /// Идентификатор полноценной темы (см. <see cref="Themes.ThemeCatalog"/>): "light",
@@ -206,6 +237,24 @@ public class AppSettings
     public int ComDetectTimeoutMs { get; set; } = 30000;
 
     /// <summary>
+    /// Диагностика резервного копирования средствами СУБД (issue #143, 1.0.1.125):
+    /// включает подробный журнал <c>dbms-backup-debug.log</c> из окна
+    /// «Настройки → Логирование». Эквивалент переменной окружения
+    /// <c>CM_DEBUG_DBMS=1</c>; применяется без перезапуска через
+    /// <see cref="Services.DbmsBackupTrace.ApplySettings"/>.
+    /// </summary>
+    public bool DbmsBackupDiagnosticsEnabled { get; set; }
+
+    /// <summary>
+    /// Подробное логирование создания информационной базы (issue #197): включает журнал
+    /// <c>create-infobase-debug.log</c> из окна «Настройки → Логирование». В журнал пишутся
+    /// команда <c>CREATEINFOBASE</c> (пароль СУБД маскируется), код возврата, stdout/stderr
+    /// и этап операции — чтобы понять, на каком шаге и при какой команде произошёл сбой.
+    /// Применяется без перезапуска через <see cref="Services.CreateInfobaseTrace.ApplySettings"/>.
+    /// </summary>
+    public bool CreateInfobaseVerboseLogging { get; set; }
+
+    /// <summary>
     /// Быстрая TCP-проверка порта кластера перед COM-подключением в общей проверке
     /// доступности клиент-серверных баз (функция 12, цикл 0.3.9.229–0.3.9.233).
     /// По умолчанию ВЫКЛЮЧЕН (консервативно, поведение проверки не меняется); при
@@ -240,6 +289,81 @@ public class AppSettings
     /// по стандартной компоновке — поведение не меняется (обратная совместимость).
     /// </summary>
     public bool UtilitiesMenuEditingEnabled { get; set; }
+
+    /// <summary>
+    /// Флаг «настройка правки меню «Утилиты» уже инициализирована» (issue #146).
+    /// Нужен, чтобы отличить «пользователь ещё не сохранял этот флаг» от «пользователь
+    /// явно выключил правку»: при первом запуске новой версии, если рядом лежит
+    /// пользовательская компоновка <c>utilities_menu_layout.json</c>, правка включается
+    /// автоматически и флаг сохраняется; после этого явное выключение уважается.
+    /// </summary>
+    public bool UtilitiesMenuEditingEnabledInitialized { get; set; }
+
+    /// <summary>
+    /// Разрешить правку структуры меню трея (issue #62): при включении меню трея
+    /// строится по пользовательской компоновке из файла <c>tray_menu_layout.json</c>
+    /// (порядок, видимость и стиль блоков «Избранные»/«Недавние»/«Службы» и
+    /// пользовательских групп). При выключении (по умолчанию) меню строится
+    /// по стандартной компоновке — поведение не меняется (обратная совместимость).
+    /// </summary>
+    public bool TrayMenuEditingEnabled { get; set; }
+
+    /// <summary>
+    /// Разрешить правку структуры контекстного меню базы (issue #56): при включении
+    /// контекстное меню строится по пользовательской компоновке из файла
+    /// <c>context_menu_layout.json</c> (порядок, видимость, группировка пунктов),
+    /// а новые пункты программы попадают в подменю «Новинки программы». При выключении
+    /// (по умолчанию) меню строится по стандартной компоновке — поведение не меняется
+    /// (обратная совместимость).
+    /// </summary>
+    public bool ContextMenuEditingEnabled { get; set; }
+
+    /// <summary>
+    /// Режим отображения группы «Мои программы» на панели запуска (issue #91):
+    /// «List» — вертикальный список кнопок «иконка + подпись» (как родной стартер 1С),
+    /// «Icons» — кнопки-иконки в строку с переносом. Пустое/неизвестное значение
+    /// (старые профили) трактуется как «List» — см.
+    /// <see cref="CustomProgramsViewModes.Normalize"/>.
+    /// </summary>
+    public string CustomProgramsViewMode { get; set; } = CustomProgramsViewModes.Default;
+
+    /// <summary>
+    /// Автоперенос «1С:Стартер» в группу «Мои программы» выполнен (issue #91):
+    /// при первом запуске с пустым списком <c>custom_programs.json</c> программа
+    /// «1С:Стартер» с путём к родному стартеру добавляется автоматически.
+    /// Флаг ставится, только если список уже был непустым или запись создана;
+    /// при ненайденном стартере он остаётся снятым, и попытка повторится при
+    /// следующем запуске.
+    /// </summary>
+    public bool CustomProgramsStarterMigrated { get; set; }
+
+    /// <summary>
+    /// Общая авторизация для всех ИБ (issue #57): если у базы не задана
+    /// собственная (для режима или базы), при запуске подставляются эти
+    /// учётные данные. Значения по умолчанию (IsDefault) — авторизация не задана.
+    /// Поле остаётся legacy: применяется для обоих режимов при незаданной
+    /// раздельной общей авторизации (<see cref="CommonEnterpriseAuth"/> /
+    /// <see cref="CommonConfiguratorAuth"/>), сохраняется без изменений.
+    /// </summary>
+    public InfobaseAuthSettings? CommonAuthorization { get; set; }
+
+    /// <summary>
+    /// Раздельная общая авторизация для «1С:Предприятия» (issue #57): применяется
+    /// для запусков в режиме Enterprise всех ИБ, у которых не задана собственная
+    /// авторизация (для режима или базы). При незаданной (null или IsDefault)
+    /// используется прежняя общая авторизация <see cref="CommonAuthorization"/>
+    /// (обратная совместимость).
+    /// </summary>
+    public InfobaseAuthSettings? CommonEnterpriseAuth { get; set; }
+
+    /// <summary>
+    /// Раздельная общая авторизация для «Конфигуратора» (issue #57): применяется
+    /// для запусков в режиме Configurator всех ИБ, у которых не задана собственная
+    /// авторизация (для режима или базы). При незаданной (null или IsDefault)
+    /// используется прежняя общая авторизация <see cref="CommonAuthorization"/>
+    /// (обратная совместимость).
+    /// </summary>
+    public InfobaseAuthSettings? CommonConfiguratorAuth { get; set; }
 
     /// <summary>
     /// Глобальная настройка действия по двойному щелчку на информационной базе
@@ -326,11 +450,58 @@ public class AppSettings
 
     /// <summary>
     /// Проверять наличие обновлений приложения при запуске (GitHub Releases).
+    /// Устаревший флаг (issue #116): оставлен для совместимости со старыми файлами
+    /// настроек и откатом на прежнюю версию, синхронизируется с <see cref="UpdateMode"/>.
     /// </summary>
     public bool CheckForUpdatesOnStartup { get; set; } = true;
 
-    /// <summary>Автоматически устанавливать новые версии без подтверждения (self-update при запуске).</summary>
+    /// <summary>
+    /// Автоматически устанавливать новые версии без подтверждения (self-update при запуске).
+    /// Устаревший флаг (issue #116): оставлен для совместимости со старыми файлами
+    /// настроек и откатом на прежнюю версию, синхронизируется с <see cref="UpdateMode"/>.
+    /// </summary>
     public bool AutoUpdateEnabled { get; set; } = true;
+
+    /// <summary>
+    /// Режим обновления приложения (issue #116): «обновлять при запуске», «загружать
+    /// с предложением установки», «только уведомлять» или «проверять вручную».
+    /// Хранится канонической строкой <see cref="AppUpdateModeHelper.ToStringValue"/>;
+    /// пустое значение означает «не задано» и мигрирует из устаревших флагов
+    /// (см. <see cref="NormalizeUpdateMode"/>).
+    /// </summary>
+    public string UpdateMode { get; set; } = string.Empty;
+
+    /// <summary>
+    /// Периодичность фоновой проверки обновлений в минутах (issue #116 п.2, v1.0.1.49):
+    /// 0 — проверка только при запуске и вручную (значение по умолчанию); прочие —
+    /// период фоновой проверки. Начиная с v1.0.1.54 (issue #116) интервал задаётся
+    /// в настройках парой «значение + единица» (см. <see cref="DecomposeUpdateInterval"/> /
+    /// <see cref="ComposeUpdateInterval"/>), в файле настроек хранится в минутах —
+    /// старые значения (60/360/1440) остаются валидными, миграция не требуется.
+    /// Отрицательные значения сбрасываются в 0, слишком большие клампятся
+    /// (<see cref="NormalizeUpdateInterval"/>, вызывается при загрузке настроек).
+    /// </summary>
+    public int UpdateCheckIntervalMinutes { get; set; } = 0;
+
+    /// <summary>
+    /// Версия приложения, пропущенная пользователем кнопкой «Пропустить эту версию»
+    /// в диалоге обновления (issue #116). Пусто — ничего не пропущено. Пропуск
+    /// сам перестаёт действовать, когда выйдет более новая версия (сравнение по
+    /// компаратору версий, см. <see cref="Services.GitHubReleaseService.IsNewerThan"/>).
+    /// </summary>
+    public string SkippedUpdateVersion { get; set; } = string.Empty;
+
+    /// <summary>
+    /// Диалог «Что нового» после обновления (v100112, F3): показывать при старте
+    /// сводку изменений релиза, если версия приложения изменилась с прошлого запуска.
+    /// </summary>
+    public bool ShowWhatsNewOnStart { get; set; } = true;
+
+    /// <summary>
+    /// Версия приложения, для которой диалог «Что нового» уже показывался
+    /// (пустая строка — ещё не показывался ни разу).
+    /// </summary>
+    public string LastWhatsNewVersion { get; set; } = string.Empty;
 
     /// <summary>Показывать колонку «Версия платформы» в списке баз.</summary>
     public bool ShowVersionColumn { get; set; } = true;
@@ -352,6 +523,38 @@ public class AppSettings
 
     /// <summary>Ширина колонки «Действия» в списке баз (0 — по умолчанию).</summary>
     public double ActionsColumnWidth { get; set; }
+
+    /// <summary>
+    /// «Действия только при наведении» (issue #128): при включении кнопки колонки
+    /// «Действия» в строке базы видны только когда курсор над строкой либо когда
+    /// у базы запущен Конфигуратор/Предприятие (чип-индикатор запуска остаётся
+    /// видимым без наведения, пока процесс работает). По умолчанию выключено —
+    /// кнопки отображаются всегда, как раньше.
+    /// </summary>
+    public bool ActionsHoverOnly { get; set; }
+
+    /// <summary>
+    /// «Выводить линии — по горизонтали» (issue #130): рисовать тонкие линии между
+    /// строками списка баз. По умолчанию выключено — вид списка не меняется.
+    /// Чересстрочное выделение («зебра») по обсуждению issue не включается.
+    /// </summary>
+    public bool ShowHorizontalGridLines { get; set; }
+
+    /// <summary>
+    /// «Выводить линии — по вертикали» (issue #130): рисовать тонкие линии между
+    /// столбцами списка баз, включая область заголовка. По умолчанию выключено —
+    /// вид списка не меняется.
+    /// </summary>
+    public bool ShowVerticalGridLines { get; set; }
+
+    /// <summary>
+    /// Минимальная ширина видимой колонки «Действия» (issue #121, v1.0.1.54): под три
+    /// круглые кнопки-чипа по 22 px (66) с отступами панелей и разделителя. Раньше
+    /// 120 не давали колонке сузиться — «много пустого места ради максимум трёх
+    /// иконок». Константа в модели, потому что минимум нужен и WPF-версии, и
+    /// Avalonia-версии (общий partial MainViewModel разделён по платформам).
+    /// </summary>
+    public const double ActionsColumnMinWidth = 80;
 
     /// <summary>Показывать колонку «Режим запуска» в списке баз.</summary>
     public bool ShowLaunchModeColumn { get; set; } = true;
@@ -411,11 +614,44 @@ public class AppSettings
     /// <summary>Ширина колонки «Пользовательский» в окне «Очистка кэша» (0 — по умолчанию).</summary>
     public double CacheCleanUserColumnWidth { get; set; }
 
+    /// <summary>
+    /// Дополнительные корни кеша 1С (issue #109): каталоги, где пользователь хранит кеш
+    /// платформы в нестандартном расположении (перенос копированием, junction на уровне
+    /// родителя). Очистка и подсчёт размера выполняются дополнительно к штатным корням
+    /// платформы и легаси-корням 1Cv82. По умолчанию пусто.
+    /// </summary>
+    public List<string> AdditionalCacheRoots { get; set; } = new();
+
+    /// <summary>
+    /// Скрытые колонки окна «Инспектор процессов 1С» (issue #134): имена членов
+    /// перечисления <c>ProcessInspectorColumn</c>. Пустой список — все колонки видимы.
+    /// </summary>
+    public List<string> ProcessInspectorHiddenColumns { get; set; } = new();
+
     /// <summary>Сохранённая ширина окна приложения (0 — по умолчанию).</summary>
     public double WindowWidth { get; set; }
 
     /// <summary>Сохранённая высота окна приложения (0 — по умолчанию).</summary>
     public double WindowHeight { get; set; }
+
+    /// <summary>
+    /// Сохранённая ширина окна «Настройки» (issue #71, последний комментарий
+    /// RizvanShikhammatov «нельзя ли запоминать размеры этого окна?»; 0 — не задано:
+    /// при открытии используется стартовый размер из разметки).
+    /// </summary>
+    public double SettingsWindowWidth { get; set; }
+
+    /// <summary>Сохранённая высота окна «Настройки» (0 — не задано).</summary>
+    public double SettingsWindowHeight { get; set; }
+
+    /// <summary>
+    /// Сохранённая ширина окна «Настройка информационной базы» (issue #71;
+    /// 0 — не задано).
+    /// </summary>
+    public double ConnectionSettingsWindowWidth { get; set; }
+
+    /// <summary>Сохранённая высота окна «Настройка информационной базы» (0 — не задано).</summary>
+    public double ConnectionSettingsWindowHeight { get; set; }
 
     /// <summary>Сохранённая позиция окна по горизонтали (0 — по центру экрана).</summary>
     public double WindowLeft { get; set; }
@@ -434,12 +670,34 @@ public class AppSettings
     public bool ServerMonitorMaximized { get; set; }
 
     /// <summary>
+    /// Сохранённые ширины колонок вкладок окна «Серверы 1С» (issue #75): ключ — вкладка
+    /// (<c>Sessions</c>/<c>Connections</c>/<c>Locks</c>/<c>Processes</c>), значение —
+    /// фактические ширины колонок слева направо (0 — колонка не сохранялась, применяется
+    /// дефолтный/минимальный размер). Хранится словарём, чтобы вкладки не зависели друг
+    /// от друга и добавление новой вкладки не ломало старые конфиги.
+    /// </summary>
+    public Dictionary<string, double[]> ServerMonitorColumnWidths { get; set; } = new();
+
+    /// <summary>
     /// Показывать стандартный системный заголовок окна (с кнопками закрытия/сворачивания).
-    /// false (по умолчанию) — Linux/Avalonia рисует собственный безрамковый заголовок.
-    /// true — используется системная рамка, как в Windows (issue #152). На Windows
-    /// признак не применяется: WPF-версия всегда использует системный заголовок.
+    /// Linux/Avalonia: false (по умолчанию) — собственная безрамковая шапка, true —
+    /// системная рамка (issue #152). Windows/WPF (issue #183): значение применяется
+    /// так же — true — стандартная системная рамка, false — собственная тематизируемая
+    /// шапка. Действующее значение на Windows с учётом «настройка ещё не задавалась»
+    /// вычисляет <see cref="Themes.SystemTitleBarPolicy.ResolveEffective"/>: по
+    /// умолчанию там системная рамка, чтобы внешний вид у существующих пользователей
+    /// не менялся.
     /// </summary>
     public bool UseSystemTitleBar { get; set; }
+
+    /// <summary>
+    /// Пользователь явно задавал настройку <see cref="UseSystemTitleBar"/> (issue #183).
+    /// Нужен, чтобы отличить «не задано» (старые файлы и новые профили) от осознанного
+    /// выбора: на Windows при «не задано» действует системная рамка по умолчанию, а
+    /// значение <c>false</c> в старых файлах не должно внезапно включать собственную
+    /// шапку у всех после обновления.
+    /// </summary>
+    public bool SystemTitleBarConfigured { get; set; }
 
     /// <summary>
     /// Запоминать размер, позицию, состояние окна и монитор, на котором оно было
@@ -468,6 +726,14 @@ public class AppSettings
     /// false — все уведомления подавляются (Windows: balloon-tip трея, Linux: notify-send).
     /// </summary>
     public bool ShowSystemNotifications { get; set; } = true;
+
+    /// <summary>
+    /// Уведомления о длительных операциях (issue #131): галочка «Уведомлять»,
+    /// канал (системные уведомления/Telegram), отдельная группа Telegram,
+    /// порог простоя и мониторинг Предприятий/Конфигураторов. Читается
+    /// монитором запущенных баз на каждом опросе — применяется без перезапуска.
+    /// </summary>
+    public LongOperationNotificationsSettings LongOperationNotifications { get; set; } = new();
 
     /// <summary>
     /// Догоняющее выполнение пропущенных заданий по расписанию при старте (функция №7).
@@ -545,8 +811,25 @@ public class AppSettings
     /// <summary>Горячая клавиша «Командная палитра» (быстрый поиск баз и команд). По умолчанию Ctrl+K.</summary>
     public string HotkeyCommandPalette { get; set; } = "Ctrl+K";
 
+    /// <summary>
+    /// Глобальная горячая клавиша «показать главное окно» (issue #82): работает независимо
+    /// от фокуса — из трея, свёрнутого или находящегося на заднем плане окна. По умолчанию
+    /// Ctrl+Alt+W (как у Start Manager); пусто — глобальная клавиша не назначена.
+    /// Регистрируется платформенной реализацией <see cref="Workspace1C.Services.IGlobalHotkeyService"/>
+    /// (RegisterHotKey на Windows, X11-GrabKey на Linux).
+    /// </summary>
+    public string GlobalShowWindowHotkey { get; set; } = "Ctrl+Alt+W";
+
     /// <summary>Горячая клавиша «Смена пользователя» (issue #200). Пусто — не назначена.</summary>
     public string HotkeySwitchUser { get; set; } = "";
+
+    /// <summary>
+    /// Горячая клавиша «Собрать диагностику» (issue #99, v1.0.1.23): запуск сбора ZIP
+    /// диагностики из главного окна (тот же сбор, что пункт «Утилиты» → «Информация»).
+    /// По умолчанию ПУСТО — не назначена (решение 7OH: «можно не ставить ничего по
+    /// умолчанию»).
+    /// </summary>
+    public string HotkeyCollectDiagnostics { get; set; } = "";
 
     /// <summary>
     /// Поле сортировки списка баз: Name (по умолчанию), LastLaunchDate, SortOrder.
@@ -569,6 +852,14 @@ public class AppSettings
     public string LastSelectedGroupPath { get; set; } = string.Empty;
 
     /// <summary>
+    /// Секция списка, в которой пользователь выделил последнюю базу (issue #187):
+    /// <c>Pinned</c> — копия в узле «Закреплённые», <c>Home</c> — строка в физической
+    /// группе («Все базы», «Без группы»). Пусто — автоопределение: поведение прежних
+    /// версий (приоритет «Закреплённых») и обратная совместимость старых settings.json.
+    /// </summary>
+    public string LastSelectionScope { get; set; } = string.Empty;
+
+    /// <summary>
     /// Упорядоченный список идентификаторов избранных баз для горячих клавиш Alt+1…Alt+9.
     /// Индекс 0 → Alt+1, индекс 1 → Alt+2 и т.д. (максимум 9).
     /// </summary>
@@ -586,10 +877,21 @@ public class AppSettings
     /// </summary>
     public bool ShowSessionLaunchPanel { get; set; } = true;
 
-    /// <summary>Сохранённый режим клиента «текущей сессии» (Auto / Ordinary / Thick / Thin).</summary>
+    /// <summary>
+    /// УСТАРЕЛО (issue #156): сохранённый режим клиента «текущей сессии»
+    /// (Auto / Ordinary / Thick / Thin). Поле оставлено только для обратной
+    /// совместимости чтения старых <c>settings.json</c>: при загрузке значение
+    /// игнорируется (всегда «Авто»), при сохранении больше не записывается —
+    /// «Текущая сессия» разовая и не переживает перезапуск (S4).
+    /// </summary>
     public string SessionClientMode { get; set; } = "Auto";
 
-    /// <summary>Сохранённая разрядность «текущей сессии» (Auto / X86 / X64).</summary>
+    /// <summary>
+    /// УСТАРЕЛО (issue #156): сохранённая разрядность «текущей сессии»
+    /// (Auto / X86 / X64). Поле оставлено только для обратной совместимости
+    /// чтения старых <c>settings.json</c>: при загрузке игнорируется (всегда
+    /// «Авто»), при сохранении больше не записывается (S4).
+    /// </summary>
     public string SessionArchitecture { get; set; } = "Auto";
 
     /// <summary>
@@ -651,8 +953,80 @@ public class AppSettings
     /// </summary>
     public string ExportTimestampFormat { get; set; } = "yyyyMMdd_HHmmss";
 
-    /// <summary>Семейство шрифта интерфейса (например «Segoe UI»).</summary>
-    public string FontFamily { get; set; } = "Segoe UI";
+    /// <summary>
+    /// Шаблон имени файла массовой выгрузки в DT/CF «Для выделенных…» (issue #92):
+    /// токены {Имя} и {Дата}. По умолчанию — «{Имя}_{Дата}».
+    /// </summary>
+    // v100114 (issue #92): пример даты виден сразу — значение по умолчанию единое
+    // с шаблоном окна массовой выгрузки (BatchOperationsService.DefaultDumpTemplate).
+    public string BatchDumpTemplate { get; set; } = Workspace1C.Services.BatchOperationsService.DefaultDumpTemplate;
+
+    /// <summary>Каталог назначения массовой выгрузки в DT/CF (issue #92); пусто — не задан.</summary>
+    public string BatchDumpDirectory { get; set; } = string.Empty;
+
+    /// <summary>
+    /// Вид последней массовой выгрузки (issue #92): «DT» или «CF»;
+    /// пусто/«DT» — выгрузка в .dt.
+    /// </summary>
+    public string BatchDumpKind { get; set; } = "DT";
+
+    /// <summary>
+    /// Движок массовой выгрузки DT/CF (issue #92, v1.0.1.28): «Ibcmd» (по умолчанию)
+    /// или «Designer» (Конфигуратор — не требует пароля СУБД). Разбор —
+    /// <see cref="Workspace1C.Services.BatchOperationsService.ParseDumpEngine"/>.
+    /// </summary>
+    public string BatchDumpEngine { get; set; } = "Ibcmd";
+
+    /// <summary>
+    /// Опция «Перед операцией» массовых операций (issue #92, v1.0.1.21, пожелание
+    /// aepkugesi): завершать сеансы пользователей перед выгрузкой/загрузкой.
+    /// </summary>
+    public bool BatchOpsTerminateSessions { get; set; }
+
+    /// <summary>Опция «Перед операцией»: устанавливать блокировку начала сеансов
+    /// (после операции снимается автоматически). Код разрешения в настройках
+    /// НЕ сохраняется — секретоподобное значение, только в памяти сессии.</summary>
+    public bool BatchOpsDenyNewSessions { get; set; }
+
+    /// <summary>Опция «Перед операцией»: блокировать регламентные задания
+    /// (после операции снимается автоматически).</summary>
+    public bool BatchOpsDenyScheduledJobs { get; set; }
+
+    /// <summary>
+    /// Файл .cf последней массовой загрузки конфигурации через Конфигуратор
+    /// (issue #106); пусто — не задан.
+    /// </summary>
+    public string BatchLoadCfPath { get; set; } = string.Empty;
+
+    /// <summary>Опция «Выгрузить базу в .dt перед загрузкой» массовой загрузки cf
+    /// через Конфигуратор (issue #106). Каталог и шаблон .dt-файла — общие с
+    /// массовой выгрузкой (<see cref="BatchDumpDirectory"/>/<see cref="BatchDumpTemplate"/>).</summary>
+    public bool BatchLoadCfDumpDt { get; set; }
+
+    /// <summary>Источник обновления в массовом окне (issue #85, v1.0.1.43):
+    /// «CfFile» — файл поставки .cf (issue #106), «Repository» — хранилище
+    /// конфигурации базы. Разбор — <see cref="Workspace1C.Services.MassLoadCfSource"/>.</summary>
+    public string BatchLoadCfSource { get; set; } = "CfFile";
+
+    /// <summary>Опция «Запустить Предприятие монопольно (/M) после успешного
+    /// обновления» (issue #85, v1.0.1.43).</summary>
+    public bool BatchLoadCfMonopol { get; set; }
+
+    /// <summary>
+    /// Общий тип СУБД по умолчанию (issue #106, v1.0.1.73): «PostgreSQL», «MsSql»
+    /// или пусто — «не задан». Используется как fallback для профиля резервных копий
+    /// СУБД и других мест, где тип СУБД подставляется по умолчанию. Сохранённый профиль
+    /// базы и данные кластера rac приоритетнее. Разбор/запись — <see cref="Workspace1C.Services.DbmsDefaults"/>;
+    /// старые файлы без поля читаются как «не задан» (тип не подставляется).
+    /// </summary>
+    public string DefaultDbmsKind { get; set; } = string.Empty;
+
+    /// <summary>
+    /// Семейство шрифта интерфейса. По умолчанию — платформенный шрифт
+    /// (Windows: Segoe UI, Linux: Inter/Noto/DejaVu, macOS: SF Pro Text).
+    /// Пустое значение при загрузке заменяется платформенным, а не «Segoe UI».
+    /// </summary>
+    public string FontFamily { get; set; } = Workspace1C.Themes.ThemeManager.DefaultFontFamily;
 
     /// <summary>Размер шрифта интерфейса (в логических единицах WPF, по умолчанию 13).</summary>
     public double FontSize { get; set; } = 13;
@@ -698,6 +1072,13 @@ public class AppSettings
     /// (<see cref="Workspace1C.ViewModels.MainViewModel"/>.
     /// </summary>
     public Dictionary<string, FileSizeCacheEntry> FileSizeCache { get; set; } = new();
+
+    /// <summary>
+    /// Глубина истории размеров баз по дням (п.7 «История размеров баз и прогноз диска»,
+    /// 1.0.0.89): сколько дневных снимков <c>size_history.json</c> хранить. 0 или меньше —
+    /// значение по умолчанию (365 дней).
+    /// </summary>
+    public int SizeHistoryMaxDays { get; set; }
 
     /// <summary>
     /// Пользовательские типовые конфигурации 1С для проверки обновлений (функции №21/№22).
@@ -778,6 +1159,20 @@ public class AppSettings
     public string HotkeyServerConsole { get; set; } = "Ctrl+Alt+S";
 
     /// <summary>
+    /// Горячая клавиша открытия окна «Инспектор процессов 1С» (issue #134,
+    /// доработка ArtyoZ, по умолчанию Ctrl+Alt+I). Настраивается в
+    /// «Настройки → Клавиши».
+    /// </summary>
+    public string HotkeyProcessInspector { get; set; } = "Ctrl+Alt+I";
+
+    /// <summary>
+    /// Выбранная версия платформы для внешней консоли администрирования серверов
+    /// (issue #135), формат варианта «8.3.27.1688 (64)». Пусто — новейшая установленная
+    /// версия, в каталоге bin которой есть оснастка 1CV8Servers.msc.
+    /// </summary>
+    public string ServerConsolePlatformVersion { get; set; } = "";
+
+    /// <summary>
     /// Горячая клавиша «Управление службами» (issue #11, по умолчанию Ctrl+Shift+S).
     /// Настраивается в «Настройки → Клавиши».
     /// </summary>
@@ -851,6 +1246,14 @@ public class AppSettings
     public bool AutoStartEnabled { get; set; }
 
     /// <summary>
+    /// «Сворачивать после запуска» (issue #198): при старте приложения главное окно
+    /// не показывается на переднем плане, а уводится в системный трей (или сворачивается
+    /// в панель задач, если трей недоступен). Удобно вместе с <see cref="AutoStartEnabled"/>.
+    /// По умолчанию выключено; старые файлы настроек без поля читаются как <c>false</c>.
+    /// </summary>
+    public bool MinimizeOnStartup { get; set; }
+
+    /// <summary>
     /// Горячая клавиша сохранения копии экрана (функция №30 StartManager).
     /// По умолчанию <c>Ctrl+F12</c>. Пусто — не назначена.
     /// </summary>
@@ -876,6 +1279,42 @@ public class AppSettings
     /// обязательное обновление для установленной релизной версии.
     /// </summary>
     public bool PlatformIncludeTestVersions { get; set; }
+
+    /// <summary>
+    /// Окно «Скачивание версии платформы 1С»: фильтровать список файлов по разрядности
+    /// x64/x86 (issue #167). По умолчанию выключено — с 1.0.1.127 показываются файлы
+    /// обеих разрядностей, а разделы уже фильтруются по разрядности. Значение
+    /// запоминается между сессиями.
+    /// </summary>
+    public bool PlatformDownloadFilterByArchitecture { get; set; }
+
+    /// <summary>
+    /// Окно «Скачивание версии платформы 1С»: последняя выбранная разрядность
+    /// (<c>true</c> — x64, <c>false</c> — x86; issue #167, 1.0.1.128). <c>null</c> —
+    /// значение ещё не задавалось, используется разрядность текущей ОС. Значение
+    /// запоминается между сессиями (в 1.0.1.127 сохранялась только галочка).
+    /// </summary>
+    public bool? PlatformDownloadIs64Bit { get; set; }
+
+    /// <summary>
+    /// Окно «Скачивание версии платформы 1С»: фильтровать список файлов по выбранному
+    /// разделу страницы загрузок (issue #167). По умолчанию включено; запоминается
+    /// между сессиями.
+    /// </summary>
+    public bool PlatformDownloadFilterBySection { get; set; } = true;
+
+    /// <summary>
+    /// Последний выбранный раздел страницы загрузок в окне «Скачивание версии платформы»
+    /// (issue #167). Пусто — раздел не выбран (или на странице нет разделов).
+    /// </summary>
+    public string PlatformDownloadSelectedSection { get; set; } = "";
+
+    /// <summary>
+    /// Последний выбранный тип дистрибутива в окне «Скачивание версии платформы»
+    /// (issue #167): каноническое имя <c>PlatformDownloadType</c> («Auto», «Client», …).
+    /// Пусто/неизвестное — «Auto».
+    /// </summary>
+    public string PlatformDownloadType { get; set; } = "Auto";
 
     /// <summary>Дополнительные каталоги, сканируемые «Списком выгрузок» наряду с каталогами сценариев.</summary>
     public List<string> BackupTargetDirectories { get; set; } = new();
@@ -923,6 +1362,84 @@ public class AppSettings
     }
 
     /// <summary>
+    /// Приводит выбор режима списка к актуальному виду (миграция старых настроек, issue #52):
+    /// если <see cref="ListMode"/> пуст — выводит его из устаревших флагов
+    /// <see cref="ShowRunningOnly"/>/<see cref="ShowFavoritesOnly"/> (приоритет «Запущенные»,
+    /// затем «Избранное», иначе «Все базы»). Неизвестные значения заменяются на «Все базы».
+    /// Возвращает итоговую каноническую строку режима.
+    /// </summary>
+    public string NormalizeListMode()
+    {
+        if (string.IsNullOrWhiteSpace(ListMode))
+        {
+            ListMode = ShowRunningOnly
+                ? ListViewModes.Running
+                : ShowFavoritesOnly ? ListViewModes.Favorites : ListViewModes.All;
+        }
+        else
+        {
+            ListMode = ListViewModes.Normalize(ListMode);
+        }
+        return ListMode;
+    }
+
+    /// <summary>
+    /// Возвращает текущий режим обновления (issue #116) из <see cref="UpdateMode"/>;
+    /// пустое/неизвестное значение трактуется как режим по умолчанию
+    /// (<see cref="AppUpdateModeHelper.Default"/>).
+    /// </summary>
+    public AppUpdateMode GetUpdateMode() => AppUpdateModeHelper.Parse(UpdateMode);
+
+    /// <summary>
+    /// Устанавливает режим обновления (issue #116) и синхронизирует устаревшие флаги
+    /// <see cref="CheckForUpdatesOnStartup"/>/<see cref="AutoUpdateEnabled"/> через
+    /// <see cref="ApplyLegacyUpdateFlags"/>, чтобы старые версии приложения и старый
+    /// код чтения настроек продолжали корректно работать.
+    /// </summary>
+    public void SetUpdateMode(AppUpdateMode mode)
+    {
+        UpdateMode = AppUpdateModeHelper.ToStringValue(mode);
+        ApplyLegacyUpdateFlags();
+    }
+
+    /// <summary>
+    /// Обратная синхронизация устаревших флагов из режима (issue #116):
+    /// <c>AutoUpdateEnabled</c> = только «обновлять при запуске»;
+    /// <c>CheckForUpdatesOnStartup</c> = всё, кроме «проверять вручную».
+    /// </summary>
+    public void ApplyLegacyUpdateFlags()
+    {
+        var (check, auto) = AppUpdateModeHelper.ToLegacyFlags(GetUpdateMode());
+        CheckForUpdatesOnStartup = check;
+        AutoUpdateEnabled = auto;
+    }
+
+    /// <summary>
+    /// Нормализует режим обновления после загрузки файла настроек (issue #116):
+    /// пустое значение мигрирует из устаревших флагов
+    /// <see cref="CheckForUpdatesOnStartup"/>/<see cref="AutoUpdateEnabled"/>
+    /// (у выключивших автообновление режим НЕ становится «обновлять при запуске»),
+    /// затем устаревшие флаги синхронизируются обратно с итоговым режимом.
+    /// Возвращает итоговый режим.
+    /// </summary>
+    public AppUpdateMode NormalizeUpdateMode()
+    {
+        if (string.IsNullOrWhiteSpace(UpdateMode))
+        {
+            // Миграция: старый файл настроек без поля UpdateMode.
+            UpdateMode = AppUpdateModeHelper.ToStringValue(
+                AppUpdateModeHelper.MigrateFromLegacyFlags(CheckForUpdatesOnStartup, AutoUpdateEnabled));
+        }
+        else
+        {
+            // Приводим к канонической строке (устойчивость к опечаткам в JSON).
+            UpdateMode = AppUpdateModeHelper.ToStringValue(AppUpdateModeHelper.Parse(UpdateMode));
+        }
+        ApplyLegacyUpdateFlags();
+        return GetUpdateMode();
+    }
+
+    /// <summary>
     /// Приводит настройки, загруженные из файла, к безопасному состоянию (issue #64).
     /// В легаси-файлах, созданных более ранними версиями приложения, поля-коллекции
     /// могли отсутствовать либо явно содержать <c>null</c>. Десериализация в таком случае
@@ -942,12 +1459,39 @@ public class AppSettings
         ColumnOrder ??= new List<string>();
         FavoriteHotkeyIds ??= new List<string>();
         TemplateCatalogPaths ??= new List<string>();
+        // issue #134: скрытые колонки «Инспектора процессов 1С» — легаси-файл без
+        // поля получает пустой список (все колонки видимы).
+        ProcessInspectorHiddenColumns ??= new List<string>();
         ElementFonts ??= new Dictionary<string, ElementFontSettings>();
         FileSizeCache ??= new Dictionary<string, FileSizeCacheEntry>();
+        // Глубина истории размеров (п.7, 1.0.0.89): 0/отрицательное — 365 дней по умолчанию,
+        // верхняя граница — защита от опечаток (10 лет).
+        if (SizeHistoryMaxDays <= 0 || SizeHistoryMaxDays > 3650)
+            SizeHistoryMaxDays = 365;
         CustomConfigTypes ??= new List<OneCConfigType>();
         UpdateCheckCache ??= new Dictionary<string, ConfigUpdateCheckResult>();
         BackupTargetDirectories ??= new List<string>();
         LaunchConfigDefaults ??= new LaunchConfigDefaults();
+        // issue #131: секция уведомлений о длительных операциях — легаси-файл
+        // без поля инициализируется значениями по умолчанию, строковые поля
+        // приводятся к каноническому виду.
+        LongOperationNotifications ??= new LongOperationNotificationsSettings();
+        LongOperationNotifications.Normalize();
+        // issue #91: режим отображения группы «Мои программы» — старые профили
+        // без поля получают «Списком», неизвестные значения нормализуются.
+        CustomProgramsViewMode = CustomProgramsViewModes.Normalize(CustomProgramsViewMode);
+        // issue #75: ширины колонок вкладок окна «Серверы 1С» — легаси-файл без поля
+        // инициализируется пустым словарём (обращение по ключу вкладки безопасно).
+        ServerMonitorColumnWidths ??= new Dictionary<string, double[]>();
+
+        // Шрифт интерфейса (аудит UI P2a): пустое/пробельное значение — это
+        // «не задано», а не сигнал сбросить пользовательский выбор. Подставляем
+        // платформенный шрифт по умолчанию, сохранённый выбор не трогаем.
+        FontFamily = string.IsNullOrWhiteSpace(FontFamily)
+            ? Workspace1C.Themes.ThemeManager.DefaultFontFamily
+            : FontFamily;
+        foreach (var elementFont in ElementFonts.Values)
+            elementFont.NormalizeForLoad();
 
         // Нормализуем строковые поля, чтобы избежать null-значений у потребителей.
         NoGroupIcon ??= string.Empty;
@@ -955,13 +1499,134 @@ public class AppSettings
         UpdatesLogin ??= string.Empty;
         UpdatesPassword ??= string.Empty;
         ItsAccountId ??= string.Empty;
+        SkippedUpdateVersion ??= string.Empty;
         PlatformDownloadDirectory ??= string.Empty;
+        // issue #167 (1.0.1.127): последний выбор в окне «Скачивание версии платформы».
+        PlatformDownloadSelectedSection ??= string.Empty;
+        if (string.IsNullOrWhiteSpace(PlatformDownloadType))
+            PlatformDownloadType = "Auto";
         UpdateChainFolder ??= string.Empty;
         UpdateDistributionFolder ??= string.Empty;
         AfterLaunchAction = string.IsNullOrWhiteSpace(AfterLaunchAction) ? "None" : AfterLaunchAction;
         FunctionalMode = string.IsNullOrWhiteSpace(FunctionalMode)
             ? Models.FunctionalModes.Default
             : FunctionalMode;
+        // Единый режим списка (issue #52): старые файлы с флагами ShowFavoritesOnly/
+        // ShowRunningOnly мигрируются в ListMode, чтобы обе платформы читали один источник.
+        NormalizeListMode();
+
+        // issue #116: режим обновления — миграция из устаревших флагов
+        // CheckForUpdatesOnStartup/AutoUpdateEnabled при отсутствии поля.
+        NormalizeUpdateMode();
+
+        // issue #116 п.2 (v1.0.1.49): периодичность фоновой проверки обновлений —
+        // некорректное значение (не из списка интервалов) сбрасывается в 0.
+        UpdateCheckIntervalMinutes = NormalizeUpdateInterval(UpdateCheckIntervalMinutes);
+
+        // issue #145: доли цвета строки-папки — старые файлы без полей получают
+        // значения по умолчанию (30/45), некорректные значения клампятся в 0–100.
+        GroupColorTintPercent = NormalizeGroupColorTintPercent(GroupColorTintPercent);
+        GroupColorHoverTintPercent = NormalizeGroupColorTintPercent(GroupColorHoverTintPercent);
     }
 
+    /// <summary>
+    /// Нормализует долю цвета группы (issue #145) к диапазону 0–100 процентов.
+    /// Используется при загрузке настроек, при сохранении и в UI настроек,
+    /// чтобы любое значение (отрицательное, больше 100) не ломало расчёт фона.
+    /// </summary>
+    public static int NormalizeGroupColorTintPercent(int percent)
+        => Math.Clamp(percent, 0, 100);
+
+    /// <summary>Допустимые интервалы фоновой проверки обновлений в минутах
+    /// (issue #116 п.2, v1.0.1.49): только при запуске (0), час, 6 часов, сутки.
+    /// Устаревший список (issue #116 v1.0.1.54): интервал теперь произвольный
+    /// «значение + единица» (см. <see cref="DecomposeUpdateInterval"/> /
+    /// <see cref="ComposeUpdateInterval"/>); массив оставлен для совместимости
+    /// со старыми файлами настроек и откатом на прежнюю версию.</summary>
+    public static readonly int[] UpdateCheckIntervals = { 0, 60, 360, 1440 };
+
+    /// <summary>Верхний предел интервала проверки обновлений в минутах
+    /// (issue #116, v1.0.1.54): 30 суток. Большие значения клампятся.</summary>
+    public const int MaxUpdateCheckIntervalMinutes = 30 * 24 * 60;
+
+    /// <summary>
+    /// Приводит интервал проверки обновлений (в минутах) к допустимому значению:
+    /// отрицательные → 0 (только при запуске), значения выше
+    /// <see cref="MaxUpdateCheckIntervalMinutes"/> клампятся к пределу,
+    /// остальные проходят как есть. Раньше (v1.0.1.49–v1.0.1.53) допустимы были
+    /// только значения из <see cref="UpdateCheckIntervals"/> — старые настройки
+    /// (0/60/360/1440) остаются валидными, миграция значений не требуется.
+    /// </summary>
+    public static int NormalizeUpdateInterval(int minutes) =>
+        minutes <= 0 ? 0
+            : minutes > MaxUpdateCheckIntervalMinutes ? MaxUpdateCheckIntervalMinutes
+            : minutes;
+
+    /// <summary>
+    /// Раскладывает интервал проверки обновлений (в минутах) на «значение + единица»
+    /// для поля «Интервал» с выбором периодичности (issue #116, v1.0.1.54, как
+    /// в планировщике заданий): кратные суткам → Дни, кратные часам → Часы,
+    /// остальные → Минуты; 0 → «0 Минуты» (проверка только при запуске и вручную).
+    /// Обратная операция — <see cref="ComposeUpdateInterval"/>.
+    /// </summary>
+    public static void DecomposeUpdateInterval(int minutes, out int value, out UpdateCheckIntervalUnit unit)
+    {
+        if (minutes <= 0)
+        {
+            value = 0;
+            unit = UpdateCheckIntervalUnit.Minutes;
+            return;
+        }
+        if (minutes % (24 * 60) == 0)
+        {
+            value = minutes / (24 * 60);
+            unit = UpdateCheckIntervalUnit.Days;
+        }
+        else if (minutes % 60 == 0)
+        {
+            value = minutes / 60;
+            unit = UpdateCheckIntervalUnit.Hours;
+        }
+        else
+        {
+            value = minutes;
+            unit = UpdateCheckIntervalUnit.Minutes;
+        }
+    }
+
+    /// <summary>
+    /// Собирает интервал проверки обновлений (в минутах) из «значения + единицы»
+    /// поля «Интервал» (issue #116, v1.0.1.54). Значение ≤ 0 → 0 (только при
+    /// запуске); результат клампится к <see cref="MaxUpdateCheckIntervalMinutes"/>.
+    /// </summary>
+    public static int ComposeUpdateInterval(int value, UpdateCheckIntervalUnit unit)
+    {
+        if (value <= 0)
+            return 0;
+        var minutes = unit switch
+        {
+            UpdateCheckIntervalUnit.Hours => value * 60,
+            UpdateCheckIntervalUnit.Days => value * 24 * 60,
+            _ => value
+        };
+        return Math.Min(minutes, MaxUpdateCheckIntervalMinutes);
+    }
+
+}
+
+/// <summary>
+/// Единица измерения периода проверки обновлений (issue #116, v1.0.1.54):
+/// поле «Интервал» + выбор периодичности — как в планировщике заданий
+/// (<see cref="ScheduledTaskRepeatUnit"/>, упрощено до минут/часов/дней).
+/// </summary>
+public enum UpdateCheckIntervalUnit
+{
+    /// <summary>Минуты.</summary>
+    Minutes,
+
+    /// <summary>Часы.</summary>
+    Hours,
+
+    /// <summary>Дни.</summary>
+    Days
 }

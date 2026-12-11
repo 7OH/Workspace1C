@@ -10,16 +10,25 @@
 <ResourceDictionary xmlns="https://github.com/avaloniaui"
                     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
     <ResourceDictionary.ThemeDictionaries>
-        <!-- Светлая: вторичная кнопка это заливка янтарного семейства без контура. -->
+        <!-- Светлая: вторичная кнопка — фон карточки, контур и текст темы (единый
+             контракт с тёмной и с WPF, issue #26). -->
         <ResourceDictionary x:Key="Light">
-            <SolidColorBrush x:Key="SecondaryButtonSurfaceBrush" Color="{DynamicResource SecondaryButtonBackgroundColor}"/>
-            <SolidColorBrush x:Key="SecondaryButtonTextBrush" Color="{DynamicResource ButtonTextColor}"/>
-            <SolidColorBrush x:Key="SecondaryButtonOutlineBrush" Color="{DynamicResource SecondaryButtonBackgroundColor}"/>
-            <SolidColorBrush x:Key="SecondaryButtonHoverSurfaceBrush" Color="{DynamicResource SecondaryButtonHoverColor}"/>
-            <SolidColorBrush x:Key="SecondaryButtonHoverOutlineBrush" Color="{DynamicResource SecondaryButtonHoverColor}"/>
-            <SolidColorBrush x:Key="SecondaryButtonPressedSurfaceBrush" Color="{DynamicResource SecondaryButtonPressedColor}"/>
-            <Thickness x:Key="SecondaryButtonOutlineThickness">0</Thickness>
+            <SolidColorBrush x:Key="SecondaryButtonSurfaceBrush" Color="{DynamicResource CardBackgroundColor}"/>
+            <SolidColorBrush x:Key="SecondaryButtonTextBrush" Color="{DynamicResource TextPrimaryColor}"/>
+            <SolidColorBrush x:Key="SecondaryButtonOutlineBrush" Color="{DynamicResource BorderColor}"/>
+            <SolidColorBrush x:Key="SecondaryButtonHoverSurfaceBrush" Color="{DynamicResource ItemHoverColor}"/>
+            <SolidColorBrush x:Key="SecondaryButtonHoverOutlineBrush" Color="{DynamicResource AccentColor}"/>
+            <SolidColorBrush x:Key="SecondaryButtonPressedSurfaceBrush" Color="{DynamicResource SidebarHoverColor}"/>
+            <Thickness x:Key="SecondaryButtonOutlineThickness">1</Thickness>
             <SolidColorBrush x:Key="SettingsToggleTrackBrush">#CBD5E1</SolidColorBrush>
+            <!-- Ползунок выключенного тумблера: контрастен светлой дорожке.
+                 Во включённом состоянии перекрывается TextOnAccentBrush. -->
+            <SolidColorBrush x:Key="SettingsToggleThumbBrush" Color="{DynamicResource TextPrimaryColor}"/>
+            <!-- Действия верхней панели: нейтральный цвет темы. Панель команд лежит
+                 на CardBackgroundBrush, поэтому TextOnAccentBrush здесь не подходит
+                 (в тёмной теме он чёрный и сливается с карточкой). Семантические
+                 кисти остаются только у статусов. -->
+            <SolidColorBrush x:Key="TopBarActionBrush" Color="{DynamicResource TextPrimaryColor}"/>
             <SolidColorBrush x:Key="IconButtonHoverBrush">#F1F5F9</SolidColorBrush>
             <SolidColorBrush x:Key="StatusBarIconPressedBrush">#0F172A</SolidColorBrush>
             <x:Double x:Key="StatusBarIconPressedOpacity">1</x:Double>
@@ -34,6 +43,10 @@
             <SolidColorBrush x:Key="SecondaryButtonPressedSurfaceBrush" Color="{DynamicResource SidebarHoverColor}"/>
             <Thickness x:Key="SecondaryButtonOutlineThickness">1</Thickness>
             <SolidColorBrush x:Key="SettingsToggleTrackBrush">#475569</SolidColorBrush>
+            <!-- Ползунок выключенного тумблера: светлый на тёмной дорожке.
+                 Во включённом состоянии перекрывается TextOnAccentBrush. -->
+            <SolidColorBrush x:Key="SettingsToggleThumbBrush" Color="{DynamicResource TextPrimaryColor}"/>
+            <SolidColorBrush x:Key="TopBarActionBrush" Color="{DynamicResource TextPrimaryColor}"/>
             <SolidColorBrush x:Key="IconButtonHoverBrush" Color="{DynamicResource ItemHoverColor}"/>
             <SolidColorBrush x:Key="StatusBarIconPressedBrush" Color="{DynamicResource SidebarHoverColor}"/>
             <x:Double x:Key="StatusBarIconPressedOpacity">0.85</x:Double>
@@ -58,12 +71,15 @@
     <SolidColorBrush x:Key="ComboBoxDropDownGlyphForegroundDisabled" Color="{DynamicResource TextSecondaryColor}"/>
     <Thickness x:Key="ComboBoxDropdownBorderPadding">4</Thickness>
 
-    <!-- ===================== Основная кнопка ===================== -->
+    <!-- ===================== Основная кнопка =====================
+         Контракт акцентной кнопки (issue #26): заливка акцентом темы, текст —
+         TextOnAccentBrush (пересчитывается ThemeManager по WCAG ≥ 4.5:1 для любого
+         пользовательского акцента). Жёсткие Foreground="White" в коде запрещены. -->
     <ControlTheme x:Key="ModernButton" TargetType="Button">
         <Setter Property="Background" Value="{DynamicResource AccentBrush}"/>
-        <Setter Property="Foreground" Value="{DynamicResource ButtonTextBrush}"/>
+        <Setter Property="Foreground" Value="{DynamicResource TextOnAccentBrush}"/>
         <Setter Property="BorderThickness" Value="0"/>
-        <Setter Property="Padding" Value="14,9"/>
+        <Setter Property="Padding" Value="14,8"/>
         <Setter Property="FontSize" Value="13"/>
         <Setter Property="MinHeight" Value="36"/>
         <Setter Property="Cursor" Value="Hand"/>
@@ -71,17 +87,26 @@
         <Setter Property="VerticalContentAlignment" Value="Center"/>
         <Setter Property="Template">
             <ControlTemplate TargetType="Button">
-                <Border Name="PART_Surface"
-                        Background="{TemplateBinding Background}"
-                        CornerRadius="6"
-                        Padding="{TemplateBinding Padding}">
-                    <ContentPresenter Name="PART_ContentPresenter"
-                                      Content="{TemplateBinding Content}"
-                                      ContentTemplate="{TemplateBinding ContentTemplate}"
-                                      Foreground="{TemplateBinding Foreground}"
-                                      HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
-                                      VerticalAlignment="Center"/>
-                </Border>
+                <Panel>
+                    <Border Name="PART_Surface"
+                            Background="{TemplateBinding Background}"
+                            CornerRadius="8"
+                            Padding="{TemplateBinding Padding}">
+                        <ContentPresenter Name="PART_ContentPresenter"
+                                          Content="{TemplateBinding Content}"
+                                          ContentTemplate="{TemplateBinding ContentTemplate}"
+                                          Foreground="{TemplateBinding Foreground}"
+                                          HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                          VerticalAlignment="Center"/>
+                    </Border>
+                    <!-- Аудит UI P0-4: видимый focus-ring 2 px акцентом. -->
+                    <Border Name="PART_FocusRing"
+                            BorderBrush="{DynamicResource AccentBrush}"
+                            BorderThickness="2"
+                            CornerRadius="8"
+                            IsHitTestVisible="False"
+                            IsVisible="False"/>
+                </Panel>
             </ControlTemplate>
         </Setter>
 
@@ -90,6 +115,9 @@
         </Style>
         <Style Selector="^:pressed /template/ Border#PART_Surface">
             <Setter Property="Background" Value="{DynamicResource AccentPressedBrush}"/>
+        </Style>
+        <Style Selector="^:focus-visible /template/ Border#PART_FocusRing">
+            <Setter Property="IsVisible" Value="True"/>
         </Style>
         <Style Selector="^:disabled /template/ Border#PART_Surface">
             <Setter Property="Opacity" Value="0.5"/>
@@ -104,28 +132,41 @@
         <Setter Property="BorderThickness" Value="{DynamicResource SecondaryButtonOutlineThickness}"/>
         <Setter Property="Template">
             <ControlTemplate TargetType="Button">
-                <Border Name="PART_Surface"
-                        Background="{TemplateBinding Background}"
-                        BorderBrush="{TemplateBinding BorderBrush}"
-                        BorderThickness="{TemplateBinding BorderThickness}"
-                        CornerRadius="6"
-                        Padding="{TemplateBinding Padding}">
-                    <ContentPresenter Name="PART_ContentPresenter"
-                                      Content="{TemplateBinding Content}"
-                                      ContentTemplate="{TemplateBinding ContentTemplate}"
-                                      Foreground="{TemplateBinding Foreground}"
-                                      HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
-                                      VerticalAlignment="Center"/>
-                </Border>
+                <Panel>
+                    <Border Name="PART_Surface"
+                            Background="{TemplateBinding Background}"
+                            BorderBrush="{TemplateBinding BorderBrush}"
+                            BorderThickness="{TemplateBinding BorderThickness}"
+                            CornerRadius="8"
+                            Padding="{TemplateBinding Padding}">
+                        <ContentPresenter Name="PART_ContentPresenter"
+                                          Content="{TemplateBinding Content}"
+                                          ContentTemplate="{TemplateBinding ContentTemplate}"
+                                          Foreground="{TemplateBinding Foreground}"
+                                          HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                          VerticalAlignment="Center"/>
+                    </Border>
+                    <!-- Аудит UI P0-4: видимый focus-ring 2 px акцентом. -->
+                    <Border Name="PART_FocusRing"
+                            BorderBrush="{DynamicResource AccentBrush}"
+                            BorderThickness="2"
+                            CornerRadius="8"
+                            IsHitTestVisible="False"
+                            IsVisible="False"/>
+                </Panel>
             </ControlTemplate>
         </Setter>
 
+        <!-- Hover вторичной кнопки — только рамка, без заливки (issue #107):
+             унификация с WPF-стилем SecondaryButton в обеих темах. -->
         <Style Selector="^:pointerover /template/ Border#PART_Surface">
-            <Setter Property="Background" Value="{DynamicResource SecondaryButtonHoverSurfaceBrush}"/>
             <Setter Property="BorderBrush" Value="{DynamicResource SecondaryButtonHoverOutlineBrush}"/>
         </Style>
         <Style Selector="^:pressed /template/ Border#PART_Surface">
             <Setter Property="Background" Value="{DynamicResource SecondaryButtonPressedSurfaceBrush}"/>
+        </Style>
+        <Style Selector="^:focus-visible /template/ Border#PART_FocusRing">
+            <Setter Property="IsVisible" Value="True"/>
         </Style>
         <!-- Гашение задано и здесь, хотя оно есть у основной кнопки: вторичная
              переопределяет шаблон целиком, и вложенный стиль основной ссылается
@@ -134,99 +175,54 @@
             <Setter Property="Opacity" Value="0.5"/>
         </Style>
     </ControlTheme>
+
+    <!-- ===================== Основная кнопка: канонический ключ (аудит UI P2-2) =====================
+         Симметрично WPF: PrimaryButton = ModernButton + полужирный текст + padding 14,8. -->
+    <ControlTheme x:Key="PrimaryButton" TargetType="Button" BasedOn="{StaticResource ModernButton}">
+        <Setter Property="FontWeight" Value="SemiBold"/>
+        <Setter Property="Padding" Value="14,8"/>
+    </ControlTheme>
+
     <!-- ===================== Кнопки нижней панели диалогов =====================
-         В разметке WPF эти две кнопки заданы не именованным стилем, а встроенным
-         шаблоном, и повторены так в десяти окнах: AddEditWindow.xaml:152,
-         CacheCleanWindow.xaml:206, ConnectionSettingsWindow.xaml:1026,
-         ConnectionStringInputWindow.xaml:71, CreateInfobaseWindow.xaml:185,
-         GroupEditWindow.xaml:294, LaunchParametersWindow.xaml:78,
-         LinkInputWindow.xaml:51, PlatformVersionPickerWindow.xaml:258,
-         SettingsWindow.xaml:1527. Здесь это две темы контролов, чтобы девять
-         повторений не разъезжались. Цвета в разметке заданы числом и от темы
-         не зависят, поэтому и тут они числом.
-         Гашение при недоступности автор задал только там, где кнопка бывает
-         недоступна (ConnectionStringInputWindow.xaml:86); в остальных окнах
-         состояние недостижимо, поэтому расхождения не видно. -->
-    <ControlTheme x:Key="DialogConfirmButton" TargetType="Button">
-        <Setter Property="Background" Value="#16A34A"/>
-        <Setter Property="Foreground" Value="White"/>
-        <Setter Property="BorderThickness" Value="0"/>
+         Единый контракт (issue #26): подтверждение — акцентная ModernButton
+         (заливка акцентом темы, текст TextOnAccentBrush), отмена — вторичная
+         SecondaryButton (карточка + контур + текст темы). Раньше здесь были
+         жёсткие зелёная (#16A34A) и красная (#EF4444) кнопки, отличавшие вид
+         диалогов от остальных окон; имена тем контролов сохранены, чтобы десятки
+         ссылок из кода не менялись.
+
+         Аудит UI P1c: недоступность кнопки диалога обозначается ОДНИМ способом —
+         приглушением (opacity 0.5), как у остальных недоступных контролов. Класс
+         dimmed оставлен явным для читаемости разметки/кода, серый класс greyed
+         удалён: он дублировал семантику и давал другую геометрию состояния. -->
+    <ControlTheme x:Key="DialogConfirmButton" TargetType="Button" BasedOn="{StaticResource ModernButton}">
         <Setter Property="Padding" Value="12,8"/>
-        <Setter Property="FontSize" Value="13"/>
         <Setter Property="FontWeight" Value="SemiBold"/>
         <Setter Property="Height" Value="36"/>
-        <Setter Property="Cursor" Value="Hand"/>
-        <Setter Property="HorizontalContentAlignment" Value="Center"/>
-        <Setter Property="VerticalContentAlignment" Value="Center"/>
-        <Setter Property="Template">
-            <ControlTemplate TargetType="Button">
-                <Border Name="PART_Surface"
-                        Background="{TemplateBinding Background}"
-                        CornerRadius="8"
-                        Padding="{TemplateBinding Padding}">
-                    <ContentPresenter Name="PART_ContentPresenter"
-                                      Content="{TemplateBinding Content}"
-                                      ContentTemplate="{TemplateBinding ContentTemplate}"
-                                      Foreground="{TemplateBinding Foreground}"
-                                      HorizontalAlignment="Center"
-                                      VerticalAlignment="Center"/>
-                </Border>
-            </ControlTemplate>
-        </Setter>
-
-        <Style Selector="^:pointerover /template/ Border#PART_Surface">
-            <Setter Property="Background" Value="#15803D"/>
-        </Style>
-        <Style Selector="^:pressed /template/ Border#PART_Surface">
-            <Setter Property="Background" Value="#166534"/>
-        </Style>
-        <!-- Недоступное состояние автор задал по-разному и только там, где оно
-             достижимо: серой заливкой (ConnectionStringInputWindow.xaml:86,
-             LinkInputWindow.xaml:66) и полупрозрачностью
-             (PlatformVersionPickerWindow.xaml:272 и CacheCleanWindow.xaml:220
-             дают 0.45, ConnectionSettingsWindow.xaml:1040 даёт 0.5; здесь у всех
-             0.45, разница в полшага не различима). Поэтому не в общем виде темы,
-             а двумя классами, и окно выбирает нужный. -->
-        <Style Selector="^.greyed:disabled /template/ Border#PART_Surface">
-            <Setter Property="Background" Value="#9CA3AF"/>
-        </Style>
         <Style Selector="^.dimmed:disabled /template/ Border#PART_Surface">
-            <Setter Property="Opacity" Value="0.45"/>
+            <Setter Property="Opacity" Value="0.5"/>
         </Style>
     </ControlTheme>
 
-    <ControlTheme x:Key="DialogCancelButton" TargetType="Button">
-        <Setter Property="Background" Value="Transparent"/>
-        <Setter Property="Foreground" Value="#EF4444"/>
-        <Setter Property="BorderBrush" Value="#EF4444"/>
-        <Setter Property="BorderThickness" Value="1.5"/>
+    <ControlTheme x:Key="DialogCancelButton" TargetType="Button" BasedOn="{StaticResource SecondaryButton}">
         <Setter Property="Padding" Value="12,8"/>
-        <Setter Property="FontSize" Value="13"/>
         <Setter Property="FontWeight" Value="SemiBold"/>
         <Setter Property="Height" Value="36"/>
-        <Setter Property="Cursor" Value="Hand"/>
-        <Setter Property="HorizontalContentAlignment" Value="Center"/>
-        <Setter Property="VerticalContentAlignment" Value="Center"/>
-        <Setter Property="Template">
-            <ControlTemplate TargetType="Button">
-                <Border Name="PART_Surface"
-                        Background="{TemplateBinding Background}"
-                        BorderBrush="{TemplateBinding BorderBrush}"
-                        BorderThickness="{TemplateBinding BorderThickness}"
-                        CornerRadius="8"
-                        Padding="{TemplateBinding Padding}">
-                    <ContentPresenter Name="PART_ContentPresenter"
-                                      Content="{TemplateBinding Content}"
-                                      ContentTemplate="{TemplateBinding ContentTemplate}"
-                                      Foreground="{TemplateBinding Foreground}"
-                                      HorizontalAlignment="Center"
-                                      VerticalAlignment="Center"/>
-                </Border>
-            </ControlTemplate>
-        </Setter>
+    </ControlTheme>
 
+    <!-- ===================== Стиль опасной кнопки =====================
+         Единая «красная» кнопка (issue #26): удаление, остановка и другие
+         необратимые действия. Заливка DangerBrush и белый текст (контраст по
+         WCAG ≥ 4.5 для #DC2626), hover и pressed затемняют заливку — одинаково
+         с WPF-стилем DangerButton. -->
+    <ControlTheme x:Key="DangerButton" TargetType="Button" BasedOn="{StaticResource ModernButton}">
+        <Setter Property="Background" Value="{DynamicResource DangerBrush}"/>
+        <Setter Property="Foreground" Value="{DynamicResource DangerTextBrush}"/>
         <Style Selector="^:pointerover /template/ Border#PART_Surface">
-            <Setter Property="Background" Value="#FEF2F2"/>
+            <Setter Property="Background" Value="{DynamicResource DangerHoverBrush}"/>
+        </Style>
+        <Style Selector="^:pressed /template/ Border#PART_Surface">
+            <Setter Property="Background" Value="{DynamicResource DangerPressedBrush}"/>
         </Style>
     </ControlTheme>
 
@@ -276,7 +272,7 @@
                 <Border Name="PART_Surface"
                         Background="Transparent"
                         BorderBrush="Transparent"
-                        BorderThickness="0,0,3,0"
+                        BorderThickness="3,0,0,0"
                         CornerRadius="8"
                         Padding="{TemplateBinding Padding}">
                     <ContentPresenter Name="PART_ContentPresenter"
@@ -293,11 +289,15 @@
             <Setter Property="Background" Value="{DynamicResource ItemHoverBrush}"/>
         </Style>
         <Style Selector="^:selected /template/ Border#PART_Surface">
-            <Setter Property="Background" Value="{DynamicResource TreeSelectedBrush}"/>
+            <!-- Аудит UI P1-1: фон выбранной вкладки — акцент темы (14 % акцента
+                 к фону содержимого) и полоса 3 px слева; фиксированного янтаря нет. -->
+            <Setter Property="Background" Value="{DynamicResource NavSelectedBrush}"/>
             <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
         </Style>
+        <!-- Текст выбранной вкладки контрастен её фону NavSelectedBrush:
+             ThemeManager пересчитывает кисть по WCAG (≥ 4.5:1). -->
         <Style Selector="^:selected">
-            <Setter Property="Foreground" Value="{DynamicResource ButtonTextBrush}"/>
+            <Setter Property="Foreground" Value="{DynamicResource NavSelectedTextBrush}"/>
         </Style>
         <Style Selector="^:disabled">
             <Setter Property="Foreground" Value="{DynamicResource TextSecondaryBrush}"/>
@@ -305,10 +305,13 @@
     </ControlTheme>
 
     <!-- ===================== Карточка варианта выбора =====================
-         В разметке это Border со своим DataTrigger вокруг обычного RadioButton
-         (ConnectionSettingsWindow.xaml:263 и ещё четырнадцать таких же).
-         Здесь это тема самого переключателя: рамка и кружок нарисованы шаблоном,
-         поэтому состояние выбора красит их без привязок и без кода. -->
+         Единый паттерн радиокарточки (аудит UI P1c): тонированный фон при выборе,
+         акцентная рамка и маркер-точка. В разметке WPF это Border со своим
+         DataTrigger вокруг обычного RadioButton (ConnectionSettingsWindow.xaml:263
+         и ещё четырнадцать таких же); здесь это тема самого переключателя, поэтому
+         состояние выбора красит рамку и маркер без привязок и без кода.
+         AddOptionCard (окно добавления) наследует эту тему — отдельного вида
+         «сплошная акцентная заливка без маркера» больше нет. -->
     <ControlTheme x:Key="OptionCard" TargetType="RadioButton">
         <Setter Property="Cursor" Value="Hand"/>
         <Setter Property="Margin" Value="0,0,0,4"/>
@@ -317,30 +320,45 @@
         <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}"/>
         <Setter Property="Template">
             <ControlTemplate TargetType="RadioButton">
-                <Border Name="PART_Surface"
-                        Background="{DynamicResource CardBackgroundBrush}"
-                        BorderBrush="{DynamicResource BorderBrushColor}"
-                        BorderThickness="1.5"
-                        CornerRadius="6"
-                        Padding="{TemplateBinding Padding}">
-                    <Grid ColumnDefinitions="Auto,*">
-                        <Panel Grid.Column="0" Width="16" Height="16" Margin="0,1,8,0" VerticalAlignment="Top">
-                            <Ellipse Name="PART_Bullet" Width="16" Height="16"
-                                     StrokeThickness="1.5"
-                                     Stroke="{DynamicResource BorderBrushColor}"/>
-                            <Ellipse Name="PART_Dot" Width="8" Height="8" IsVisible="False"
-                                     Fill="{DynamicResource AccentBrush}"/>
-                        </Panel>
-                        <ContentPresenter Grid.Column="1"
-                                          Name="PART_ContentPresenter"
-                                          Content="{TemplateBinding Content}"
-                                          ContentTemplate="{TemplateBinding ContentTemplate}"
-                                          Foreground="{TemplateBinding Foreground}"/>
-                    </Grid>
-                </Border>
+                <Panel>
+                    <Border Name="PART_Surface"
+                            Background="{DynamicResource CardBackgroundBrush}"
+                            BorderBrush="{DynamicResource BorderBrushColor}"
+                            BorderThickness="1.5"
+                            CornerRadius="8"
+                            Padding="{TemplateBinding Padding}">
+                        <Grid ColumnDefinitions="Auto,*">
+                            <Panel Grid.Column="0" Width="16" Height="16" Margin="0,1,8,0" VerticalAlignment="Top">
+                                <Ellipse Name="PART_Bullet" Width="16" Height="16"
+                                         StrokeThickness="1.5"
+                                         Stroke="{DynamicResource BorderBrushColor}"/>
+                                <Ellipse Name="PART_Dot" Width="8" Height="8" IsVisible="False"
+                                         Fill="{DynamicResource AccentBrush}"/>
+                            </Panel>
+                            <ContentPresenter Grid.Column="1"
+                                              Name="PART_ContentPresenter"
+                                              Content="{TemplateBinding Content}"
+                                              ContentTemplate="{TemplateBinding ContentTemplate}"
+                                              Foreground="{TemplateBinding Foreground}"/>
+                        </Grid>
+                    </Border>
+                    <!-- Аудит UI P3a: видимый focus-ring 2 px акцентом (клавиатура). -->
+                    <Border Name="PART_FocusRing"
+                            BorderBrush="{DynamicResource AccentBrush}"
+                            BorderThickness="2"
+                            CornerRadius="8"
+                            IsHitTestVisible="False"
+                            IsVisible="False"/>
+                </Panel>
             </ControlTemplate>
         </Setter>
 
+        <Style Selector="^:focus-visible /template/ Border#PART_FocusRing">
+            <Setter Property="IsVisible" Value="True"/>
+        </Style>
+        <Style Selector="^:pointerover /template/ Border#PART_Surface">
+            <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
+        </Style>
         <Style Selector="^:checked /template/ Border#PART_Surface">
             <Setter Property="Background" Value="{DynamicResource ItemHoverBrush}"/>
             <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
@@ -351,10 +369,9 @@
         <Style Selector="^:checked /template/ Ellipse#PART_Dot">
             <Setter Property="IsVisible" Value="True"/>
         </Style>
-        <!-- Гашение 0.45, как у недоступных карточек в разметке
-             (ConnectionSettingsWindow.xaml:744 и :862). -->
+        <!-- Аудит UI P0-4: единая прозрачность недоступных элементов — 0.5. -->
         <Style Selector="^:disabled /template/ Border#PART_Surface">
-            <Setter Property="Opacity" Value="0.45"/>
+            <Setter Property="Opacity" Value="0.5"/>
         </Style>
     </ControlTheme>
     <!-- ===================== Поля ввода и списки =====================
@@ -366,7 +383,7 @@
          У флажка обязательных частей нет, поэтому его шаблон повторяет авторский
          целиком. -->
     <ControlTheme x:Key="ModernTextBox" TargetType="TextBox" BasedOn="{StaticResource {x:Type TextBox}}">
-        <Setter Property="Background" Value="{DynamicResource CardBackgroundBrush}"/>
+        <Setter Property="Background" Value="{DynamicResource InputBackgroundBrush}"/>
         <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}"/>
         <Setter Property="BorderBrush" Value="{DynamicResource BorderBrushColor}"/>
         <Setter Property="BorderThickness" Value="1.5"/>
@@ -380,17 +397,18 @@
         <Setter Property="MinHeight" Value="36"/>
 
         <Style Selector="^ /template/ Border#PART_BorderElement">
-            <Setter Property="Background" Value="{DynamicResource CardBackgroundBrush}"/>
+            <Setter Property="Background" Value="{DynamicResource InputBackgroundBrush}"/>
             <Setter Property="BorderBrush" Value="{DynamicResource BorderBrushColor}"/>
         </Style>
         <Style Selector="^:pointerover /template/ Border#PART_BorderElement">
-            <Setter Property="Background" Value="{DynamicResource CardBackgroundBrush}"/>
+            <Setter Property="Background" Value="{DynamicResource InputBackgroundBrush}"/>
             <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
         </Style>
         <Style Selector="^:focus /template/ Border#PART_BorderElement">
-            <Setter Property="Background" Value="{DynamicResource CardBackgroundBrush}"/>
+            <Setter Property="Background" Value="{DynamicResource InputBackgroundBrush}"/>
             <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
-            <Setter Property="BorderThickness" Value="1"/>
+            <!-- Аудит UI P0-4: фокус заметнее — рамка 2 px, а не 1. -->
+            <Setter Property="BorderThickness" Value="2"/>
         </Style>
         <!-- Штатная тема на наведении, фокусе и в недоступном состоянии красит
              и текст, и фон своими системными кистями; в разметке WPF у поля
@@ -401,15 +419,14 @@
         <Style Selector="^:focus">
             <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}"/>
         </Style>
-        <!-- Гашения у поля нет: в разметке WPF у ModernTextBox нет ни триггера
-             недоступности, ни прозрачности, и заблокированное поле там выглядит
-             как обычное (подтверждено Windows-стороной на окне «Без группы»).
-             Здесь только снимается перекраска штатной темой. -->
+        <!-- Аудит UI P0-4: недоступное поле приглушается, а не выглядит обычным.
+             Прозрачность та же, что у остальных недоступных контролов (0.5). -->
         <Style Selector="^:disabled">
             <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}"/>
+            <Setter Property="Opacity" Value="0.5"/>
         </Style>
         <Style Selector="^:disabled /template/ Border#PART_BorderElement">
-            <Setter Property="Background" Value="{DynamicResource CardBackgroundBrush}"/>
+            <Setter Property="Background" Value="{DynamicResource InputBackgroundBrush}"/>
             <Setter Property="BorderBrush" Value="{DynamicResource BorderBrushColor}"/>
         </Style>
     </ControlTheme>
@@ -417,9 +434,14 @@
     <ControlTheme x:Key="ModernComboBoxItem" TargetType="ComboBoxItem" BasedOn="{StaticResource {x:Type ComboBoxItem}}">
         <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}"/>
         <Setter Property="Padding" Value="10,8"/>
-        <Setter Property="CornerRadius" Value="6"/>
+        <Setter Property="CornerRadius" Value="4"/>
         <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
 
+        <!-- Аудит UI P3a: фокус клавиатуры виден как акцентная подсветка строки. -->
+        <Style Selector="^:focus /template/ ContentPresenter#PART_ContentPresenter">
+            <Setter Property="Background" Value="{DynamicResource NavSelectedBrush}"/>
+            <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}"/>
+        </Style>
         <Style Selector="^:pointerover /template/ ContentPresenter#PART_ContentPresenter">
             <Setter Property="Background" Value="{DynamicResource ItemHoverBrush}"/>
             <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}"/>
@@ -449,15 +471,39 @@
         <Setter Property="MinHeight" Value="0"/>
         <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
 
+        <!-- Аудит UI P3a: фокус клавиатуры виден как акцентная подсветка строки. -->
+        <Style Selector="^:focus /template/ ContentPresenter#PART_ContentPresenter">
+            <Setter Property="Background" Value="{DynamicResource NavSelectedBrush}"/>
+            <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}"/>
+        </Style>
+        <Style Selector="^:focus">
+            <Setter Property="Background" Value="{DynamicResource NavSelectedBrush}"/>
+        </Style>
         <Style Selector="^:pointerover /template/ ContentPresenter#PART_ContentPresenter">
             <Setter Property="Background" Value="{DynamicResource ItemHoverBrush}"/>
             <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}"/>
+        </Style>
+        <!-- issue #140 (1.0.1.84): «зебра» чётных строк задаётся на самом ListBoxItem
+             через класс zebra (его вешает окно инспектора при подготовке контейнера).
+             Стиль объявлен ДО :selected, поэтому выделение перекрывает зебру. -->
+        <Style Selector="^.zebra">
+            <Setter Property="Background" Value="{DynamicResource ZebraRowBrush}"/>
         </Style>
         <Style Selector="^:selected /template/ ContentPresenter#PART_ContentPresenter">
             <Setter Property="Background" Value="{DynamicResource ItemSelectedBrush}"/>
             <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}"/>
         </Style>
         <Style Selector="^:selected:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+            <Setter Property="Background" Value="{DynamicResource ItemSelectedBrush}"/>
+        </Style>
+        <!-- issue #140 (1.0.1.84): фон выделения дублируется на самом ListBoxItem.
+             В мультивыделении и при пересоздании контейнеров (автообновление таблицы)
+             подсветка через ContentPresenter могла не отображаться — выделение
+             становилось невидимым. -->
+        <Style Selector="^:selected">
+            <Setter Property="Background" Value="{DynamicResource ItemSelectedBrush}"/>
+        </Style>
+        <Style Selector="^:selected:pointerover">
             <Setter Property="Background" Value="{DynamicResource ItemSelectedBrush}"/>
         </Style>
     </ControlTheme>
@@ -467,7 +513,7 @@
          а у редактируемых списков клик по PART_EditableTextBox ставит курсор для ввода.
          Это тот же вывод, что записан в CHANGELOG для 0.3.5.32-0.3.5.34. -->
     <ControlTheme x:Key="ModernComboBox" TargetType="ComboBox" BasedOn="{StaticResource {x:Type ComboBox}}">
-        <Setter Property="Background" Value="{DynamicResource CardBackgroundBrush}"/>
+        <Setter Property="Background" Value="{DynamicResource InputBackgroundBrush}"/>
         <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}"/>
         <Setter Property="BorderBrush" Value="{DynamicResource BorderBrushColor}"/>
         <Setter Property="BorderThickness" Value="1.5"/>
@@ -482,15 +528,15 @@
         <Setter Property="HorizontalAlignment" Value="Stretch"/>
 
         <Style Selector="^ /template/ Border#Background">
-            <Setter Property="Background" Value="{DynamicResource CardBackgroundBrush}"/>
+            <Setter Property="Background" Value="{DynamicResource InputBackgroundBrush}"/>
             <Setter Property="BorderBrush" Value="{DynamicResource BorderBrushColor}"/>
         </Style>
         <Style Selector="^:pointerover /template/ Border#Background">
-            <Setter Property="Background" Value="{DynamicResource CardBackgroundBrush}"/>
+            <Setter Property="Background" Value="{DynamicResource InputBackgroundBrush}"/>
             <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
         </Style>
         <Style Selector="^:pressed /template/ Border#Background">
-            <Setter Property="Background" Value="{DynamicResource CardBackgroundBrush}"/>
+            <Setter Property="Background" Value="{DynamicResource InputBackgroundBrush}"/>
             <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
         </Style>
         <!-- У редактируемого списка фокус живёт во вложенном поле ввода,
@@ -508,7 +554,7 @@
             <Setter Property="Opacity" Value="0.5"/>
         </Style>
         <Style Selector="^:disabled /template/ Border#Background">
-            <Setter Property="Background" Value="{DynamicResource CardBackgroundBrush}"/>
+            <Setter Property="Background" Value="{DynamicResource InputBackgroundBrush}"/>
             <Setter Property="BorderBrush" Value="{DynamicResource BorderBrushColor}"/>
         </Style>
     </ControlTheme>
@@ -531,22 +577,24 @@
                 <Grid Background="{TemplateBinding Background}" ColumnDefinitions="Auto,*">
                     <Border Name="PART_Box"
                             Width="18" Height="18"
-                            CornerRadius="3"
+                            CornerRadius="4"
                             BorderThickness="2"
                             VerticalAlignment="Center"
                             Background="{DynamicResource CardBackgroundBrush}"
                             BorderBrush="{DynamicResource BorderBrushColor}">
                         <Panel>
+                            <!-- Индикатор на акцентной заливке — контрастный
+                                 TextOnAccentBrush (аудит UI P0-2), не жёсткий белый. -->
                             <Path Name="PART_Check"
                                   Data="{DynamicResource GlyphCheckMark}"
-                                  Stroke="White" StrokeThickness="2.2"
+                                  Stroke="{DynamicResource TextOnAccentBrush}" StrokeThickness="2.2"
                                   StrokeLineCap="Round" StrokeJoin="Round"
                                   Stretch="None"
                                   HorizontalAlignment="Center" VerticalAlignment="Center"
                                   IsVisible="False"/>
                             <Path Name="PART_Dash"
                                   Data="{DynamicResource GlyphCheckDash}"
-                                  Stroke="White" StrokeThickness="2.2"
+                                  Stroke="{DynamicResource TextOnAccentBrush}" StrokeThickness="2.2"
                                   StrokeLineCap="Round"
                                   Stretch="None"
                                   HorizontalAlignment="Center" VerticalAlignment="Center"
@@ -560,10 +608,22 @@
                                       Content="{TemplateBinding Content}"
                                       ContentTemplate="{TemplateBinding ContentTemplate}"
                                       Foreground="{TemplateBinding Foreground}"/>
+                    <!-- Аудит UI P0-4: видимый focus-ring 2 px акцентом. -->
+                    <Border Name="PART_FocusRing"
+                            Grid.ColumnSpan="2"
+                            BorderBrush="{DynamicResource AccentBrush}"
+                            BorderThickness="2"
+                            CornerRadius="4"
+                            Margin="-3"
+                            IsHitTestVisible="False"
+                            IsVisible="False"/>
                 </Grid>
             </ControlTemplate>
         </Setter>
 
+        <Style Selector="^:focus-visible /template/ Border#PART_FocusRing">
+            <Setter Property="IsVisible" Value="True"/>
+        </Style>
         <Style Selector="^:pointerover /template/ Border#PART_Box">
             <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
         </Style>
@@ -680,11 +740,17 @@
                             Margin="0,0,0,10">
                         <ItemsPresenter Name="PART_ItemsPresenter"/>
                     </Border>
-                    <ContentPresenter Grid.Row="1"
-                                      Name="PART_SelectedContentHost"
-                                      Margin="{TemplateBinding Padding}"
-                                      Content="{TemplateBinding SelectedContent}"
-                                      ContentTemplate="{TemplateBinding SelectedContentTemplate}"/>
+                    <!-- issue #205, пожелание 1: постоянная рамка области данных вкладок
+                         (паритет с WPF TabControl: BorderThickness=1 + BorderBrushColor).
+                         Видна ВСЕГДА, а не только в disabled-состоянии окна. -->
+                    <Border Grid.Row="1"
+                            BorderBrush="{DynamicResource BorderBrushColor}"
+                            BorderThickness="1">
+                        <ContentPresenter Name="PART_SelectedContentHost"
+                                          Margin="{TemplateBinding Padding}"
+                                          Content="{TemplateBinding SelectedContent}"
+                                          ContentTemplate="{TemplateBinding SelectedContentTemplate}"/>
+                    </Border>
                 </Grid>
             </ControlTemplate>
         </Setter>
@@ -743,11 +809,57 @@
         <Setter Property="Width" Value="235"/>
     </ControlTheme>
 
+    <!-- Заголовок раздела «Настройки» (аудит UI P1-1): это группа, а не выбранный
+         пункт. Плашки и полосы нет — только SemiBold-подпись; имя части шаблона
+         отличается от PART_Surface, поэтому стили :selected базовой темы не
+         срабатывают и на экране остаётся ровно один выбранный пункт (подвкладка). -->
+    <ControlTheme x:Key="SettingsGroupTabItem" TargetType="TabItem" BasedOn="{StaticResource ConnTabItem}">
+        <Setter Property="Width" Value="235"/>
+        <Setter Property="Template">
+            <ControlTemplate TargetType="TabItem">
+                <!-- issue #149: полоса 3 px слева зарезервирована всегда, как в ConnTabItem.
+                     Иначе при выделении BorderThickness менялась с 0 на 3, и надпись
+                     с иконкой смещалась вправо относительно остальных вкладок. -->
+                <Border Name="PART_GroupSurface"
+                        Background="Transparent"
+                        BorderBrush="Transparent"
+                        BorderThickness="3,0,0,0"
+                        CornerRadius="8"
+                        Padding="{TemplateBinding Padding}">
+                    <ContentPresenter Name="PART_ContentPresenter"
+                                      Content="{TemplateBinding Header}"
+                                      ContentTemplate="{TemplateBinding HeaderTemplate}"
+                                      Foreground="{TemplateBinding Foreground}"
+                                      HorizontalAlignment="Left"
+                                      VerticalAlignment="Center"/>
+                </Border>
+            </ControlTemplate>
+        </Setter>
+        <Style Selector="^:pointerover:not(:selected) /template/ Border#PART_GroupSurface">
+            <Setter Property="Background" Value="{DynamicResource ItemHoverBrush}"/>
+        </Style>
+        <!-- issue #149: текущий раздел «Настройки» тоже подсвечивается — мягкий фон
+             и акцентная полоса слева; плотная плашка остаётся у выбранной подвкладки.
+             Толщина рамки не меняется (зарезервирована в шаблоне), поэтому
+             геометрия контента при выделении остаётся прежней. -->
+        <Style Selector="^:selected /template/ Border#PART_GroupSurface">
+            <Setter Property="Background" Value="{DynamicResource ItemHoverBrush}"/>
+            <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
+        </Style>
+        <Style Selector="^:selected">
+            <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}"/>
+        </Style>
+        <Style Selector="^:disabled">
+            <Setter Property="Foreground" Value="{DynamicResource TextSecondaryBrush}"/>
+        </Style>
+    </ControlTheme>
+
     <!-- ===================== Переключатель настроек =====================
          Стиль SettingsToggle (LightTheme.xaml:1223, DarkTheme.xaml:1256).
-         Дорожка 40 на 22 со скруглением 11, кружок 16 белый; во включённом
-         положении дорожка акцентная, кружок уезжает вправо. Тёмная тема
-         отличается только цветом дорожки в выключенном положении. -->
+         Дорожка 40 на 22 со скруглением 11, кружок 16 цвета текста темы;
+         во включённом положении дорожка акцентная, кружок контрастен акценту
+         (TextOnAccentBrush) и уезжает вправо. Тёмная тема отличается только
+         цветом дорожки в выключенном положении. -->
     <ControlTheme x:Key="SettingsToggle" TargetType="ToggleButton">
         <Setter Property="Background" Value="Transparent"/>
         <Setter Property="BorderThickness" Value="0"/>
@@ -758,37 +870,71 @@
         <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}"/>
         <Setter Property="Template">
             <ControlTemplate TargetType="ToggleButton">
-                <Grid Background="{TemplateBinding Background}" ColumnDefinitions="*,Auto">
+                <!-- Issue #174: колонки заданы явно. Звёздная колонка подписи
+                     имеет MinWidth=0 и может сжиматься до нуля, поэтому дорожка
+                     (Auto, фиксированные 40 DIP) не выталкивается за правый край
+                     строки; ContentPresenter растягивается на всю колонку, чтобы
+                     TextWrapping у подписи получал конечную ширину.
+                     1.0.1.133: сам шаблон был верным и в 1.0.1.132 — дорожку
+                     выносило за край не им, а контейнером прокрутки: Padding у
+                     ScrollViewer применяется только при укладке, поэтому
+                     растянутый ребёнок измерялся шире и укладывался шире
+                     доступной ширины (см. SettingsScroll в окне настроек).
+                     Здесь же инвариант закреплён: подпись — «*» с MinWidth=0,
+                     дорожка — Auto фиксированной ширины, корень Stretch. -->
+                <Grid Background="{TemplateBinding Background}" HorizontalAlignment="Stretch">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" MinWidth="0"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
                     <ContentPresenter Grid.Column="0"
                                       Name="PART_ContentPresenter"
                                       Content="{TemplateBinding Content}"
                                       ContentTemplate="{TemplateBinding ContentTemplate}"
                                       Foreground="{TemplateBinding Foreground}"
+                                      MinWidth="0"
+                                      HorizontalAlignment="Stretch"
+                                      HorizontalContentAlignment="{TemplateBinding HorizontalContentAlignment}"
                                       VerticalAlignment="Center"/>
-                    <Border Grid.Column="1"
-                            Name="PART_Track"
-                            Width="40" Height="22"
-                            CornerRadius="11"
-                            Margin="12,0,0,0"
-                            VerticalAlignment="Center"
-                            Background="{DynamicResource SettingsToggleTrackBrush}">
-                        <Ellipse Name="PART_Thumb"
-                                 Width="16" Height="16"
-                                 Fill="White"
-                                 HorizontalAlignment="Left"
-                                 VerticalAlignment="Center"
-                                 Margin="3,0,0,0"/>
-                    </Border>
+                    <Panel Grid.Column="1"
+                           Margin="12,0,0,0"
+                           HorizontalAlignment="Right"
+                           VerticalAlignment="Center">
+                        <Border Name="PART_Track"
+                                Width="40" Height="22"
+                                CornerRadius="999"
+                                Background="{DynamicResource SettingsToggleTrackBrush}">
+                            <Ellipse Name="PART_Thumb"
+                                     Width="16" Height="16"
+                                     Fill="{DynamicResource SettingsToggleThumbBrush}"
+                                     HorizontalAlignment="Left"
+                                     VerticalAlignment="Center"
+                                     Margin="3,0,0,0"/>
+                        </Border>
+                        <!-- Аудит UI P3a: видимый focus-ring 2 px акцентом. -->
+                        <Border Name="PART_FocusRing"
+                                BorderBrush="{DynamicResource AccentBrush}"
+                                BorderThickness="2"
+                                CornerRadius="999"
+                                Margin="-3"
+                                IsHitTestVisible="False"
+                                IsVisible="False"/>
+                    </Panel>
                 </Grid>
             </ControlTemplate>
         </Setter>
 
+        <Style Selector="^:focus-visible /template/ Border#PART_FocusRing">
+            <Setter Property="IsVisible" Value="True"/>
+        </Style>
         <Style Selector="^:checked /template/ Border#PART_Track">
             <Setter Property="Background" Value="{DynamicResource AccentBrush}"/>
         </Style>
         <Style Selector="^:checked /template/ Ellipse#PART_Thumb">
             <Setter Property="HorizontalAlignment" Value="Right"/>
             <Setter Property="Margin" Value="0,0,3,0"/>
+            <!-- Аудит UI P0-2: на акцентной дорожке — контрастный TextOnAccentBrush. -->
+            <Setter Property="Fill" Value="{DynamicResource TextOnAccentBrush}"/>
         </Style>
         <Style Selector="^:disabled">
             <Setter Property="Opacity" Value="0.5"/>
@@ -805,62 +951,89 @@
         <Setter Property="HorizontalAlignment" Value="Right"/>
         <Setter Property="Template">
             <ControlTemplate TargetType="ToggleButton">
-                <Border Name="PART_Track"
-                        CornerRadius="11"
-                        Background="{DynamicResource SettingsToggleTrackBrush}">
-                    <Ellipse Name="PART_Thumb"
-                             Width="16" Height="16"
-                             Fill="White"
-                             HorizontalAlignment="Left"
-                             VerticalAlignment="Center"
-                             Margin="3,0,0,0"/>
-                </Border>
+                <Panel>
+                    <Border Name="PART_Track"
+                            CornerRadius="999"
+                            Background="{DynamicResource SettingsToggleTrackBrush}">
+                        <Ellipse Name="PART_Thumb"
+                                 Width="16" Height="16"
+                                 Fill="{DynamicResource SettingsToggleThumbBrush}"
+                                 HorizontalAlignment="Left"
+                                 VerticalAlignment="Center"
+                                 Margin="3,0,0,0"/>
+                    </Border>
+                    <!-- Аудит UI P3a: видимый focus-ring 2 px акцентом. -->
+                    <Border Name="PART_FocusRing"
+                            BorderBrush="{DynamicResource AccentBrush}"
+                            BorderThickness="2"
+                            CornerRadius="999"
+                            Margin="-3"
+                            IsHitTestVisible="False"
+                            IsVisible="False"/>
+                </Panel>
             </ControlTemplate>
         </Setter>
 
+        <Style Selector="^:focus-visible /template/ Border#PART_FocusRing">
+            <Setter Property="IsVisible" Value="True"/>
+        </Style>
         <Style Selector="^:checked /template/ Border#PART_Track">
             <Setter Property="Background" Value="{DynamicResource AccentBrush}"/>
         </Style>
         <Style Selector="^:checked /template/ Ellipse#PART_Thumb">
             <Setter Property="HorizontalAlignment" Value="Right"/>
             <Setter Property="Margin" Value="0,0,3,0"/>
+            <!-- Аудит UI P0-2: на акцентной дорожке — контрастный TextOnAccentBrush. -->
+            <Setter Property="Fill" Value="{DynamicResource TextOnAccentBrush}"/>
         </Style>
         <Style Selector="^:disabled">
             <Setter Property="Opacity" Value="0.5"/>
         </Style>
     </ControlTheme>
     <!-- ===================== Плитка выбора значка группы =====================
-         Стиль IconPickButton (GroupEditWindow.xaml:45). Цвета зашиты числом
-         намеренно: у автора в комментарии сказано, что на тёмной подложке
-         белые и цветные значки читаются всегда, поэтому плитка остаётся
-         тёмной и в светлой теме. -->
+         Стиль IconPickButton (GroupEditWindow.xaml:45). Аудит UI P2b: фон плитки
+         и наведение берутся из theme-кистей IconPickerBaseBrush/IconPickerHoverBrush
+         (Light/Dark), а не из жёстких #374151/#4B5563. В светлой теме плитка
+         белая с корректным светлым hover, в тёмной — тёмная. -->
     <ControlTheme x:Key="IconPickButton" TargetType="Button">
         <Setter Property="Width" Value="40"/>
         <Setter Property="Height" Value="40"/>
         <Setter Property="Margin" Value="3"/>
         <Setter Property="Cursor" Value="Hand"/>
-        <Setter Property="Background" Value="#374151"/>
+        <Setter Property="Background" Value="{DynamicResource IconPickerBaseBrush}"/>
         <Setter Property="BorderThickness" Value="1"/>
-        <Setter Property="BorderBrush" Value="#4B5563"/>
+        <Setter Property="BorderBrush" Value="{DynamicResource IconPickerHoverBrush}"/>
         <Setter Property="Template">
             <ControlTemplate TargetType="Button">
-                <Border Name="PART_Surface"
-                        Background="{TemplateBinding Background}"
-                        BorderBrush="{TemplateBinding BorderBrush}"
-                        BorderThickness="{TemplateBinding BorderThickness}"
-                        CornerRadius="8">
-                    <ContentPresenter Name="PART_ContentPresenter"
-                                      Content="{TemplateBinding Content}"
-                                      ContentTemplate="{TemplateBinding ContentTemplate}"
-                                      HorizontalAlignment="Center"
-                                      VerticalAlignment="Center"/>
-                </Border>
+                <Panel>
+                    <Border Name="PART_Surface"
+                            Background="{TemplateBinding Background}"
+                            BorderBrush="{TemplateBinding BorderBrush}"
+                            BorderThickness="{TemplateBinding BorderThickness}"
+                            CornerRadius="8">
+                        <ContentPresenter Name="PART_ContentPresenter"
+                                          Content="{TemplateBinding Content}"
+                                          ContentTemplate="{TemplateBinding ContentTemplate}"
+                                          HorizontalAlignment="Center"
+                                          VerticalAlignment="Center"/>
+                    </Border>
+                    <!-- Аудит UI P3a: видимый focus-ring 2 px акцентом. -->
+                    <Border Name="PART_FocusRing"
+                            BorderBrush="{DynamicResource AccentBrush}"
+                            BorderThickness="2"
+                            CornerRadius="8"
+                            IsHitTestVisible="False"
+                            IsVisible="False"/>
+                </Panel>
             </ControlTemplate>
         </Setter>
 
+        <Style Selector="^:focus-visible /template/ Border#PART_FocusRing">
+            <Setter Property="IsVisible" Value="True"/>
+        </Style>
         <Style Selector="^:pointerover /template/ Border#PART_Surface">
-            <Setter Property="Background" Value="#4B5563"/>
-            <Setter Property="BorderBrush" Value="#9CA3AF"/>
+            <Setter Property="Background" Value="{DynamicResource IconPickerHoverBrush}"/>
+            <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
         </Style>
     </ControlTheme>
     <!-- ===================== Значковые кнопки =====================
@@ -874,52 +1047,86 @@
         <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}"/>
         <Setter Property="BorderThickness" Value="0"/>
         <Setter Property="Padding" Value="8"/>
+        <Setter Property="Width" Value="32"/>
+        <Setter Property="Height" Value="32"/>
         <Setter Property="Cursor" Value="Hand"/>
         <Setter Property="HorizontalContentAlignment" Value="Center"/>
         <Setter Property="VerticalContentAlignment" Value="Center"/>
         <Setter Property="Template">
             <ControlTemplate TargetType="Button">
-                <Border Name="PART_Surface"
-                        Background="{TemplateBinding Background}"
-                        BorderThickness="0"
-                        CornerRadius="8"
-                        Padding="{TemplateBinding Padding}">
-                    <ContentPresenter Name="PART_ContentPresenter"
-                                      Content="{TemplateBinding Content}"
-                                      ContentTemplate="{TemplateBinding ContentTemplate}"
-                                      Foreground="{TemplateBinding Foreground}"
-                                      HorizontalAlignment="Center"
-                                      VerticalAlignment="Center"/>
-                </Border>
+                <Panel>
+                    <Border Name="PART_Surface"
+                            Background="{TemplateBinding Background}"
+                            BorderThickness="0"
+                            CornerRadius="8"
+                            Padding="{TemplateBinding Padding}">
+                        <ContentPresenter Name="PART_ContentPresenter"
+                                          Content="{TemplateBinding Content}"
+                                          ContentTemplate="{TemplateBinding ContentTemplate}"
+                                          Foreground="{TemplateBinding Foreground}"
+                                          HorizontalAlignment="Center"
+                                          VerticalAlignment="Center"/>
+                    </Border>
+                    <!-- Аудит UI P0-4: видимый focus-ring 2 px акцентом. -->
+                    <Border Name="PART_FocusRing"
+                            BorderBrush="{DynamicResource AccentBrush}"
+                            BorderThickness="2"
+                            CornerRadius="8"
+                            IsHitTestVisible="False"
+                            IsVisible="False"/>
+                </Panel>
             </ControlTemplate>
         </Setter>
 
         <Style Selector="^:pointerover /template/ Border#PART_Surface">
-            <Setter Property="Background" Value="{DynamicResource IconButtonHoverBrush}"/>
+            <Setter Property="Background" Value="{DynamicResource ItemHoverBrush}"/>
+        </Style>
+        <Style Selector="^:focus-visible /template/ Border#PART_FocusRing">
+            <Setter Property="IsVisible" Value="True"/>
         </Style>
         <!-- Недоступную кнопку приглушаем сразу, как в контекстном меню, а не
-             только по наведению (issue #197). Та же величина, что у HeaderIconButton. -->
+             только по наведению (issue #197). Аудит UI P0-4: единая прозрачность 0.5. -->
         <Style Selector="^:disabled">
-            <Setter Property="Opacity" Value="0.4"/>
+            <Setter Property="Opacity" Value="0.5"/>
         </Style>
+    </ControlTheme>
+
+    <!-- Кнопка раздела верхней панели «С надписью» (issue #146): иконка + подпись.
+         Наследует IconButton, но не фиксирует 32×32 — иначе горизонтальный StackPanel
+         с текстом обрезается до ширины иконки (кнопка выглядит как «только иконка»). -->
+    <ControlTheme x:Key="SectionLabelButton" TargetType="Button" BasedOn="{StaticResource IconButton}">
+        <!-- NaN = «размер по содержимому» (аналог WPF Auto в Avalonia). -->
+        <Setter Property="Width" Value="NaN"/>
+        <Setter Property="Height" Value="NaN"/>
+        <Setter Property="MinHeight" Value="32"/>
+        <Setter Property="Padding" Value="8,4"/>
     </ControlTheme>
 
     <ControlTheme x:Key="HeaderIconButton" TargetType="Button" BasedOn="{StaticResource IconButton}">
         <Setter Property="Padding" Value="5"/>
         <Setter Property="Template">
             <ControlTemplate TargetType="Button">
-                <Border Name="PART_Surface"
-                        Background="{TemplateBinding Background}"
-                        BorderThickness="0"
-                        CornerRadius="6"
-                        Padding="{TemplateBinding Padding}">
-                    <ContentPresenter Name="PART_ContentPresenter"
-                                      Content="{TemplateBinding Content}"
-                                      ContentTemplate="{TemplateBinding ContentTemplate}"
-                                      Foreground="{TemplateBinding Foreground}"
-                                      HorizontalAlignment="Center"
-                                      VerticalAlignment="Center"/>
-                </Border>
+                <Panel>
+                    <Border Name="PART_Surface"
+                            Background="{TemplateBinding Background}"
+                            BorderThickness="0"
+                            CornerRadius="8"
+                            Padding="{TemplateBinding Padding}">
+                        <ContentPresenter Name="PART_ContentPresenter"
+                                          Content="{TemplateBinding Content}"
+                                          ContentTemplate="{TemplateBinding ContentTemplate}"
+                                          Foreground="{TemplateBinding Foreground}"
+                                          HorizontalAlignment="Center"
+                                          VerticalAlignment="Center"/>
+                    </Border>
+                    <!-- Аудит UI P0-4: видимый focus-ring 2 px акцентом. -->
+                    <Border Name="PART_FocusRing"
+                            BorderBrush="{DynamicResource AccentBrush}"
+                            BorderThickness="2"
+                            CornerRadius="8"
+                            IsHitTestVisible="False"
+                            IsVisible="False"/>
+                </Panel>
             </ControlTemplate>
         </Setter>
 
@@ -929,8 +1136,11 @@
         <Style Selector="^:pressed /template/ Border#PART_Surface">
             <Setter Property="Background" Value="{DynamicResource SecondaryButtonHoverBrush}"/>
         </Style>
+        <Style Selector="^:focus-visible /template/ Border#PART_FocusRing">
+            <Setter Property="IsVisible" Value="True"/>
+        </Style>
         <Style Selector="^:disabled">
-            <Setter Property="Opacity" Value="0.4"/>
+            <Setter Property="Opacity" Value="0.5"/>
         </Style>
     </ControlTheme>
 
@@ -938,23 +1148,35 @@
         <Setter Property="Padding" Value="6,4"/>
         <Setter Property="Template">
             <ControlTemplate TargetType="Button">
-                <Border Name="PART_Surface"
-                        Background="{TemplateBinding Background}"
-                        BorderThickness="0"
-                        CornerRadius="6"
-                        Padding="{TemplateBinding Padding}">
-                    <ContentPresenter Name="PART_ContentPresenter"
-                                      Content="{TemplateBinding Content}"
-                                      ContentTemplate="{TemplateBinding ContentTemplate}"
-                                      Foreground="{TemplateBinding Foreground}"
-                                      HorizontalAlignment="Center"
-                                      VerticalAlignment="Center"/>
-                </Border>
+                <Panel>
+                    <Border Name="PART_Surface"
+                            Background="{TemplateBinding Background}"
+                            BorderThickness="0"
+                            CornerRadius="8"
+                            Padding="{TemplateBinding Padding}">
+                        <ContentPresenter Name="PART_ContentPresenter"
+                                          Content="{TemplateBinding Content}"
+                                          ContentTemplate="{TemplateBinding ContentTemplate}"
+                                          Foreground="{TemplateBinding Foreground}"
+                                          HorizontalAlignment="Center"
+                                          VerticalAlignment="Center"/>
+                    </Border>
+                    <!-- Аудит UI P0-4: видимый focus-ring 2 px акцентом. -->
+                    <Border Name="PART_FocusRing"
+                            BorderBrush="{DynamicResource AccentBrush}"
+                            BorderThickness="2"
+                            CornerRadius="8"
+                            IsHitTestVisible="False"
+                            IsVisible="False"/>
+                </Panel>
             </ControlTemplate>
         </Setter>
 
         <Style Selector="^:pointerover /template/ Border#PART_Surface">
             <Setter Property="Background" Value="{DynamicResource SidebarHoverBrush}"/>
+        </Style>
+        <Style Selector="^:focus-visible /template/ Border#PART_FocusRing">
+            <Setter Property="IsVisible" Value="True"/>
         </Style>
         <!-- Нажатие у автора различается темами: в светлой это заливка числом,
              в тёмной прозрачность 0.85 (LightTheme.xaml:634, DarkTheme.xaml:1178). -->
@@ -989,7 +1211,7 @@
         <Setter Property="Background" Value="{DynamicResource CardBackgroundBrush}"/>
         <Setter Property="BorderBrush" Value="{DynamicResource BorderBrushColor}"/>
         <Setter Property="BorderThickness" Value="1"/>
-        <Setter Property="CornerRadius" Value="6"/>
+        <Setter Property="CornerRadius" Value="8"/>
         <Setter Property="Padding" Value="4"/>
         <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}"/>
         <!-- Аналог HasDropShadow разметки: подсказка оконному менеджеру. -->
@@ -1003,6 +1225,12 @@
         <Setter Property="Cursor" Value="Hand"/>
         <Setter Property="CornerRadius" Value="4"/>
         <Setter Property="Margin" Value="2,1"/>
+
+        <!-- issue #134 (1.0.1.95): индикатор видимости колонки в меню «Колонки»
+             рисует собственный элемент в MenuItem.Icon (см. ProcessInspectorWindow.*),
+             поэтому тема не опирается на внутреннюю часть шаблона Fluent
+             PART_ToggleIconPresenter: в используемой версии Avalonia она не
+             отображалась, и галочек пользователь не видел. -->
 
         <!-- Цвет подписи штатная тема меняет не на контроле, а на части шаблона,
              поэтому и здесь красится часть: у автора подсветка меняет только фон
@@ -1027,8 +1255,11 @@
         </Style>
     </ControlTheme>
     <!-- Элемент дерева окна выбора группы: шаблон автора
-         (GroupPickerWindow.xaml:29). Раскрыватель это «+»/«-» в колонке 24,
-         подсвечивается только сама выбранная строка, вложенные сдвинуты на 16. -->
+         (GroupPickerWindow.xaml:29). Раскрыватель — векторный шеврон 16 px
+         в колонке 24 (P1a аудита UI: вместо текстовых «+»/«−»). Issue #159
+         (1.0.1.123): два явных глифа по состоянию вместо поворота, зона клика —
+         вся колонка и высота строки. Подсвечивается только сама выбранная
+         строка, вложенные сдвинуты на 16. -->
     <ControlTheme x:Key="GroupPickerTreeItem" TargetType="TreeViewItem">
         <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}"/>
         <Setter Property="IsExpanded" Value="True"/>
@@ -1036,25 +1267,35 @@
         <Setter Property="Template">
             <ControlTemplate>
                 <StackPanel>
-                    <Border x:Name="PART_Header" Background="Transparent" CornerRadius="6"
-                            Padding="4,3" Margin="0,1">
+                    <Border x:Name="PART_Header" Background="Transparent" CornerRadius="8"
+                            BorderBrush="Transparent" BorderThickness="2"
+                            Padding="2,1" Margin="0,1">
                         <Grid ColumnDefinitions="24,*">
                             <ToggleButton x:Name="PART_ExpandCollapseChevron" Grid.Column="0"
                                           IsChecked="{Binding IsExpanded, RelativeSource={RelativeSource AncestorType=TreeViewItem}, Mode=TwoWay}"
-                                          ClickMode="Press" Width="20" Height="22"
+                                          ClickMode="Press"
+                                          HorizontalAlignment="Stretch" VerticalAlignment="Stretch"
+                                          MinWidth="24" MinHeight="24"
                                           Background="Transparent" BorderThickness="0" Padding="0"
-                                          Cursor="Hand" VerticalAlignment="Center">
+                                          Cursor="Hand">
                                 <ToggleButton.Template>
                                     <ControlTemplate>
-                                        <TextBlock x:Name="ExpanderSymbol" Text="+"
-                                                   FontSize="16" FontWeight="Bold"
-                                                   HorizontalAlignment="Center" VerticalAlignment="Center"
-                                                   Foreground="{DynamicResource TextSecondaryBrush}"/>
+                                        <!-- Issue #159 (1.0.1.124): корень шаблона — прозрачная
+                                             панель на всю площадь кнопки, поэтому клик срабатывает
+                                             в любом месте квадрата 24×24, а не только по линии
+                                             шеврона. -->
+                                        <Border Background="Transparent">
+                                            <Path x:Name="ExpanderGlyph"
+                                                  Data="{DynamicResource IconChevronRight}"
+                                                  Width="16" Height="16" Stretch="Uniform"
+                                                  HorizontalAlignment="Center" VerticalAlignment="Center"
+                                                  Fill="{DynamicResource TextSecondaryBrush}"/>
+                                        </Border>
                                     </ControlTemplate>
                                 </ToggleButton.Template>
                                 <ToggleButton.Styles>
-                                    <Style Selector="ToggleButton:checked /template/ TextBlock#ExpanderSymbol">
-                                        <Setter Property="Text" Value="-"/>
+                                    <Style Selector="ToggleButton:checked /template/ Path#ExpanderGlyph">
+                                        <Setter Property="Data" Value="{DynamicResource IconChevronDown}"/>
                                     </Style>
                                 </ToggleButton.Styles>
                             </ToggleButton>
@@ -1076,6 +1317,11 @@
         <Style Selector="^:selected /template/ Border#PART_Header">
             <Setter Property="Background" Value="{DynamicResource TreeSelectedBrush}"/>
         </Style>
+        <!-- Аудит UI P3a: клавиатурный фокус виден и рамкой 2 px, и подсветкой строки. -->
+        <Style Selector="^:focus-visible /template/ Border#PART_Header">
+            <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
+            <Setter Property="Background" Value="{DynamicResource TreeHoverBrush}"/>
+        </Style>
     </ControlTheme>
     <!-- Переключатель разрядности окна выбора версии платформы
          (PlatformVersionPickerWindow.xaml:30). Материальный кружок: внешний
@@ -1095,7 +1341,7 @@
                         <Ellipse Name="HoverRing" Width="32" Height="32" Opacity="0"
                                  Fill="{DynamicResource ItemHoverBrush}"
                                  HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                        <Border Name="Outer" Width="20" Height="20" CornerRadius="10"
+                        <Border Name="Outer" Width="20" Height="20" CornerRadius="999"
                                 BorderThickness="2"
                                 Background="{DynamicResource CardBackgroundBrush}"
                                 BorderBrush="{DynamicResource BorderBrushColor}"/>
@@ -1123,7 +1369,8 @@
         </Style>
         <Style Selector="^:checked /template/ Ellipse#Dot">
             <Setter Property="IsVisible" Value="True"/>
-            <Setter Property="Fill" Value="White"/>
+            <!-- Аудит UI P0-2: точка на акцентной заливке контрастна акценту. -->
+            <Setter Property="Fill" Value="{DynamicResource TextOnAccentBrush}"/>
         </Style>
         <Style Selector="^:checked:pointerover /template/ Ellipse#HoverRing">
             <Setter Property="Opacity" Value="0.6"/>
@@ -1135,7 +1382,7 @@
 
     <!-- Кнопка сортировки окна выбора версии платформы
          (PlatformVersionPickerWindow.xaml:105): 32 на 28, скругление 4,
-         выбранная заливается акцентом, значок белеет. -->
+         выбранная заливается акцентом, значок — контрастный TextOnAccentBrush. -->
     <ControlTheme x:Key="VersionSortToggle" TargetType="ToggleButton">
         <Setter Property="Width" Value="32"/>
         <Setter Property="Height" Value="28"/>
@@ -1148,70 +1395,104 @@
         <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}"/>
         <Setter Property="Template">
             <ControlTemplate TargetType="ToggleButton">
-                <Border Name="PART_Border"
-                        Background="{TemplateBinding Background}"
-                        BorderBrush="{TemplateBinding BorderBrush}"
-                        BorderThickness="{TemplateBinding BorderThickness}"
-                        Padding="{TemplateBinding Padding}"
-                        CornerRadius="4">
-                    <ContentPresenter Content="{TemplateBinding Content}"
-                                      HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                </Border>
+                <Panel>
+                    <Border Name="PART_Border"
+                            Background="{TemplateBinding Background}"
+                            BorderBrush="{TemplateBinding BorderBrush}"
+                            BorderThickness="{TemplateBinding BorderThickness}"
+                            Padding="{TemplateBinding Padding}"
+                            CornerRadius="4">
+                        <ContentPresenter Content="{TemplateBinding Content}"
+                                          HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                    </Border>
+                    <!-- Аудит UI P3a: видимый focus-ring 2 px акцентом. -->
+                    <Border Name="PART_FocusRing"
+                            BorderBrush="{DynamicResource AccentBrush}"
+                            BorderThickness="2"
+                            CornerRadius="4"
+                            IsHitTestVisible="False"
+                            IsVisible="False"/>
+                </Panel>
             </ControlTemplate>
         </Setter>
+        <Style Selector="^:focus-visible /template/ Border#PART_FocusRing">
+            <Setter Property="IsVisible" Value="True"/>
+        </Style>
         <Style Selector="^:pointerover /template/ Border#PART_Border">
             <Setter Property="Background" Value="{DynamicResource ItemHoverBrush}"/>
         </Style>
         <Style Selector="^:checked /template/ Border#PART_Border">
             <Setter Property="Background" Value="{DynamicResource AccentBrush}"/>
         </Style>
-        <!-- У автора триггер наведения объявлен после триггера выбора и побеждает:
-             нажатая кнопка под курсором тоже заливается кистью наведения
-             (PlatformVersionPickerWindow.xaml:126). -->
+        <!-- Аудит UI P0-2: выбранная кнопка под курсором сохраняет акцентную
+             заливку (AccentHoverBrush), а не становится кремовой; Foreground —
+             контрастный акценту TextOnAccentBrush. -->
         <Style Selector="^:checked:pointerover /template/ Border#PART_Border">
-            <Setter Property="Background" Value="{DynamicResource ItemHoverBrush}"/>
+            <Setter Property="Background" Value="{DynamicResource AccentHoverBrush}"/>
         </Style>
         <Style Selector="^:checked">
-            <Setter Property="Foreground" Value="White"/>
+            <Setter Property="Foreground" Value="{DynamicResource TextOnAccentBrush}"/>
         </Style>
     </ControlTheme>
     <!-- Общий элемент дерева окон (Themes/LightTheme.xaml:670, ModernTreeViewItem):
-         раскрыватель «+»/«-» в колонке 26, подсветка наведения и выбора,
-         вложенные со сдвигом 16. -->
+         раскрыватель — векторный шеврон 16 px в колонке 24 (P1a аудита UI:
+         вместо текстовых «+»/«−»). Issue #159 (1.0.1.123): состояние показывается
+         двумя явными глифами (вправо/вниз), без RenderTransform — поворот
+         визуально «схлопывал» шеврон в точку после раскрытия; подсветка наведения
+         и выбора, вложенные со сдвигом 16. -->
     <ControlTheme x:Key="ModernTreeItem" TargetType="TreeViewItem">
         <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}"/>
         <Setter Property="Padding" Value="2,1"/>
         <Setter Property="Template">
             <ControlTemplate>
                 <StackPanel>
-                    <Border x:Name="PART_Header" Background="Transparent" CornerRadius="6"
-                            Padding="4,3" Margin="0,1">
-                        <Grid ColumnDefinitions="26,*">
+                    <Border x:Name="PART_Header" Background="Transparent" CornerRadius="8"
+                            BorderBrush="Transparent" BorderThickness="2"
+                            Padding="2,1" Margin="0,1">
+                        <Grid ColumnDefinitions="24,*">
+                            <!-- Issue #159 (1.0.1.121): раскрыватель занимает всю колонку
+                                 и высоту строки (MinHeight 24), поэтому клик по «пустому»
+                                 месту слева от содержимого тоже раскрывает/сворачивает
+                                 узел, а не требует попадания в 16-пиксельный шеврон. -->
                             <ToggleButton x:Name="PART_ExpandCollapseChevron" Grid.Column="0"
                                           IsChecked="{Binding IsExpanded, RelativeSource={RelativeSource AncestorType=TreeViewItem}, Mode=TwoWay}"
-                                          ClickMode="Press" Width="22" Height="22"
+                                          ClickMode="Press"
+                                          HorizontalAlignment="Stretch" VerticalAlignment="Stretch"
+                                          MinWidth="24" MinHeight="24"
                                           Background="Transparent" BorderThickness="0" Padding="0"
-                                          Cursor="Hand" VerticalAlignment="Center">
+                                          Cursor="Hand">
                                 <ToggleButton.Template>
                                     <ControlTemplate>
-                                        <TextBlock x:Name="ExpanderSymbol" Text="+"
-                                                   FontSize="18" FontWeight="Bold"
-                                                   HorizontalAlignment="Center" VerticalAlignment="Center"
-                                                   Foreground="{DynamicResource TextSecondaryBrush}"/>
+                                        <!-- Issue #159 (1.0.1.123): базовый глиф — шеврон
+                                             вправо; раскрытое состояние подменяет Data на
+                                             «шеврон вниз». Без поворотов, поэтому глиф
+                                             не «схлопывается в точку». Issue #159 (1.0.1.124):
+                                             корень — прозрачная панель на всю площадь кнопки,
+                                             клик по любому месту квадрата 24×24. -->
+                                        <Border Background="Transparent">
+                                            <Path x:Name="ExpanderGlyph"
+                                                  Data="{DynamicResource IconChevronRight}"
+                                                  Width="16" Height="16" Stretch="Uniform"
+                                                  HorizontalAlignment="Center" VerticalAlignment="Center"
+                                                  Fill="{DynamicResource TextSecondaryBrush}"/>
+                                        </Border>
                                     </ControlTemplate>
                                 </ToggleButton.Template>
                                 <ToggleButton.Styles>
-                                    <Style Selector="ToggleButton:checked /template/ TextBlock#ExpanderSymbol">
-                                        <Setter Property="Text" Value="-"/>
+                                    <Style Selector="ToggleButton:checked /template/ Path#ExpanderGlyph">
+                                        <Setter Property="Data" Value="{DynamicResource IconChevronDown}"/>
                                     </Style>
-                                    <Style Selector="ToggleButton:pointerover /template/ TextBlock#ExpanderSymbol">
+                                    <Style Selector="ToggleButton:pointerover /template/ Path#ExpanderGlyph">
                                         <Setter Property="Opacity" Value="0.6"/>
                                     </Style>
                                 </ToggleButton.Styles>
                             </ToggleButton>
+                            <!-- Issue #159: содержимое строки растягивается на всю ширину
+                                 колонки — область выбора не заканчивается на тексте. -->
                             <ContentPresenter x:Name="PART_HeaderPresenter" Grid.Column="1"
                                               Content="{TemplateBinding Header}"
                                               ContentTemplate="{TemplateBinding HeaderTemplate}"
+                                              HorizontalAlignment="Stretch"
                                               VerticalAlignment="Center"/>
                         </Grid>
                     </Border>
@@ -1230,10 +1511,15 @@
         <Style Selector="^:selected /template/ Border#PART_Header">
             <Setter Property="Background" Value="{DynamicResource TreeSelectedBrush}"/>
         </Style>
+        <!-- Аудит UI P3a: клавиатурный фокус виден и рамкой 2 px, и подсветкой строки. -->
+        <Style Selector="^:focus-visible /template/ Border#PART_Header">
+            <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
+            <Setter Property="Background" Value="{DynamicResource TreeHoverBrush}"/>
+        </Style>
     </ControlTheme>
     <!-- Флажок окна очистки кеша (CacheCleanWindow.xaml:23): у автора это
-         местный вариант общего флажка, крупнее и с зелёной заливкой выбранного,
-         поэтому он отдельной темой, а не правкой ModernMaterialCheckBox. -->
+         местный вариант общего флажка, крупнее. Аудит UI P0-5: заливка выбранного —
+         AccentBrush (как у общего флажка), индикатор — TextOnAccentBrush. -->
     <ControlTheme x:Key="CacheCleanCheckBox" TargetType="CheckBox">
         <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}"/>
         <Setter Property="Cursor" Value="Hand"/>
@@ -1251,13 +1537,13 @@
                             <Viewbox Name="PART_Check" Width="13" Height="13" IsVisible="False"
                                      HorizontalAlignment="Center" VerticalAlignment="Center">
                                 <Canvas Width="24" Height="24">
-                                    <Path Fill="White" Data="{DynamicResource IconCheck}"/>
+                                    <Path Fill="{DynamicResource TextOnAccentBrush}" Data="{DynamicResource IconCheck}"/>
                                 </Canvas>
                             </Viewbox>
                             <Viewbox Name="PART_Dash" Width="13" Height="13" IsVisible="False"
                                      HorizontalAlignment="Center" VerticalAlignment="Center">
                                 <Canvas Width="24" Height="24">
-                                    <Path Fill="White" Data="{DynamicResource IconMinus}"/>
+                                    <Path Fill="{DynamicResource TextOnAccentBrush}" Data="{DynamicResource IconMinus}"/>
                                 </Canvas>
                             </Viewbox>
                         </Panel>
@@ -1274,15 +1560,15 @@
             <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
         </Style>
         <Style Selector="^:checked /template/ Border#PART_Box">
-            <Setter Property="Background" Value="#16A34A"/>
-            <Setter Property="BorderBrush" Value="#16A34A"/>
+            <Setter Property="Background" Value="{DynamicResource AccentBrush}"/>
+            <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
         </Style>
         <Style Selector="^:checked /template/ Viewbox#PART_Check">
             <Setter Property="IsVisible" Value="True"/>
         </Style>
         <Style Selector="^:indeterminate /template/ Border#PART_Box">
-            <Setter Property="Background" Value="#16A34A"/>
-            <Setter Property="BorderBrush" Value="#16A34A"/>
+            <Setter Property="Background" Value="{DynamicResource AccentBrush}"/>
+            <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
         </Style>
         <Style Selector="^:indeterminate /template/ Viewbox#PART_Dash">
             <Setter Property="IsVisible" Value="True"/>
@@ -1299,20 +1585,32 @@
         <Setter Property="Background" Value="Transparent"/>
         <Setter Property="BorderThickness" Value="0"/>
         <Setter Property="Cursor" Value="Hand"/>
-        <Setter Property="Padding" Value="8,5"/>
+        <Setter Property="Padding" Value="8"/>
         <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}"/>
         <Setter Property="VerticalAlignment" Value="Center"/>
         <Setter Property="Template">
             <ControlTemplate TargetType="Button">
-                <Border Name="PART_Border"
-                        Background="{TemplateBinding Background}"
-                        Padding="{TemplateBinding Padding}"
-                        CornerRadius="6">
-                    <ContentPresenter Content="{TemplateBinding Content}"
-                                      HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                </Border>
+                <Panel>
+                    <Border Name="PART_Border"
+                            Background="{TemplateBinding Background}"
+                            Padding="{TemplateBinding Padding}"
+                            CornerRadius="8">
+                        <ContentPresenter Content="{TemplateBinding Content}"
+                                          HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                    </Border>
+                    <!-- Аудит UI P3a: видимый focus-ring 2 px акцентом. -->
+                    <Border Name="PART_FocusRing"
+                            BorderBrush="{DynamicResource AccentBrush}"
+                            BorderThickness="2"
+                            CornerRadius="8"
+                            IsHitTestVisible="False"
+                            IsVisible="False"/>
+                </Panel>
             </ControlTemplate>
         </Setter>
+        <Style Selector="^:focus-visible /template/ Border#PART_FocusRing">
+            <Setter Property="IsVisible" Value="True"/>
+        </Style>
         <Style Selector="^:pointerover /template/ Border#PART_Border">
             <Setter Property="Background" Value="{DynamicResource ItemHoverBrush}"/>
         </Style>
@@ -1320,38 +1618,79 @@
             <Setter Property="Opacity" Value="0.7"/>
         </Style>
     </ControlTheme>
-    <!-- Карточка варианта окна добавления (AddEditWindow.xaml:26): рамка без
-         маркера радиокнопки, у выбранного варианта рамка акцентом толщиной 2
-         и заливка AccentHoverBrush. Это местный стиль автора, он отличается
-         от общей карточки OptionCard, где маркер есть. -->
-    <ControlTheme x:Key="AddOptionCard" TargetType="RadioButton">
+
+    <!-- ===================== Кнопка-иконка колонки «Действия» (P2-2) =====================
+         Симметрично WPF: прозрачная, контент-размера, мягкая подложка при наведении. -->
+    <ControlTheme x:Key="RowActionButton" TargetType="Button">
+        <Setter Property="Background" Value="Transparent"/>
+        <Setter Property="BorderThickness" Value="0"/>
+        <Setter Property="Padding" Value="0"/>
+        <Setter Property="MinWidth" Value="0"/>
+        <Setter Property="MinHeight" Value="0"/>
         <Setter Property="Cursor" Value="Hand"/>
-        <Setter Property="Margin" Value="0,0,0,10"/>
-        <Setter Property="Padding" Value="12,10"/>
-        <Setter Property="HorizontalAlignment" Value="Stretch"/>
-        <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}"/>
         <Setter Property="Template">
-            <ControlTemplate TargetType="RadioButton">
+            <ControlTemplate TargetType="Button">
+                <Panel>
+                    <Border Name="PART_Surface"
+                            Background="{TemplateBinding Background}"
+                            CornerRadius="4"
+                            Padding="{TemplateBinding Padding}">
+                        <ContentPresenter Content="{TemplateBinding Content}"
+                                          ContentTemplate="{TemplateBinding ContentTemplate}"
+                                          HorizontalAlignment="Center"
+                                          VerticalAlignment="Center"/>
+                    </Border>
+                    <!-- Аудит UI P3a: видимый focus-ring 2 px акцентом. -->
+                    <Border Name="PART_FocusRing"
+                            BorderBrush="{DynamicResource AccentBrush}"
+                            BorderThickness="2"
+                            CornerRadius="4"
+                            IsHitTestVisible="False"
+                            IsVisible="False"/>
+                </Panel>
+            </ControlTemplate>
+        </Setter>
+        <Style Selector="^:focus-visible /template/ Border#PART_FocusRing">
+            <Setter Property="IsVisible" Value="True"/>
+        </Style>
+        <Style Selector="^:pointerover /template/ Border#PART_Surface">
+            <!-- Аудит UI P0-5: подсветка из темы вместо жёсткого #22F1F5F9. -->
+            <Setter Property="Background" Value="{DynamicResource ItemHoverBrush}"/>
+        </Style>
+    </ControlTheme>
+
+    <ControlTheme x:Key="RowActionChipButton" TargetType="Button" BasedOn="{StaticResource RowActionButton}">
+        <Setter Property="Margin" Value="2,0"/>
+        <Setter Property="HorizontalAlignment" Value="Left"/>
+    </ControlTheme>
+
+    <!-- ===================== Плитка палитры редактора группы (P2-2) ===================== -->
+    <ControlTheme x:Key="PaletteColorButton" TargetType="Button">
+        <Setter Property="Width" Value="28"/>
+        <Setter Property="Height" Value="28"/>
+        <Setter Property="Margin" Value="2"/>
+        <Setter Property="Cursor" Value="Hand"/>
+        <Setter Property="BorderThickness" Value="1"/>
+        <Setter Property="BorderBrush" Value="{DynamicResource BorderBrushColor}"/>
+        <Setter Property="Template">
+            <ControlTemplate TargetType="Button">
                 <Border Name="PART_Surface"
-                        Background="{DynamicResource CardBackgroundBrush}"
-                        BorderBrush="{DynamicResource BorderBrushColor}"
-                        BorderThickness="1"
-                        CornerRadius="6"
-                        Padding="{TemplateBinding Padding}">
-                    <ContentPresenter Name="PART_ContentPresenter"
-                                      Content="{TemplateBinding Content}"
-                                      ContentTemplate="{TemplateBinding ContentTemplate}"
-                                      Foreground="{TemplateBinding Foreground}"/>
+                        Background="{TemplateBinding Background}"
+                        BorderBrush="{TemplateBinding BorderBrush}"
+                        BorderThickness="{TemplateBinding BorderThickness}"
+                        CornerRadius="4">
+                    <ContentPresenter Content="{TemplateBinding Content}" HorizontalAlignment="Center" VerticalAlignment="Center"/>
                 </Border>
             </ControlTemplate>
         </Setter>
-        <Style Selector="^:pointerover /template/ Border#PART_Surface">
-            <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
-        </Style>
-        <Style Selector="^:checked /template/ Border#PART_Surface">
-            <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
-            <Setter Property="BorderThickness" Value="2"/>
-            <Setter Property="Background" Value="{DynamicResource AccentHoverBrush}"/>
-        </Style>
+    </ControlTheme>
+
+    <!-- Карточка варианта окна добавления (AddEditWindow.xaml:26).
+         Аудит UI P1c: отдельного вида больше нет — это псевдоним OptionCard
+         с увеличенными отступами. Маркер-точка, тонированный фон и акцентная
+         рамка у выбранного варианта те же, что во всех радиокарточках. -->
+    <ControlTheme x:Key="AddOptionCard" TargetType="RadioButton" BasedOn="{StaticResource OptionCard}">
+        <Setter Property="Margin" Value="0,0,0,10"/>
+        <Setter Property="Padding" Value="12,10"/>
     </ControlTheme>
 </ResourceDictionary>

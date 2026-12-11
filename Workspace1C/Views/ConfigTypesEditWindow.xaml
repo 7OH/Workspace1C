@@ -9,7 +9,6 @@
         MinHeight="460" MinWidth="760"
         WindowStartupLocation="CenterOwner"
         ResizeMode="CanResize"
-        FontFamily="Segoe UI"
         FontSize="13"
         ShowInTaskbar="False"
         Background="{DynamicResource ContentBackgroundBrush}">
@@ -20,89 +19,9 @@
         </Style>
 
         <!-- Кнопка-ссылка без рамки с подсветкой при наведении -->
-        <Style x:Key="SelectAllButtonStyle" TargetType="Button">
-            <Setter Property="Background" Value="Transparent"/>
-            <Setter Property="BorderThickness" Value="0"/>
-            <Setter Property="Cursor" Value="Hand"/>
-            <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}"/>
-            <Setter Property="VerticalAlignment" Value="Center"/>
-            <Setter Property="Template">
-                <Setter.Value>
-                    <ControlTemplate TargetType="Button">
-                        <Border x:Name="bd" Background="{TemplateBinding Background}" CornerRadius="6" Padding="8,5">
-                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                        </Border>
-                        <ControlTemplate.Triggers>
-                            <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="bd" Property="Background" Value="{DynamicResource ItemHoverBrush}"/>
-                            </Trigger>
-                            <Trigger Property="IsPressed" Value="True">
-                                <Setter TargetName="bd" Property="Opacity" Value="0.7"/>
-                            </Trigger>
-                            <Trigger Property="IsEnabled" Value="False">
-                                <Setter TargetName="bd" Property="Opacity" Value="0.5"/>
-                            </Trigger>
-                        </ControlTemplate.Triggers>
-                    </ControlTemplate>
-                </Setter.Value>
-            </Setter>
-        </Style>
 
-        <!-- Основная зелёная кнопка -->
-        <Style x:Key="PrimaryButtonStyle" TargetType="Button">
-            <Setter Property="Background" Value="#16A34A"/>
-            <Setter Property="BorderThickness" Value="0"/>
-            <Setter Property="Cursor" Value="Hand"/>
-            <Setter Property="Foreground" Value="White"/>
-            <Setter Property="FontWeight" Value="SemiBold"/>
-            <Setter Property="Template">
-                <Setter.Value>
-                    <ControlTemplate TargetType="Button">
-                        <Border x:Name="bd" Background="{TemplateBinding Background}" CornerRadius="8" Padding="14,8">
-                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                        </Border>
-                        <ControlTemplate.Triggers>
-                            <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="bd" Property="Background" Value="#15803D"/>
-                            </Trigger>
-                            <Trigger Property="IsPressed" Value="True">
-                                <Setter TargetName="bd" Property="Background" Value="#166534"/>
-                            </Trigger>
-                            <Trigger Property="IsEnabled" Value="False">
-                                <Setter TargetName="bd" Property="Opacity" Value="0.45"/>
-                            </Trigger>
-                        </ControlTemplate.Triggers>
-                    </ControlTemplate>
-                </Setter.Value>
-            </Setter>
-        </Style>
-
-        <!-- Серая кнопка-контур -->
-        <Style x:Key="OutlineButtonStyle" TargetType="Button">
-            <Setter Property="Background" Value="Transparent"/>
-            <Setter Property="BorderThickness" Value="1.5"/>
-            <Setter Property="BorderBrush" Value="{DynamicResource BorderBrushColor}"/>
-            <Setter Property="Cursor" Value="Hand"/>
-            <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}"/>
-            <Setter Property="FontWeight" Value="SemiBold"/>
-            <Setter Property="Template">
-                <Setter.Value>
-                    <ControlTemplate TargetType="Button">
-                        <Border x:Name="bd" Background="{TemplateBinding Background}"
-                                BorderBrush="{TemplateBinding BorderBrush}"
-                                BorderThickness="{TemplateBinding BorderThickness}"
-                                CornerRadius="8" Padding="14,8">
-                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                        </Border>
-                        <ControlTemplate.Triggers>
-                            <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="bd" Property="Background" Value="{DynamicResource ItemHoverBrush}"/>
-                            </Trigger>
-                        </ControlTemplate.Triggers>
-                    </ControlTemplate>
-                </Setter.Value>
-            </Setter>
-        </Style>
+        <!-- Кнопки — единый контракт (issue #26): акцентная ModernButton и вторичная
+             SecondaryButton. Имена PrimaryButtonStyle/SecondaryButton сохранены. -->
 
         <!-- Заголовок колонки со стрелкой сортировки ▲/▼ (issue #12; шаблон как в окне
              «Серверы 1С», issue #3): тема DataGrid не показывает штатную индикацию, поэтому
@@ -123,20 +42,17 @@
                             </Grid.ColumnDefinitions>
                             <ContentPresenter Grid.Column="0" VerticalAlignment="Center"
                                               Margin="{TemplateBinding Padding}"/>
-                            <TextBlock Grid.Column="1" x:Name="SortArrow" Text="▲" FontSize="9"
-                                       Margin="4,0,6,0" VerticalAlignment="Center"
-                                       Foreground="{DynamicResource TextPrimaryBrush}"
-                                       Visibility="Collapsed"/>
+                            <Path Grid.Column="1" x:Name="SortArrow" Data="{DynamicResource IconArrowUp}" Width="10" Height="10" Stretch="Uniform" Margin="4,0,6,0" VerticalAlignment="Center" Fill="{DynamicResource TextPrimaryBrush}" Visibility="Collapsed"/>
                         </Grid>
                         <ControlTemplate.Triggers>
                             <DataTrigger Binding="{Binding SortDirection, RelativeSource={RelativeSource Self}}"
                                          Value="Ascending">
-                                <Setter TargetName="SortArrow" Property="Text" Value="▲"/>
+                                <Setter TargetName="SortArrow" Property="Data" Value="{DynamicResource IconArrowUp}"/>
                                 <Setter TargetName="SortArrow" Property="Visibility" Value="Visible"/>
                             </DataTrigger>
                             <DataTrigger Binding="{Binding SortDirection, RelativeSource={RelativeSource Self}}"
                                          Value="Descending">
-                                <Setter TargetName="SortArrow" Property="Text" Value="▼"/>
+                                <Setter TargetName="SortArrow" Property="Data" Value="{DynamicResource IconArrowDown}"/>
                                 <Setter TargetName="SortArrow" Property="Visibility" Value="Visible"/>
                             </DataTrigger>
                         </ControlTemplate.Triggers>
@@ -183,10 +99,10 @@
                      BorderThickness="1.5"
                      TextChanged="OnSearchTextChanged"
                      materialDesign:HintAssist.Hint="{loc:Loc Updates.SearchPlaceholder}"/>
-            <Button Grid.Column="1" Margin="8,0,0,0" Height="32" Style="{StaticResource OutlineButtonStyle}"
+            <Button Grid.Column="1" Margin="8,0,0,0" Height="32" Style="{StaticResource SecondaryButton}" FontWeight="SemiBold"
                     Click="OnClearSearchClick" ToolTip="{loc:Loc Updates.ClearSearch}">
                 <StackPanel Orientation="Horizontal">
-                    <materialDesign:PackIcon Kind="Close" Width="14" Height="14"/>
+                    <Path Data="{DynamicResource IconClose}" Stretch="Uniform" Fill="{DynamicResource TextSecondaryBrush}" Width="14" Height="14"/>
                     <TextBlock Text="{loc:Loc Updates.ClearSearch}" Margin="4,0,0,0" VerticalAlignment="Center"/>
                 </StackPanel>
             </Button>
@@ -223,7 +139,7 @@
                     </Style>
                 </DataGrid.Resources>
                 <DataGrid.CellStyle>
-                    <Style TargetType="DataGridCell">
+                    <Style TargetType="DataGridCell" BasedOn="{StaticResource {x:Type DataGridCell}}">
                         <Setter Property="VerticalContentAlignment" Value="Center"/>
                         <Setter Property="BorderThickness" Value="0"/>
                         <Setter Property="Padding" Value="0"/>
@@ -239,7 +155,7 @@
                         <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}"/>
                         <Style.Triggers>
                             <Trigger Property="ItemsControl.AlternationIndex" Value="0">
-                                <Setter Property="Background" Value="{DynamicResource ItemHoverBrush}"/>
+                                <Setter Property="Background" Value="{DynamicResource ZebraRowBrush}"/>
                             </Trigger>
                             <Trigger Property="IsMouseOver" Value="True">
                                 <Setter Property="Background" Value="{DynamicResource ItemSelectedBrush}"/>
@@ -290,28 +206,52 @@
                                         ElementStyle="{StaticResource AccountCellText}"/>
 
                     <!-- Признак предопределённой; пользовательская копия предопределённой
-                         (правка встроенной строки, issue #321) помечается значком ✎★. -->
+                         (правка встроенной строки, issue #321) помечается иконками «правка + звезда». -->
                     <DataGridTemplateColumn Width="44" CanUserSort="False">
                         <DataGridTemplateColumn.CellTemplate>
                             <DataTemplate>
-                                <TextBlock Text="★" FontSize="14" HorizontalAlignment="Center" VerticalAlignment="Center"
-                                           ToolTip="{loc:Loc Updates.Tracked}">
-                                    <TextBlock.Style>
-                                        <Style TargetType="TextBlock">
-                                            <Setter Property="Foreground" Value="{DynamicResource TextSecondaryBrush}"/>
+                                <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Center">
+                                    <StackPanel.Style>
+                                        <Style TargetType="StackPanel">
+                                            <Setter Property="ToolTip" Value="{loc:Loc Updates.Tracked}"/>
                                             <Style.Triggers>
-                                                <DataTrigger Binding="{Binding IsBuiltIn}" Value="True">
-                                                    <Setter Property="Foreground" Value="{DynamicResource AccentBrush}"/>
-                                                </DataTrigger>
                                                 <DataTrigger Binding="{Binding IsOverride}" Value="True">
-                                                    <Setter Property="Text" Value="✎★"/>
-                                                    <Setter Property="Foreground" Value="{DynamicResource AccentBrush}"/>
                                                     <Setter Property="ToolTip" Value="{loc:Loc Updates.OverrideHint}"/>
                                                 </DataTrigger>
                                             </Style.Triggers>
                                         </Style>
-                                    </TextBlock.Style>
-                                </TextBlock>
+                                    </StackPanel.Style>
+                                    <Path Data="{DynamicResource IconEdit}" Width="12" Height="12" Stretch="Uniform"
+                                          Margin="0,0,2,0" VerticalAlignment="Center">
+                                        <Path.Style>
+                                            <Style TargetType="Path">
+                                                <Setter Property="Visibility" Value="Collapsed"/>
+                                                <Setter Property="Fill" Value="{DynamicResource AccentBrush}"/>
+                                                <Style.Triggers>
+                                                    <DataTrigger Binding="{Binding IsOverride}" Value="True">
+                                                        <Setter Property="Visibility" Value="Visible"/>
+                                                    </DataTrigger>
+                                                </Style.Triggers>
+                                            </Style>
+                                        </Path.Style>
+                                    </Path>
+                                    <Path Data="{DynamicResource IconStar}" Width="12" Height="12" Stretch="Uniform"
+                                          VerticalAlignment="Center">
+                                        <Path.Style>
+                                            <Style TargetType="Path">
+                                                <Setter Property="Fill" Value="{DynamicResource TextSecondaryBrush}"/>
+                                                <Style.Triggers>
+                                                    <DataTrigger Binding="{Binding IsBuiltIn}" Value="True">
+                                                        <Setter Property="Fill" Value="{DynamicResource AccentBrush}"/>
+                                                    </DataTrigger>
+                                                    <DataTrigger Binding="{Binding IsOverride}" Value="True">
+                                                        <Setter Property="Fill" Value="{DynamicResource AccentBrush}"/>
+                                                    </DataTrigger>
+                                                </Style.Triggers>
+                                            </Style>
+                                        </Path.Style>
+                                    </Path>
+                                </StackPanel>
                             </DataTemplate>
                         </DataGridTemplateColumn.CellTemplate>
                     </DataGridTemplateColumn>
@@ -322,7 +262,7 @@
                                 <!-- Правка доступна и для предопределённых (issue #321): изменение
                                      встроенной строки создаёт пользовательскую копию-переопределение,
                                      а «Восстановить типовые» возвращает предопределённый набор. -->
-                                <Button x:Name="EditButton" Style="{StaticResource SelectAllButtonStyle}"
+                                <Button x:Name="EditButton" Style="{StaticResource SelectAllButton}"
                                         Command="{Binding EditCommand}"
                                         ToolTip="{loc:Loc Updates.Edit}">
                                     <materialDesign:PackIcon Kind="PencilOutline" Width="16" Height="16"
@@ -335,11 +275,11 @@
                     <DataGridTemplateColumn Width="44" CanUserSort="False">
                         <DataGridTemplateColumn.CellTemplate>
                             <DataTemplate>
-                                <Button x:Name="DeleteButton" Style="{StaticResource SelectAllButtonStyle}"
+                                <Button x:Name="DeleteButton" Style="{StaticResource SelectAllButton}"
                                         Command="{Binding DeleteCommand}"
                                         ToolTip="{loc:Loc Updates.Delete}">
                                     <materialDesign:PackIcon Kind="TrashCanOutline" Width="16" Height="16"
-                                                             Foreground="#EF4444"/>
+                                                             Foreground="{DynamicResource ErrorBrush}"/>
                                 </Button>
                                 <!-- Предопределённые конфигурации не удаляются (issue #321):
                                      их можно только дополнить правкой или восстановить кнопкой
@@ -365,15 +305,15 @@
             </Grid.ColumnDefinitions>
 
             <StackPanel Grid.Column="0" Orientation="Horizontal" HorizontalAlignment="Left">
-                <Button Height="36" Style="{StaticResource PrimaryButtonStyle}" Click="OnAddConfigClick">
+                <Button Height="36" Style="{StaticResource PrimaryButton}" Click="OnAddConfigClick">
                     <StackPanel Orientation="Horizontal">
-                        <materialDesign:PackIcon Kind="Plus" Width="16" Height="16" Foreground="White"/>
-                        <TextBlock Text="{loc:Loc Updates.AddConfig}" Margin="6,0,0,0" VerticalAlignment="Center" Foreground="White"/>
+                        <materialDesign:PackIcon Kind="Plus" Width="16" Height="16"/>
+                        <TextBlock Text="{loc:Loc Updates.AddConfig}" Margin="6,0,0,0" VerticalAlignment="Center"/>
                     </StackPanel>
                 </Button>
                 <!-- Восстановление предопределённого набора (issue #321): убирает пользовательские
                      копии встроенных конфигураций, обычные пользовательские записи не трогает. -->
-                <Button Height="36" Margin="10,0,0,0" Style="{StaticResource OutlineButtonStyle}"
+                <Button Height="36" Margin="10,0,0,0" Style="{StaticResource SecondaryButton}" FontWeight="SemiBold"
                         Click="OnRestoreDefaultsClick">
                     <StackPanel Orientation="Horizontal">
                         <materialDesign:PackIcon Kind="Restore" Width="16" Height="16"/>
@@ -383,8 +323,8 @@
             </StackPanel>
 
             <StackPanel Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Right">
-                <Button Width="120" Height="36" Style="{StaticResource OutlineButtonStyle}" Click="OnClose_Click">
-                    <TextBlock Text="{loc:Loc Updates.Close}" VerticalAlignment="Center"/>
+                <Button Width="120" Height="36" Style="{StaticResource SecondaryButton}" FontWeight="SemiBold" Click="OnClose_Click">
+                    <TextBlock Text="{loc:Loc Common.Close}" VerticalAlignment="Center"/>
                 </Button>
             </StackPanel>
         </Grid>

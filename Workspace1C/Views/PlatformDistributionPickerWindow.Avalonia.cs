@@ -1,4 +1,4 @@
-#if LINUX
+﻿#if LINUX
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -39,7 +39,7 @@ namespace Workspace1C
             var title = new TextBlock
             {
                 Text = LocalizationManager.T("PlatformUpdate.DistributionPicker.Title"),
-                FontSize = 14,
+                FontSize = ThemeManager.FontSizeSubtitle,
                 FontWeight = FontWeight.SemiBold
             };
             var description = new TextBlock
@@ -101,7 +101,7 @@ namespace Workspace1C
 
             var listBorder = new Border
             {
-                CornerRadius = new CornerRadius(6),
+                CornerRadius = new CornerRadius(8),
                 Child = _optionsList
             };
             ThemeBrushes.Bind(listBorder, Border.BackgroundProperty, "CardBackgroundColorBrush");
@@ -109,20 +109,19 @@ namespace Workspace1C
 
             var cancel = new Button
             {
-                Content = IconHelper.IconAndText("IconClose", LocalizationManager.T("Common.Close"), 14, "TextPrimaryBrush"),
+                Content = IconHelper.IconAndText("IconClose", LocalizationManager.T("Common.Close"), 14, "SecondaryButtonTextBrush"),
                 IsCancel = true,
-                Padding = new Thickness(14, 6)
+                Padding = new Thickness(14, 6),
+                Margin = new Thickness(8, 0, 0, 0)
             };
-            cancel.Styled(ControlThemes.ModernButton);
-            ThemeBrushes.Bind(cancel, Button.BackgroundProperty, "ItemHoverBrush");
-            ThemeBrushes.Bind(cancel, Button.ForegroundProperty, "TextPrimaryBrush");
+            cancel.Styled(ControlThemes.SecondaryButton);
             cancel.Click += (_, _) => Close();
 
             var choose = new Button
             {
                 Content = LocalizationManager.T("PlatformUpdate.DistributionPicker.Choose"),
                 Padding = new Thickness(14, 6),
-                Margin = new Thickness(8, 0, 0, 0)
+                IsDefault = true
             };
             choose.Styled(ControlThemes.DialogConfirmButton);
             choose.Click += (_, _) =>
@@ -140,8 +139,10 @@ namespace Workspace1C
                 HorizontalAlignment = HorizontalAlignment.Right,
                 Margin = new Thickness(0, 12, 0, 0)
             };
-            buttons.Children.Add(cancel);
+            // Порядок кнопок приведён к конвенции проекта (issue #98): главная
+            // кнопка — слева, «Отмена» — справа (последней), как во всех окнах.
             buttons.Children.Add(choose);
+            buttons.Children.Add(cancel);
 
             var root = new Grid { Margin = new Thickness(16) };
             root.RowDefinitions.Add(new RowDefinition(GridLength.Auto));

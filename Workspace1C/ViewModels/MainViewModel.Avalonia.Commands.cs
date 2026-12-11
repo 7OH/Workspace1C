@@ -34,6 +34,10 @@ public partial class MainViewModel : ViewModelBase
 
     /// <summary>Запуск Конфигуратора с разовыми параметрами командной строки.</summary>
     public ICommand LaunchConfiguratorWithParamsCommand { get; private set; } = null!;
+
+    /// <summary>Запуск Конфигуратора с запросом имени и пароля вместо сохранённых (issue #48).</summary>
+    public ICommand LaunchConfiguratorWithAuthCommand { get; private set; } = null!;
+
     public ICommand EditInfobaseCommand { get; private set; } = null!;
     public ICommand AddInfobaseCommand { get; private set; } = null!;
     public ICommand DeleteInfobaseCommand { get; private set; } = null!;
@@ -54,8 +58,12 @@ public partial class MainViewModel : ViewModelBase
     public ICommand SortGroupsDescendingCommand { get; private set; } = null!;
     public ICommand SynchronizeWithIbasesCommand { get; private set; } = null!;
     public ICommand ToggleThemeCommand { get; private set; } = null!;
+    /// <summary>Переключить компактный режим (issue #146: быстрая кнопка на панели).</summary>
+    public ICommand ToggleCompactCommand { get; private set; } = null!;
     public ICommand ToggleRightPanelDetailsCommand { get; private set; } = null!;
     public ICommand ToggleSessionLaunchPanelCommand { get; private set; } = null!;
+    /// <summary>Скрепка «Текущей сессии»: закрепить/открепить значения (issue #156, A2).</summary>
+    public ICommand ToggleSessionPinCommand { get; private set; } = null!;
     public ICommand ExitCommand { get; private set; } = null!;
     public ICommand CopyConnectionStringCommand { get; private set; } = null!;
 
@@ -78,6 +86,9 @@ public partial class MainViewModel : ViewModelBase
     public ICommand QuickClearCacheCommand { get; private set; } = null!;
     public ICommand ClearCacheCommand { get; private set; } = null!;
     public ICommand ClearProgramCacheCommand { get; private set; } = null!;
+    public ICommand OpenProgramCacheFolderCommand { get; private set; } = null!;
+    public ICommand OpenUserCacheFolderCommand { get; private set; } = null!;
+    public ICommand CopyInfobaseIdCommand { get; private set; } = null!;
     public ICommand DumpInfobaseDtCommand { get; private set; } = null!;
     public ICommand DumpConfigurationCfCommand { get; private set; } = null!;
     public ICommand RefreshConfigurationInfoCommand { get; private set; } = null!;
@@ -102,10 +113,17 @@ public partial class MainViewModel : ViewModelBase
         ShowRecentCommand = new RelayCommand(() => IsListModeRecent = true);
         ShowRunningCommand = new RelayCommand(() => IsListModeRunning = true);
         LaunchEnterpriseCommand = new RelayCommand(_ => Launch(_launchVm.LaunchCommand, LaunchKind.Enterprise), _ => SelectedInfobase is not null);
-        LaunchConfiguratorCommand = new RelayCommand(_ => Launch(_launchVm.LaunchCommand, LaunchKind.Configurator), _ => SelectedInfobase is not null);
+        // Issue #180: для базы на веб-сервере Конфигуратор недоступен (как в штатном стартере 1С).
+        LaunchConfiguratorCommand = new RelayCommand(_ => Launch(_launchVm.LaunchCommand, LaunchKind.Configurator),
+            _ => ConfiguratorAvailability.IsConfiguratorAvailable(SelectedInfobase));
         LaunchEnterpriseWithParamsCommand = new RelayCommand(_ => LaunchWithParams(LaunchKind.Enterprise), _ => SelectedInfobase is not null);
-        LaunchEnterpriseWithAuthCommand = new RelayCommand(_ => LaunchWithAuth(), _ => SelectedInfobase is not null);
-        LaunchConfiguratorWithParamsCommand = new RelayCommand(_ => LaunchWithParams(LaunchKind.Configurator), _ => SelectedInfobase is not null);
+        LaunchEnterpriseWithAuthCommand = new RelayCommand(_ => LaunchWithAuth(LaunchKind.Enterprise), _ => SelectedInfobase is not null);
+        // Issue #180: все варианты запуска Конфигуратора недоступны для веб-базы.
+        LaunchConfiguratorWithParamsCommand = new RelayCommand(_ => LaunchWithParams(LaunchKind.Configurator),
+            _ => ConfiguratorAvailability.IsConfiguratorAvailable(SelectedInfobase));
+        // Запуск Конфигуратора с запросом авторизации (issue #48): SHIFT+хоткей Конфигуратора.
+        LaunchConfiguratorWithAuthCommand = new RelayCommand(_ => LaunchWithAuth(LaunchKind.Configurator),
+            _ => ConfiguratorAvailability.IsConfiguratorAvailable(SelectedInfobase));
         EditInfobaseCommand = new RelayCommand(p => EditInfobase(p as Infobase ?? SelectedInfobase), _ => SelectedInfobase is not null);
         AddInfobaseCommand = new RelayCommand(AddInfobase);
         DeleteInfobaseCommand = new RelayCommand(_ => DeleteInfobase(),
@@ -155,8 +173,11 @@ public partial class MainViewModel : ViewModelBase
         SortGroupsDescendingCommand = new RelayCommand(() => SortGroups(false));
         SynchronizeWithIbasesCommand = new RelayCommand(SynchronizeWithIbases);
         ToggleThemeCommand = new RelayCommand(ToggleTheme);
+        ToggleCompactCommand = new RelayCommand(() => ApplyCompactMode(!CompactMode));
         ToggleRightPanelDetailsCommand = new RelayCommand(() => ShowRightPanelDetails = !ShowRightPanelDetails);
         ToggleSessionLaunchPanelCommand = new RelayCommand(() => ShowSessionLaunchPanel = !ShowSessionLaunchPanel);
+        // Скрепка «Текущей сессии» (issue #156, S2): только runtime-состояние.
+        ToggleSessionPinCommand = new RelayCommand(() => IsSessionPinned = !IsSessionPinned);
         ExitCommand = new RelayCommand(ExitApplication);
         CopyConnectionStringCommand = new RelayCommand(_ => CopyConnectionString(), _ => SelectedInfobase is not null);
         // Экспорт видимого списка баз в CSV (0.3.9.91): команда не требует выделенной базы.
@@ -182,6 +203,18 @@ public partial class MainViewModel : ViewModelBase
         ClearCacheCommand = new RelayCommand(p => OpenCacheClean(OneCCacheKind.All, p as Infobase),
             p => p is Infobase ? true : Infobases.Count > 0);
         ClearProgramCacheCommand = new RelayCommand(_ => OpenCacheClean(OneCCacheKind.Program));
+        // «Открыть папку кеша» (issue #110): все найденные каталоги кеша базы —
+        // в файловом менеджере.
+        OpenProgramCacheFolderCommand = new RelayCommand(
+            p => OpenCacheFolder(OneCCacheKind.Program, p as Infobase),
+            p => p is Infobase ? true : Infobases.Count > 0);
+        OpenUserCacheFolderCommand = new RelayCommand(
+            p => OpenCacheFolder(OneCCacheKind.User, p as Infobase),
+            p => p is Infobase ? true : Infobases.Count > 0);
+        // Копирование ИД базы из строки состояния (issue #110).
+        CopyInfobaseIdCommand = new RelayCommand(
+            _ => CopyInfobaseId(),
+            _ => SelectedInfobase is { } ib && !string.IsNullOrWhiteSpace(ib.Id));
         DumpInfobaseDtCommand = new RelayCommand(DumpInfobaseDt);
         DumpConfigurationCfCommand = new RelayCommand(DumpConfigurationCf);
         RefreshConfigurationInfoCommand = new RelayCommand(RefreshConfigurationInfo);
@@ -322,7 +355,9 @@ public partial class MainViewModel : ViewModelBase
                 Title = b.Name,
                 Subtitle = string.Join(" · ",
                     new[] { b.GroupDisplay, b.ConnectionTypeDisplay, b.ServerDatabaseDisplay }
-                        .Where(s => !string.IsNullOrWhiteSpace(s) && s != "—"))
+                        .Where(s => !string.IsNullOrWhiteSpace(s) && s != "—")),
+                // Заметка базы (п.8, 1.0.0.90): текст карточки участвует в поиске.
+                SearchText = NoteSearchText(b)
             })
             .ToList();
 
@@ -343,6 +378,8 @@ public partial class MainViewModel : ViewModelBase
             ("palette.backup-scenarios", "Backup.ScenariosTitle", ShowBackupScenariosCommand),
             ("palette.exports", "Restore.Title", ShowExportsListCommand),
             ("palette.actual-releases", "Updates.ActualReleasesTitle", ShowActualReleasesCommand),
+            // Массовая загрузка cf через Конфигуратор (issue #106).
+            ("palette.mass-load-cf", "Main.BatchLoadCfCfg", MassLoadCfCommand),
         }
         .Select(c => new CommandPaletteItem
         {
@@ -373,11 +410,45 @@ public partial class MainViewModel : ViewModelBase
             "palette.backup-scenarios" => ShowBackupScenariosCommand,
             "palette.exports" => ShowExportsListCommand,
             "palette.actual-releases" => ShowActualReleasesCommand,
+            "palette.mass-load-cf" => MassLoadCfCommand,
             _ => null
         };
 
         if (command is { } cmd && cmd.CanExecute(null))
             cmd.Execute(null);
+    }
+
+    // ====================== Заметки базы (п.8, 1.0.0.90) ======================
+
+    private ICommand? _showBaseNotesCommand;
+
+    /// <summary>
+    /// Команда «Заметки базы»: markdown-карточка (для кого база, контакты, особенности
+    /// обновления) и зашифрованные секреты внешних сервисов (п.8, 1.0.0.90).
+    /// </summary>
+    public ICommand ShowBaseNotesCommand =>
+        _showBaseNotesCommand ??= new RelayCommand(
+            _ => ShowBaseNotes(),
+            _ => SelectedInfobase != null);
+
+    /// <summary>Открывает окно «Заметки базы» для выбранной базы (Avalonia/Linux).</summary>
+    private void ShowBaseNotes()
+    {
+        var ib = SelectedInfobase;
+        if (ib is null)
+            return;
+        try
+        {
+            var win = new BaseNotesWindow(ib);
+            win.ShowDialogSync(OwnerWindow());
+        }
+        catch (Exception ex)
+        {
+            _logger.Error("Ошибка открытия окна «Заметки базы»", ex);
+            _dialog.ShowError(
+                string.Format(LocalizationManager.T("Notes.OpenError"), ex.Message),
+                LocalizationManager.T("Notes.Title"));
+        }
     }
 
     // ====================== Дублирование ИБ (файловой и серверной) ======================
@@ -396,6 +467,22 @@ public partial class MainViewModel : ViewModelBase
 
     /// <summary>Клонирует выбранную базу: файловая — копия каталога, серверная — клон на сервере.</summary>
     private async void ExecuteCloneInfobase()
+    {
+        // v100114: прямой async void (вне обёртки RelayCommand) — исключение не должно
+        // ронять приложение: журнал + диалог ошибки.
+        try
+        {
+            await ExecuteCloneInfobaseCoreAsync();
+        }
+        catch (Exception ex)
+        {
+            _logger.Error("Ошибка дублирования базы", ex);
+            _dialog.ShowError(ex.Message, LocalizationManager.T("Clone.Title"));
+        }
+    }
+
+    /// <summary>Тело дублирования базы (см. <see cref="ExecuteCloneInfobase"/>).</summary>
+    private async System.Threading.Tasks.Task ExecuteCloneInfobaseCoreAsync()
     {
         var source = SelectedInfobase;
         if (source?.Connection is null)
@@ -476,6 +563,7 @@ public partial class MainViewModel : ViewModelBase
             _allInfobases.Insert(index + 1, clone);
         else
             _allInfobases.Add(clone);
+        Workspace1C.Services.Audit.AuditHub.Write(Workspace1C.Services.Audit.AuditActions.InfobaseAdd, clone.Name, true);
 
         OnPropertyChanged(nameof(Infobases));
         SaveSilently();
@@ -543,6 +631,7 @@ public partial class MainViewModel : ViewModelBase
             _allInfobases.Insert(index + 1, clone);
         else
             _allInfobases.Add(clone);
+        Workspace1C.Services.Audit.AuditHub.Write(Workspace1C.Services.Audit.AuditActions.InfobaseAdd, clone.Name, true);
 
         OnPropertyChanged(nameof(Infobases));
         SaveSilently();
@@ -556,6 +645,125 @@ public partial class MainViewModel : ViewModelBase
                 LocalizationManager.T("CloneServer.DoneFormat"),
                 request.CloneName, request.Server, request.DatabaseName),
             LocalizationManager.T("CloneServer.Title"));
+    }
+
+    // ====================== Тестовая копия (п.10, 1.0.0.92) ======================
+
+    private ICommand? _testDeployCommand;
+
+    /// <summary>
+    /// Команда «Развернуть тестовую копию» (п.10, 1.0.0.92): мастер параметров тестовой базы
+    /// → <see cref="TestDeployService"/> (выгрузка .dt → создание/обновление → загрузка →
+    /// регламенты → признаки отличия → группа «Тест») → новая/обновлённая запись списка.
+    /// </summary>
+    public ICommand TestDeployCommand =>
+        _testDeployCommand ??= new RelayCommand(
+            async _ => await ExecuteShowTestDeployAsync(SelectedInfobase),
+            _ => SelectedInfobase?.Connection?.Type is ConnectionType.File or ConnectionType.ClientServer);
+
+    private System.Threading.Tasks.Task ExecuteShowTestDeployAsync(Infobase source)
+    {
+        // Функция редакции ПРО (docs/pro/PRO-EDITION.md): без лицензии — окно «Лицензия».
+        if (!Workspace1C.Services.Licensing.ProGate.Ensure(Workspace1C.Services.Licensing.ProFeature.TestDeploy))
+            return System.Threading.Tasks.Task.CompletedTask;
+        if (source?.Connection is null)
+            return System.Threading.Tasks.Task.CompletedTask;
+
+        // Issue #79: окно развёртывания показывается НЕМОДАЛЬНО (по аналогии с
+        // «Серверы 1С») — пока копия создаётся, можно открыть базу и работать.
+        // Одно окно на базу-источник: повторный вызов активирует существующее.
+        var desktopLifetime = Avalonia.Application.Current?.ApplicationLifetime
+            as Avalonia.Controls.ApplicationLifetimes.IClassicDesktopStyleApplicationLifetime;
+        var existingWindow = desktopLifetime?.Windows
+            .OfType<Workspace1C.TestDeployWindow>()
+            .FirstOrDefault(w => ReferenceEquals(w.Source, source));
+        if (existingWindow is not null)
+        {
+            existingWindow.Activate();
+            return System.Threading.Tasks.Task.CompletedTask;
+        }
+
+        var window = new Workspace1C.TestDeployWindow(source, _allInfobases.ToList(), _groups.ToList());
+        window.DeployCompleted += ApplyTestDeployResult;
+        window.Show();
+        return System.Threading.Tasks.Task.CompletedTask;
+    }
+
+    /// <summary>
+    /// Применяет результат успешного развёртывания из немодального окна (issue #79):
+    /// добавляет/обновляет тестовую базу в списке, группу «Тест», сохраняет и
+    /// показывает итоговое сообщение. Пост-обработка идентична прежней модальной.
+    /// </summary>
+    private void ApplyTestDeployResult(Workspace1C.TestDeployWindow window)
+    {
+        var source = window.Source;
+        var result = window.DeployResult;
+        if (result is null)
+            return;
+        var target = result.Target;
+        if (target is null)
+            return;
+
+        try
+        {
+            if (result.TargetCreated)
+            {
+                // Убираем запись-тёзку (переименованную тестовую копию) и добавляем новую.
+                foreach (var twin in _allInfobases
+                             .Where(b => b is not null && TestDeployPlanner.MatchesTargetName(
+                                 target.Name, b.Name, allowPrefixed: true))
+                             .ToList())
+                    _allInfobases.Remove(twin);
+
+                var index = _allInfobases.IndexOf(source);
+                if (index >= 0)
+                    _allInfobases.Insert(index + 1, target);
+                else
+                    _allInfobases.Add(target);
+            }
+            else if (result.TargetUpdated)
+            {
+                var index = _allInfobases.IndexOf(target);
+                if (index >= 0)
+                    _allInfobases[index] = target;
+                else
+                    _allInfobases.Add(target);
+            }
+
+            if (window.CreatedGroup is not null &&
+                !_groups.Any(g => string.Equals(g.Name, window.CreatedGroup.Name, StringComparison.OrdinalIgnoreCase)))
+            {
+                _groups.Add(window.CreatedGroup);
+            }
+
+            OnPropertyChanged(nameof(Infobases));
+            SaveSilently();
+            SaveGroupsSilently();
+            RebuildTree();
+            SelectedInfobase = target;
+            RefreshRunningFlags();
+            _logger.Info($"[testdeploy] «{source.Name}» → «{target.Name}» ({(result.TargetCreated ? "создана" : "обновлена")})");
+
+            // Issue #79 (комментарий 7OH 2026-11-05): DoneCreated/DoneUpdated содержат {0} —
+            // имя тестовой базы; раньше показывалось без string.Format («не подставило имя
+            // в сообщение»). Единая точка форматирования — TestDeployService.DoneMessage.
+            var doneMessage = TestDeployService.DoneMessage(result);
+            if (result.Warnings.Count > 0)
+            {
+                _dialog.ShowWarning(
+                    doneMessage + "\n\n" + string.Join("\n", result.Warnings),
+                    LocalizationManager.T("TestDeploy.Title"));
+            }
+            else
+            {
+                _dialog.ShowInfo(doneMessage, LocalizationManager.T("TestDeploy.Title"));
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.Error("Ошибка применения результата развёртывания тестовой копии", ex);
+            _dialog.ShowError(ex.Message, LocalizationManager.T("TestDeploy.Title"));
+        }
     }
 }
 #endif

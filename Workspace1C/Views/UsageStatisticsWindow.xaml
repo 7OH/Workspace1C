@@ -4,7 +4,7 @@
         xmlns:loc="clr-namespace:Workspace1C.Localization"
         xmlns:materialDesign="http://materialdesigninxaml.net/winfx/xaml/themes"
         Icon="{StaticResource AppIcon}"
-        Height="640" Width="1080" MinHeight="480" MinWidth="820"
+        Height="620" Width="1000" MinHeight="480" MinWidth="820"
         WindowStartupLocation="CenterOwner"
         ShowInTaskbar="False"
         Background="{DynamicResource ContentBackgroundBrush}">
@@ -53,6 +53,7 @@
 
         <!-- Таблица статистики по базам -->
         <DataGrid x:Name="BasesGrid" Grid.Row="3"
+                  ScrollViewer.HorizontalScrollBarVisibility="Auto"
                   AutoGenerateColumns="False" IsReadOnly="True"
                   HeadersVisibility="Column" CanUserAddRows="False" CanUserDeleteRows="False"
                   SelectionMode="Single" SelectionUnit="FullRow"
@@ -61,7 +62,7 @@
                   AlternatingRowBackground="{DynamicResource CardBackgroundBrush}"
                   BorderThickness="1" BorderBrush="{DynamicResource BorderBrush}">
             <DataGrid.CellStyle>
-                <Style TargetType="DataGridCell">
+                <Style TargetType="DataGridCell" BasedOn="{StaticResource {x:Type DataGridCell}}">
                     <Setter Property="VerticalContentAlignment" Value="Center"/>
                     <Setter Property="BorderThickness" Value="0"/>
                     <Setter Property="Padding" Value="0"/>
@@ -105,7 +106,7 @@
                 <ItemsControl ItemsSource="{Binding DayOfWeekBars}">
                     <ItemsControl.ItemTemplate>
                         <DataTemplate>
-                            <TextBlock FontFamily="Consolas" FontSize="12" Margin="0,1"
+                            <TextBlock FontFamily="{DynamicResource UiMonospaceFontFamily}" FontSize="12" Margin="0,1"
                                        Text="{Binding}"/>
                         </DataTemplate>
                     </ItemsControl.ItemTemplate>
@@ -117,11 +118,10 @@
         <StackPanel Grid.Row="5" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,14,0,0">
             <Button x:Name="CloseButton" Style="{StaticResource ModernButton}"
                     Background="{DynamicResource ItemHoverBrush}" Padding="12,5" MinWidth="110"
+                    IsCancel="True"
                     Click="OnClose_Click">
                 <StackPanel Orientation="Horizontal">
-                    <materialDesign:PackIcon Kind="Close" Width="14" Height="14"
-                        Foreground="{DynamicResource TextPrimaryBrush}"
-                        VerticalAlignment="Center"/>
+                    <Path Data="{DynamicResource IconClose}" Stretch="Uniform" Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" Width="14" Height="14" VerticalAlignment="Center"/>
                     <TextBlock Text="{loc:Loc Common.Close}" Margin="6,0,0,0"
                                VerticalAlignment="Center"/>
                 </StackPanel>

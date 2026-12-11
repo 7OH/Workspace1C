@@ -59,10 +59,10 @@
          поэтому AssemblyVersion/FileVersion/Version ограничены 4 частями, а точная
          пользовательская версия «0.3.1.1» задаётся через InformationalVersion
          и выводится в заголовок окна. -->
-    <Version>1.0.0.46</Version>
-    <AssemblyVersion>1.0.0.46</AssemblyVersion>
-    <FileVersion>1.0.0.46</FileVersion>
-    <InformationalVersion>1.0.0.46</InformationalVersion>
+    <Version>1.0.2.9</Version>
+    <AssemblyVersion>1.0.2.9</AssemblyVersion>
+    <FileVersion>1.0.2.9</FileVersion>
+    <InformationalVersion>1.0.2.9</InformationalVersion>
     <!-- RID/SelfContained только при publish, чтобы обычный dotnet run/build не ломался -->
     <PublishReadyToRun>false</PublishReadyToRun>
     <DebugType>embedded</DebugType>
@@ -88,14 +88,14 @@
   </PropertyGroup>
 
   <ItemGroup Condition="'$(BuildLinux)' != 'true' and $([MSBuild]::IsOSPlatform('Windows'))">
-    <!-- Тестам нужны чистые функции протокола и сборки строки подключения. Публичными
-         их делать незачем: за пределами сборки они не имеют смысла. -->
-    <InternalsVisibleTo Include="Workspace1C.Tests" />
     <!-- Linux-подсистема автообновления собирается только на Linux (#if LINUX). Явно
          исключаем из Windows-сборки, чтобы она не попадала в компиляцию WPF. -->
     <Compile Remove="Services\UpdateService.Avalonia.cs" />
     <Compile Remove="Services\ManualUpdateWindow.Avalonia.cs" />
     <Compile Remove="Services\UpdateProgressWindow.Avalonia.cs" />
+    <!-- Окно «Синхронизация настроек» (п.9, 1.0.0.91): Avalonia-версия не собирается
+         в Windows/WPF-сборке (нет Avalonia), используется кодовая WPF-версия. -->
+    <Compile Remove="Views\SettingsSyncWindow.Avalonia.cs" />
   </ItemGroup>
 
   <!-- WPF-ресурсы иконок (embedded, только Windows) -->
@@ -114,6 +114,12 @@
   <ItemGroup Condition="'$(BuildLinux)' != 'true' and $([MSBuild]::IsOSPlatform('Windows'))">
     <ApplicationDefinition Remove="App.xaml" />
     <Page Include="App.xaml" SubType="Designer" Generator="MSBuild:Compile" />
+  </ItemGroup>
+
+  <!-- Тестам нужны внутренние члены обеих сборок (Windows и Linux): правило выбора
+       версии платформы и разбор ibases.v8i проверяются на обеих платформах. -->
+  <ItemGroup>
+    <InternalsVisibleTo Include="Workspace1C.Tests" />
   </ItemGroup>
 
   <!-- Пакеты: общие для обеих платформ -->
@@ -245,6 +251,17 @@
     <!-- Командная палитра (Ctrl+K): WPF code-behind исключается, Avalonia-версия
          (CommandPaletteWindow.Avalonia.cs) подключается глобом ниже. -->
     <Compile Remove="Views\CommandPaletteWindow.xaml.cs" />
+    <!-- Окно «Заметки базы» (п.8, 1.0.0.90): WPF code-behind исключается, Avalonia-версия
+         (BaseNotesWindow.Avalonia.cs) подключается глобом *Window.Avalonia.cs ниже. -->
+    <Compile Remove="Views\BaseNotesWindow.xaml.cs" />
+    <!-- Окно «Синхронизация настроек» (п.9, 1.0.0.91): WPF-реализация (кодовая, #if WINDOWS)
+         исключается из Linux-сборки; подключается Avalonia-версия
+         SettingsSyncWindow.Avalonia.cs глобом *Window.Avalonia.cs ниже. -->
+    <Compile Remove="Views\SettingsSyncWindow.cs" />
+    <!-- Окно «Развернуть тестовую копию» (п.10, 1.0.0.92): WPF-реализация (кодовая,
+         #if WINDOWS) исключается из Linux-сборки; подключается Avalonia-версия
+         TestDeployWindow.Avalonia.cs глобом *Window.Avalonia.cs ниже. -->
+    <Compile Remove="Views\TestDeployWindow.cs" />
     <!-- Окно разблокировки приватных баз (0.3.9.85): WPF code-behind исключается,
          Avalonia-версия (PrivateBasesUnlockWindow.Avalonia.cs) подключается глобом ниже. -->
     <Compile Remove="Views\PrivateBasesUnlockWindow.xaml.cs" />
@@ -254,6 +271,14 @@
     <!-- Окно пакетного обновления из хранилищ (0.3.9.88): WPF code-behind исключается,
          Avalonia-версия (RepositoryBatchUpdateWindow.Avalonia.cs) подключается глобом ниже. -->
     <Compile Remove="Views\RepositoryBatchUpdateWindow.xaml.cs" />
+    <!-- Окно массовых операций по списку баз (issue #91): WPF code-behind и разметка
+         исключаются, Avalonia-версия (BatchOperationsWindow.Avalonia.cs) подключается
+         глобом ниже. -->
+    <Compile Remove="Views\BatchOperationsWindow.xaml.cs" />
+    <!-- Окно «Массовая загрузка cf через Конфигуратор» (issue #106): WPF code-behind
+         и разметка исключаются, Avalonia-версия (MassLoadCfWindow.Avalonia.cs)
+         подключается глобом ниже. -->
+    <Compile Remove="Views\MassLoadCfWindow.xaml.cs" />
     <!-- Окно «Центр обслуживания» (0.3.9.89): WPF code-behind исключается,
          Avalonia-версия (MaintenanceCenterWindow.Avalonia.cs) подключается глобом ниже. -->
     <Compile Remove="Views\MaintenanceCenterWindow.xaml.cs" />
@@ -263,6 +288,14 @@
     <!-- Окно «Серверы 1С» (0.3.9.124): WPF code-behind исключается, Avalonia-версия
          (ServerMonitorWindow.Avalonia.cs) подключается глобом *Window.Avalonia.cs ниже. -->
     <Compile Remove="Views\ServerMonitorWindow.xaml.cs" />
+    <!-- Диалог «Регламентные задания сервера» (v100112, F1): WPF code-behind
+         исключается, Avalonia-версия (ServerJobsWindow.Avalonia.cs) подключается
+         глобом *Window.Avalonia.cs ниже. -->
+    <Compile Remove="Views\ServerJobsWindow.xaml.cs" />
+    <!-- Диалог «Что нового» после обновления (v100112, F3): WPF code-behind
+         исключается, Avalonia-версия (WhatsNewWindow.Avalonia.cs) подключается
+         глобом *Window.Avalonia.cs ниже. -->
+    <Compile Remove="Views\WhatsNewWindow.xaml.cs" />
     <!-- Окно «Управление службами» и его диалог «Настроить» (issue #11): WPF code-behind
          исключается, Avalonia-версии (ServicesWindow.Avalonia.cs / ServicesPickerWindow.Avalonia.cs)
          подключаются глобом *Window.Avalonia.cs ниже. -->
@@ -286,6 +319,10 @@
          WPF code-behind исключается, Avalonia-версия (RacInfobaseDropWindow.Avalonia.cs)
          подключается глобом *Window.Avalonia.cs ниже. -->
     <Compile Remove="Views\RacInfobaseDropWindow.xaml.cs" />
+    <!-- Диалог повтора удаления информационной базы (issue #69): WPF code-behind
+         исключается, Avalonia-версия (RacInfobaseDropRetryWindow.Avalonia.cs)
+         подключается глобом *Window.Avalonia.cs ниже. -->
+    <Compile Remove="Views\RacInfobaseDropRetryWindow.xaml.cs" />
     <!-- Окно редактирования сервера справочника «Сервера управления» (issue #3):
          WPF code-behind исключается, Avalonia-версия (ServerEditWindow.Avalonia.cs)
          подключается глобом *Window.Avalonia.cs ниже. -->
@@ -299,6 +336,9 @@
          глобом *Window.Avalonia.cs ниже; разметка ClusterImportWindow.axaml собирается
          Avalonia-компилятором автоматически (как BaseSelectionWindow.axaml). -->
     <Compile Remove="Views\ClusterImportWindow.xaml.cs" />
+    <!-- Окно «Миграция баз» (1.0.0.51, issue #41): WPF code-behind исключается, Avalonia-версия
+         (ClusterMigrationWindow.Avalonia.cs) подключается глобом *Window.Avalonia.cs ниже. -->
+    <Compile Remove="Views\ClusterMigrationWindow.xaml.cs" />
     <!-- Окно «Детали регламентного задания» (0.3.9.178, цикл 0.3.9.176–179): WPF code-behind
          исключается, Avalonia-версия (JobDetailsWindow.Avalonia.cs) подключается глобом
          *Window.Avalonia.cs ниже. -->
@@ -307,6 +347,10 @@
          исключается, Avalonia-версия (ConnectionReplaceWindow.Avalonia.cs) подключается
          глобом *Window.Avalonia.cs ниже. -->
     <Compile Remove="Views\ConnectionReplaceWindow.xaml.cs" />
+    <!-- Окно «Сменить платформу» (issue #54, переработка): WPF code-behind исключается,
+         Avalonia-версия (PlatformChangeWindow.Avalonia.cs) подключается глобом
+         *Window.Avalonia.cs ниже. -->
+    <Compile Remove="Views\PlatformChangeWindow.xaml.cs" />
     <!-- Окно «Хранилище конфигурации» (0.3.9.128): WPF code-behind исключается,
          Avalonia-версия (RepositoryBrowserWindow.Avalonia.cs) подключается глобом
          *Window.Avalonia.cs ниже; окно прогресса RepositoryProgressWindow.cs под
@@ -333,9 +377,12 @@
     <!-- Кастомные контролы (WPF) исключаем, но возвращаем Avalonia-версии (*.Avalonia.cs) -->
     <Compile Remove="Controls\**\*.cs" />
     <Compile Include="Controls\*.Avalonia.cs" />
-    <!-- Конвертеры (WPF) исключаем, но возвращаем Avalonia-версии (Converters/Avalonia/*) -->
+    <!-- Конвертеры (WPF) исключаем, но возвращаем Avalonia-версии (Converters/Avalonia/*).
+         Общий (платформенно-независимый) расчёт геометрии полосы строки-папки
+         (issue #145) подключается явно — он нужен и Avalonia-разметке. -->
     <Compile Remove="Converters\**\*.cs" />
     <Compile Include="Converters\Avalonia\*.cs" />
+    <Compile Include="Converters\GroupRowStripeLayout.cs" />
     <!-- Темы (WPF) исключаем; вместо них полный ThemeManager.Avalonia.cs
          (подключается автоматически дефолтным глобом). -->
     <Compile Remove="Themes\ThemeManager.cs" />
@@ -347,6 +394,13 @@
          достижимость); используется и Windows (WPF), и Linux (Avalonia) — подключается
          явно (имя не совпадает с глобом *.Avalonia.cs). -->
     <Compile Include="ViewModels\RevealPlanner.cs" />
+    <!-- SelectionOccurrenceBuilder (issue #187): построение вхождений цели восстановления
+         последней строки по текущему дереву; обе платформы — подключается явно. -->
+    <Compile Include="ViewModels\SelectionOccurrenceBuilder.cs" />
+    <!-- Состав блока «Информация о подключении» (issue #138, 1.0.1.84): чистая логика
+         без WPF-зависимостей, используется и Windows, и Linux — подключается явно
+         (имя не совпадает с глобом *.Avalonia.cs). -->
+    <Compile Include="ViewModels\ConnectionInfoPresenter.cs" />
     <!-- MainViewModel.Avalonia.cs разбит на partial-файлы по ответственности
          (имена «MainViewModel.Avalonia.*.cs» не совпадают с глобом *.Avalonia.cs),
          поэтому каждый добавляется явно. -->
@@ -368,6 +422,10 @@
     <Compile Include="ViewModels\BookmarkSlotHelper.cs" />
     <!-- Чистая модель строки окна выбора баз (выборочный экспорт/импорт): обе платформы. -->
     <Compile Include="ViewModels\BaseSelectionItem.cs" />
+    <!-- Точечное обновление узла «Закреплённые» (issue #173): общая логика Windows и
+         Linux, без платформенных зависимостей — подключается явно (не попадает под
+         глоб *.Avalonia.cs). -->
+    <Compile Include="ViewModels\PinnedSectionSync.cs" />
     <!-- Командная палитра (Ctrl+K): чистая логика фильтрации и выбора, без
          платформенных зависимостей; подключается явно по той же причине. -->
     <Compile Include="ViewModels\CommandPaletteViewModel.cs" />
@@ -405,6 +463,10 @@
     <!-- Список учётных записей ИТС в MainViewModel (issue #333): общий partial-файл
          обеих платформ; подключается явно по той же причине. -->
     <Compile Include="ViewModels\MainViewModel.ItsAccounts.cs" />
+    <!-- Секция выделения последней строки в MainViewModel (issue #187): общий
+         partial-файл обеих платформ; подключается явно (на Linux глоб
+         ViewModels\**\*.cs исключён, а имя не совпадает с *.Avalonia.cs). -->
+    <Compile Include="ViewModels\MainViewModel.SelectionScope.cs" />
     <!-- Индикатор фоновых загрузок в MainViewModel (issue #334/#360/#359): общий
          partial-файл обеих платформ (без WPF-зависимостей); подключается явно
          (имя не совпадает с глобом *.Avalonia.cs). -->
@@ -476,6 +538,14 @@
          платформенных зависимостей, используется обеими платформами — на Linux
          подключается явно (имя не совпадает с глобом *.Avalonia.cs). -->
     <Compile Include="ViewModels\RepositoryBatchUpdateViewModel.cs" />
+    <!-- ViewModel массовых операций по списку баз (issue #91): чистый .NET без
+         платформенных зависимостей, используется обеими платформами — на Linux
+         подключается явно (имя не совпадает с глобом *.Avalonia.cs). -->
+    <Compile Include="ViewModels\BatchOperationsViewModel.cs" />
+    <!-- ViewModel окна «Массовая загрузка cf через Конфигуратор» (issue #106): чистый
+         .NET без WPF-зависимостей, подключается явно (имя не совпадает с глобом
+         *.Avalonia.cs). -->
+    <Compile Include="ViewModels\MassLoadCfViewModel.cs" />
     <!-- ViewModel окна «Центр обслуживания» (0.3.9.89): чистый .NET без
          платформенных зависимостей, используется обеими платформами — на Linux
          подключается явно (имя не совпадает с глобом *.Avalonia.cs). -->
@@ -485,6 +555,10 @@
          (имя не совпадает с глобом *.Avalonia.cs). -->
     <Compile Remove="ViewModels\MainViewModel.HtmlReport.cs" />
     <Compile Include="ViewModels\MainViewModel.HtmlReport.cs" />
+    <!-- Заметки баз (п.8, 1.0.0.90): общая часть вью-модели (хранилище заметок,
+         текст для поиска, чистка удалённых баз) — без платформенных зависимостей,
+         на Linux подключается явно (имя не совпадает с глобом *.Avalonia.cs). -->
+    <Compile Include="ViewModels\MainViewModel.Notes.cs" />
     <!-- ViewModels окна «Инспектор процессов 1С» (0.3.9.93): чистый .NET без
          платформенных зависимостей, используются обеими платформами — на Linux
          подключаются явно (имена не совпадают с глобом *.Avalonia.cs). -->
@@ -511,6 +585,12 @@
          без платформенных зависимостей, используются обеими платформами — на Linux
          подключаются явно (имена не совпадают с глобом *.Avalonia.cs). -->
     <Compile Include="ViewModels\ServerMonitorViewModel.cs" />
+    <!-- Результат диалога повтора удаления базы из кластера (issue #69): чистый .NET,
+         обе платформы — на Linux подключается явно (имя не совпадает с глобом). -->
+    <Compile Include="ViewModels\DropRetryResult.cs" />
+    <!-- Контракт области прогресса удаления базы из кластера (issue #205): чистый .NET,
+         обе платформы — на Linux подключается явно (имя не совпадает с глобом). -->
+    <Compile Include="ViewModels\IInfobaseDropProgress.cs" />
     <Compile Include="ViewModels\RacClusterRow.cs" />
     <Compile Include="ViewModels\RacProcessRow.cs" />
     <Compile Include="ViewModels\RacSessionRow.cs" />
@@ -526,6 +606,10 @@
          *.Avalonia.cs). -->
     <Compile Include="ViewModels\RacJobRow.cs" />
     <Compile Include="ViewModels\RacJobFilterRow.cs" />
+    <!-- ViewModel диалога «Регламентные задания сервера» (v100112, F1): чистый .NET
+         без WPF-зависимостей, используется обеими платформами — на Linux подключается
+         явно (имя не совпадает с глобом *.Avalonia.cs). -->
+    <Compile Include="ViewModels\ServerJobsViewModel.cs" />
     <!-- Строка вкладки «Базы» (issue #3): чистая модель — на Linux подключается
          явно (имя не совпадает с глобом *.Avalonia.cs). -->
     <Compile Include="ViewModels\RacInfobaseRow.cs" />
@@ -535,9 +619,28 @@
          чистый .NET без WPF-зависимостей, используется и Windows, и Linux. -->
     <Compile Include="ViewModels\ClusterImportViewModel.cs" />
     <Compile Include="ViewModels\ClusterImportRow.cs" />
+    <!-- Вью-модель окна «Миграция между кластерами 1С» (issue #41, переработка):
+         чистый .NET без WPF-зависимостей, используется и Windows, и Linux;
+         подключается явно (имя не совпадает с глобом *.Avalonia.cs). -->
+    <Compile Include="ViewModels\SettingsSyncViewModel.cs" />
+    <!-- ViewModel мастера «Развернуть тестовую копию» (п.10, 1.0.0.92): чистый .NET без
+         WPF-зависимостей, используется обеими платформами — на Linux подключается явно
+         (имя не совпадает с глобом *.Avalonia.cs). -->
+    <Compile Include="ViewModels\TestDeployViewModel.cs" />
+    <Compile Include="ViewModels\ClusterMigrationViewModel.cs" />
+    <Compile Include="ViewModels\ClusterMigrationRow.cs" />
+    <!-- ViewModel и строка диалога «Выбор переменной» подстановок сценариев (issue #67):
+         чистый .NET без WPF-зависимостей, используются и Windows, и Linux; подключаются
+         явно (имя не совпадает с глобом *.Avalonia.cs; работы Авалония-окна
+         ScriptTokenPickerWindow создают их напрямую). -->
+    <Compile Include="ViewModels\ScriptTokenPickerViewModel.cs" />
     <!-- Вью-модель окна «Заменить в строках подключения…» (0.3.9.189, функция 6):
          чистый .NET без WPF-зависимостей, используется и Windows, и Linux. -->
     <Compile Include="ViewModels\ConnectionReplaceViewModel.cs" />
+    <!-- Вью-модель окна «Сменить платформу» (issue #54, переработка): чистый .NET без
+         WPF-зависимостей, используется и Windows, и Linux; подключается явно
+         (имя не совпадает с глобом *.Avalonia.cs). -->
+    <Compile Include="ViewModels\PlatformChangeViewModel.cs" />
     <!-- Мост функции 6 в MainViewModel (0.3.9.189): общий для обеих платформ файл,
          имя не совпадает с глобом *.Avalonia.cs, добавляется явно. Платформенный хук
          (MainViewModel.ConnectionReplace.Avalonia.cs) подхватывается глобом *.Avalonia.cs. -->
@@ -548,6 +651,15 @@
          глобом *.Avalonia.cs; Windows-хук (MainViewModel.CustomActions.Windows.cs) собирается
          под #if WINDOWS дефолтным глобом SDK. -->
     <Compile Include="ViewModels\MainViewModel.CustomActions.cs" />
+    <!-- Мост группы «Мои программы» в MainViewModel (issue #91): общий для обеих платформ
+         файл, имя не совпадает с глобом *.Avalonia.cs, добавляется явно. Платформенный хук
+         (MainViewModel.CustomPrograms.Avalonia.cs) подхватывается глобом *.Avalonia.cs;
+         Windows-хук (MainViewModel.CustomPrograms.Windows.cs) собирается под #if WINDOWS
+         дефолтным глобом SDK. -->
+    <Compile Include="ViewModels\MainViewModel.CustomPrograms.cs" />
+    <!-- VM редактора группы «Мои программы» (issue #91): чистый .NET без WPF-зависимостей,
+         используется и Windows, и Linux — на Linux подключается явно. -->
+    <Compile Include="ViewModels\CustomProgramsViewModel.cs" />
     <!-- VM редактора и строки списка пользовательских действий (0.3.9.195, функция 7):
          чистый .NET без WPF-зависимостей, используются и Windows, и Linux — на Linux
          подключаются явно (имена не совпадают с глобом *.Avalonia.cs). -->
@@ -563,7 +675,52 @@
          платформенных зависимостей, используются обеими платформами — на Linux
          подключаются явно (имена не совпадают с глобом *.Avalonia.cs). -->
     <Compile Include="ViewModels\UsageStatisticsViewModel.cs" />
+    <!-- Новые функции 1.0.0.69+: общий partial команд MainViewModel (Linux) и ViewModel окон. -->
+    <Compile Include="ViewModels\MainViewModel.Avalonia.Features.cs" />
+    <Compile Include="ViewModels\EventLogViewModel.cs" />
+    <Compile Include="ViewModels\SharedListsViewModel.cs" />
+    <Compile Include="ViewModels\TelegramBotViewModel.cs" />
+    <!-- Окно «Лицензия» редакции ПРО 2.x (docs/pro/PRO-EDITION.md): общая ViewModel обеих платформ. -->
+    <Compile Include="ViewModels\LicenseViewModel.cs" />
+    <!-- Окно «Как купить ПРО-версию» (актуальная 1.0.1.54): общая ViewModel обеих платформ. -->
+    <Compile Include="ViewModels\HowToBuyViewModel.cs" />
+    <!-- Debounce-хранилище CTS сохранения настроек (issue #96): чистый хелпер без WPF;
+         подключается и на Linux, иначе не компилируются SettingsSaveDebouncerTests. -->
+    <Compile Include="ViewModels\SettingsSaveDebouncer.cs" />
+    <Compile Include="ViewModels\DbmsBackupViewModel.cs" />
+    <Compile Include="ViewModels\ServerAlertsViewModel.cs" />
+    <Compile Include="ViewModels\WebPublishViewModel.cs" />
+    <Compile Include="ViewModels\TechLogViewModel.cs" />
+    <Compile Include="ViewModels\GitVersioningViewModel.cs" />
+    <Compile Include="ViewModels\ExtensionsViewModel.cs" />
+    <Compile Include="ViewModels\InfobaseUsersViewModel.cs" />
+    <Compile Include="ViewModels\ScheduledJobsViewModel.cs" />
     <Compile Include="ViewModels\UsageStatisticsRowViewModel.cs" />
+    <!-- Анализ технологического журнала (1.0.0.86, п.4): чистая ViewModel окна анализа
+         и слой парсера ТЖ (TechLogParser) — обе платформы; на Linux подключаются явно. -->
+    <Compile Include="ViewModels\TechLogAnalysisViewModel.cs" />
+    <!-- Мониторинг лицензий (1.0.0.87, п.5): модель программной лицензии, строка
+         вкладки «Лицензии» и сервисы (ring/licensetool, сводка и порог) — чистый .NET
+         без платформенных зависимостей, используются обеими платформами — на Linux
+         подключаются явно паттерном Remove+Include (как TechLogParser). -->
+    <Compile Remove="Models\ProgramLicense.cs" />
+    <Compile Include="Models\ProgramLicense.cs" />
+    <Compile Remove="ViewModels\RacLicensedSessionRow.cs" />
+    <Compile Include="ViewModels\RacLicensedSessionRow.cs" />
+    <Compile Remove="Services\RingLicenseService.cs" />
+    <Compile Include="Services\RingLicenseService.cs" />
+    <Compile Remove="Services\LicenseManager.cs" />
+    <Compile Include="Services\LicenseManager.cs" />
+    <Compile Remove="Services\TechLogParser\TechLogEvent.cs" />
+    <Compile Include="Services\TechLogParser\TechLogEvent.cs" />
+    <Compile Remove="Services\TechLogParser\TechLogQuery.cs" />
+    <Compile Include="Services\TechLogParser\TechLogQuery.cs" />
+    <Compile Remove="Services\TechLogParser\TechLogReader.cs" />
+    <Compile Include="Services\TechLogParser\TechLogReader.cs" />
+    <Compile Remove="Services\TechLogParser\TechLogAnalyzer.cs" />
+    <Compile Include="Services\TechLogParser\TechLogAnalyzer.cs" />
+    <Compile Remove="Services\TechLogParser\TechLogCsvBuilder.cs" />
+    <Compile Include="Services\TechLogParser\TechLogCsvBuilder.cs" />
     <!-- ViewModels окна «Сравнение конфигураций» (0.3.9.99, функция №9): чистый .NET
          без платформенных зависимостей, используется обеими платформами — на Linux
          подключается явно (имя не совпадает с глобом *.Avalonia.cs). -->
@@ -606,6 +763,14 @@
          платформенных зависимостей, используется обеими платформами — на Linux
          подключается явно (имя не совпадает с глобом *.Avalonia.cs). -->
     <Compile Include="ViewModels\UtilitiesMenuEditorViewModel.cs" />
+    <!-- ViewModel редактора структуры меню трея (issue #62): чистый .NET без
+         WPF-зависимостей, используется и Windows, и Linux; подключается явно
+         (имя не совпадает с глобом *.Avalonia.cs). -->
+    <Compile Include="ViewModels\TrayMenuEditorViewModel.cs" />
+    <!-- ViewModel редактора структуры контекстного меню базы (issue #56): чистый .NET
+         без платформенных зависимостей, используется обеими платформами — на Linux
+         подключается явно (имя не совпадает с глобом *.Avalonia.cs). -->
+    <Compile Include="ViewModels\ContextMenuEditorViewModel.cs" />
     <!-- Клонирование клиент-серверной ИБ (0.3.9.100, функция №10): модель запроса
          и чистые сервисы планировщика/оркестратора — используются и Windows,
          и Linux; на Linux подключаются явно паттерном Remove+Include. -->
@@ -752,5 +917,52 @@
     <!-- Этап 5: полноценные Linux-реализации сервисов 1С (*.Linux.cs включаются
          автоматически дефолтным глобом; WPF-файлы исключены выше). -->
   </ItemGroup>
+
+  <!--
+    Редакция ПРО (open-core, docs/pro/PRO-EDITION.md). Если рядом с репозиторием лежит
+    клон приватного Workspace1C.Pro, его исходники компилируются в ту же сборку и
+    определяется символ PRO_MODULES. Без него собирается бесплатная редакция — никаких
+    изменений в сборке.
+
+    Поиск клона (первое найденное):
+      1. явное свойство -p:ProSourceDir=<путь к src\>;
+      2. ..\..\Workspace1C.Pro\src — репозитории-соседи в одной рабочей папке
+         (g:\h\Workspace1C\Workspace1C + g:\h\Workspace1C\Workspace1C.Pro);
+      3. ..\Workspace1C.Pro\src — клон внутри каталога проекта.
+  -->
+  <PropertyGroup>
+    <!-- Порядок важен: каждый следующий путь проверяется, только если предыдущий
+         не найден (иначе первое безусловное присваивание «съедало» бы остальные). -->
+    <ProSourceDir Condition="'$(ProSourceDir)' == '' And Exists('$(MSBuildThisFileDirectory)..\..\Workspace1C.Pro\src\ProModules.cs')">$(MSBuildThisFileDirectory)..\..\Workspace1C.Pro\src\</ProSourceDir>
+    <ProSourceDir Condition="'$(ProSourceDir)' == '' And Exists('$(MSBuildThisFileDirectory)..\Workspace1C.Pro\src\ProModules.cs')">$(MSBuildThisFileDirectory)..\Workspace1C.Pro\src\</ProSourceDir>
+    <!-- Значение по умолчанию — только для понятного сообщения в журнале, когда
+         клон не найден (HasProModules всё равно проверяет наличие ProModules.cs). -->
+    <ProSourceDir Condition="'$(ProSourceDir)' == ''">$(MSBuildThisFileDirectory)..\..\Workspace1C.Pro\src\</ProSourceDir>
+    <!-- Путь можно передать без завершающего разделителя (-p:ProSourceDir=...\src);
+         ProSourceDir из командной строки — глобальное свойство, его нельзя
+         перезаписать, поэтому нормализуем в отдельное ProSourceDirFull. -->
+    <ProSourceDirFull Condition="'$(ProSourceDir)' != '' And !HasTrailingSlash('$(ProSourceDir)')">$(ProSourceDir)\</ProSourceDirFull>
+    <ProSourceDirFull Condition="'$(ProSourceDirFull)' == ''">$(ProSourceDir)</ProSourceDirFull>
+    <!-- CommunityEdition=true — явный опт-ин публичной редакции (скрипты передают
+         его при -AllowCommunity / ALLOW_COMMUNITY=1): модули не включаются, даже
+         если клон ПРО найден. -->
+    <HasProModules Condition="Exists('$(ProSourceDirFull)ProModules.cs') And '$(CommunityEdition)' != 'true'">true</HasProModules>
+    <!-- Всегда определённое значение: скрипты и CI читают его через -getProperty. -->
+    <HasProModules Condition="'$(HasProModules)' == ''">false</HasProModules>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(HasProModules)' == 'true'">
+    <DefineConstants>$(DefineConstants);PRO_MODULES</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(HasProModules)' == 'true'">
+    <Compile Include="$(ProSourceDirFull)**\*.cs" Link="Pro\%(RecursiveDir)%(Filename)%(Extension)" />
+  </ItemGroup>
+
+  <!-- Явная строка в журнале сборки: сразу видно, вошла ли редакция ПРО в бинарь. -->
+  <Target Name="ReportProModules" BeforeTargets="CoreCompile">
+    <Message Condition="'$(HasProModules)' == 'true'" Importance="high"
+             Text="ПРО: модули найдены ($(ProSourceDirFull)) — сборка с PRO_MODULES." />
+    <Message Condition="'$(HasProModules)' != 'true'" Importance="high"
+             Text="ПРО: модули не найдены ($(ProSourceDirFull)) — собирается бесплатная редакция без функций 2.x." />
+  </Target>
 
 </Project>

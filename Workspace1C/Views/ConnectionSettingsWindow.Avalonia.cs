@@ -1,7 +1,8 @@
-#if LINUX
+﻿#if LINUX
 using System;
 using System.Collections.Generic;
 using System.IO;
+using Avalonia.Reactive;
 using Avalonia.Controls.Primitives;
 using Avalonia;
 using Avalonia.Controls;
@@ -72,17 +73,37 @@ namespace Workspace1C
             _initialTab = initialTab;
             // Размеры и базовый кегль по разметке (ConnectionSettingsWindow.xaml:13).
             Title = LocalizationManager.T("ConnectionSettings.Title");
-            Width = 760;
-            Height = 780;
-            MinWidth = 680;
-            MinHeight = 680;
+            // issue #93: окно стало ниже — вкладка «Запуск» разложена на две
+            // под-вкладки, прежняя высота 800/минимум 780 была избыточной.
+            // Issue #119 (T3): целевой стартовый размер из таблицы 1.4 (паритет с WPF);
+            // MinHeight = 640 не меняется — его держит страховка Issue55AdaptiveLayout.
+            Width = 900;
+            Height = 660;
+            MinWidth = 760;
+            MinHeight = 640;
             FontSize = 13;
+
+            // issue #71 (комментарий 7OH «Я всё ещё могу сжать настройки почти до нуля»):
+            // гарантированный зажим размера окна к MinWidth/MinHeight при ЛЮБОМ способе
+            // изменения — та же защита, что и у окна «Настройки».
+            this.GetObservable(ClientSizeProperty).Subscribe(new PropertyObserver<Size>(size =>
+            {
+                if (MinWidth > 0 && size.Width < MinWidth)
+                    Width = MinWidth;
+                if (MinHeight > 0 && size.Height < MinHeight)
+                    Height = MinHeight;
+            }));
 
             _dialogs = AppServices.GetRequiredService<IDialogService>();
             _linkRepository = AppServices.GetRequiredService<IInfobaseRepository>();
             _configTypesStore = AppServices.GetRequiredService<ICustomConfigTypesStore>();
             _updatesService = AppServices.GetRequiredService<IOneCUpdatesService>();
             _logger = AppServices.GetRequiredService<IAppLogger>();
+
+            // issue #71 (последний комментарий RizvanShikhammatov «нельзя ли запоминать
+            // размеры этого окна?»): восстановление сохранённых размеров окна (до показа);
+            // сохранение — при закрытии (OnWindowClosed). Зажим к MinWidth/MinHeight — выше.
+            RestoreSavedWindowSize();
 
             _viewModel = new ConnectionSettingsViewModel(groups);
             _viewModel.SetInstalledPlatformVersions(installedPlatformVersions ?? new List<string>());
@@ -165,8 +186,47 @@ namespace Workspace1C
         /// <summary>Отписка от событий при закрытии окна — не держать ссылки (issue #36).</summary>
         private void OnWindowClosed(object? sender, EventArgs e)
         {
+            // issue #71: запоминание размера окна «Настройка информационной базы».
+            SaveWindowSize();
             _viewModel.PropertyChanged -= OnViewModelPropertyChanged;
             Closed -= OnWindowClosed;
+        }
+
+        // ---- Запоминание размеров окна «Настройка информационной базы» (issue #71) ----
+
+        /// <summary>
+        /// Восстанавливает сохранённые размеры окна: 0 в настройках — стартовый размер
+        /// из разметки; иначе зажим к MinWidth/MinHeight. Чтение через репозиторий
+        /// настроек (окно не имеет MainViewModel).
+        /// </summary>
+        private void RestoreSavedWindowSize()
+        {
+            var settings = _linkRepository.LoadSettings();
+            var width = WindowSizeStore.ApplyMin(settings.ConnectionSettingsWindowWidth, MinWidth);
+            var height = WindowSizeStore.ApplyMin(settings.ConnectionSettingsWindowHeight, MinHeight);
+            // issue #93: старые сохранённые высоты (окно было 800) зажимаются
+            // к новой стартовой высоте — окно Свойств откроется компактным.
+            if (height > 680) height = 680;
+            if (width > 0) Width = width;
+            if (height > 0) Height = height;
+        }
+
+        /// <summary>
+        /// Сохраняет фактические размеры окна при закрытии (issue #71): только в обычном
+        /// состоянии окна и не ниже минимумов. Пишется через репозиторий (мутация
+        /// LoadSettings → SaveSettings); чтобы очередь сохранений кэша главного VM не
+        /// затирала эти поля, кэш синхронизируется в MainViewModel.SaveSettingsSilently.
+        /// </summary>
+        private void SaveWindowSize()
+        {
+            if (WindowState != Avalonia.Controls.WindowState.Normal)
+                return;
+            if (!(Bounds.Width >= MinWidth && Bounds.Height >= MinHeight))
+                return;
+            var settings = _linkRepository.LoadSettings();
+            WindowSizeStore.SaveSize(settings, WindowSizeStore.StoredWindowKind.ConnectionSettings,
+                Bounds.Width, Bounds.Height);
+            _linkRepository.SaveSettings(settings);
         }
 
         /// <summary>Возвращает отредактированную информационную базу.</summary>
@@ -212,11 +272,14 @@ namespace Workspace1C
             return combo;
         }
 
-        /// <summary>Сетка «подпись / поле»: колонка подписей и остаток под поле.</summary>
+        /// <summary>Сетка «подпись / поле»: колонка подписей и остаток под поле.
+        /// Колонка подписей Auto с минимумом LabelColumn (issue #55): чекбоксы
+        /// «Размер вручную» и «Приватная база» стоят в ней и при узком окне
+        /// обрезались — текст должен влиять на ширину колонки.</summary>
         private static Grid FieldsGrid(int rows)
         {
             var grid = new Grid();
-            grid.ColumnDefinitions.Add(new ColumnDefinition(new GridLength(LabelColumn)));
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto, MinWidth = LabelColumn });
             grid.ColumnDefinitions.Add(new ColumnDefinition(new GridLength(1, GridUnitType.Star)));
             for (var i = 0; i < rows; i++)
                 grid.RowDefinitions.Add(new RowDefinition(GridLength.Auto));
@@ -231,12 +294,14 @@ namespace Workspace1C
         private static void Place(Grid grid, int row, string labelKey, Control control,
             string? visibilityPath = null, VerticalAlignment labelAlignment = VerticalAlignment.Center)
         {
+            // Issue #61: подпись поля формы — единая кисть FormLabelBrush.
             var label = new TextBlock
             {
                 Text = LocalizationManager.T(labelKey),
                 VerticalAlignment = labelAlignment,
                 Margin = new Thickness(0, 3)
             };
+            Themes.ThemeBrushes.Bind(label, TextBlock.ForegroundProperty, "FormLabelBrush");
             Grid.SetRow(label, row);
             Grid.SetColumn(label, 0);
             grid.Children.Add(label);
@@ -355,7 +420,7 @@ namespace Workspace1C
                         }
                     }
                 },
-                Padding = new Thickness(10, 4),
+                Padding = new Thickness(12, 4),
                 VerticalAlignment = VerticalAlignment.Center
             };
             button.Styled(ControlThemes.SecondaryButton);
@@ -477,7 +542,14 @@ namespace Workspace1C
         {
             var tab = new TabItem
             {
-                Content = new ScrollViewer { Content = content, VerticalScrollBarVisibility = ScrollBarVisibility.Auto }
+                // Горизонтальная прокрутка отключена (issue #71): окно не сужается
+                // меньше MinWidth, поэтому содержимое всегда помещается по ширине.
+                Content = new ScrollViewer
+                {
+                    Content = content,
+                    VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                    HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled
+                }
             };
             tab.Styled(ControlThemes.ConnTabItem);
 
@@ -536,10 +608,10 @@ namespace Workspace1C
             {
                 Width = 40,
                 Height = 40,
-                CornerRadius = new CornerRadius(10),
+                CornerRadius = new CornerRadius(12),
                 Margin = new Thickness(0, 0, 12, 0),
                 VerticalAlignment = VerticalAlignment.Center,
-                Child = IconHelper.MakeIcon("IconDatabase", 22, Brushes.White)
+                Child = IconHelper.MakeIcon("IconDatabase", UiMetrics.IconHeader, Brushes.White)
             };
             Themes.ThemeBrushes.Bind(iconBox, Border.BackgroundProperty, "AccentBrush");
 
@@ -549,10 +621,15 @@ namespace Workspace1C
                 FontSize = 18,
                 FontWeight = FontWeight.SemiBold
             };
+            // Issue #61: заголовок окна — первичный текст темы (FormLabelBrush).
+            Themes.ThemeBrushes.Bind(title, TextBlock.ForegroundProperty, "FormLabelBrush");
             var subtitle = new TextBlock
             {
                 Text = LocalizationManager.T("Connection.HeaderSubtitle"),
                 FontSize = 12,
+                // Перенос (issue #55): при уменьшении ширины окна подзаголовок шапки
+                // переносится, а не обрезается правым краем.
+                TextWrapping = TextWrapping.Wrap,
                 Margin = new Thickness(0, 2, 0, 0)
             };
             Themes.ThemeBrushes.Bind(subtitle, TextBlock.ForegroundProperty, "TextSecondaryBrush");
@@ -614,6 +691,25 @@ namespace Workspace1C
             var tabs = new TabControl { TabStripPlacement = Dock.Left };
             tabs.Styled(ControlThemes.ConnTabControl);
 
+            // Диагностика issue #94: зависание «Отмена» возникает только после
+            // посещения вкладки «Идентификатор» — логируем выбор вкладок, чтобы по
+            // трейсу /tmp/cm_modal_trace.log (гейт CM_MODAL_TRACE=1) было видно,
+            // какая вкладка посещалась перед зависанием.
+            tabs.SelectionChanged += (_, _) =>
+            {
+                if (tabs.SelectedItem is TabItem selected &&
+                    selected.Header is StackPanel header &&
+                    header.Children.Count > 1 &&
+                    header.Children[1] is TextBlock headerText)
+                {
+                    ModalCloseTrace.Log($"ConnectionSettings: выбрана вкладка «{headerText.Text}»");
+                }
+                else
+                {
+                    ModalCloseTrace.Log($"ConnectionSettings: выбрана вкладка #{tabs.SelectedIndex}");
+                }
+            };
+
             // Значков MaterialDesign в Linux-сборке нет, поэтому взяты ближайшие
             // из словаря автора: LanConnect это IconNetwork, SourceBranch это
             // IconMerge, PlayCircleOutline это IconPlay, Chip это IconMonitor,
@@ -645,7 +741,13 @@ namespace Workspace1C
             // баз, полученный запросом в СУБД, не держа его в комментариях.
             var manualSizeCheck = new CheckBox
             {
-                Content = LocalizationManager.T("Connection.ManualSizeLabel"),
+                // Метка в TextBlock с переносом (issue #55): в колонке подписей
+                // чекбокс обрезал текст при узком окне.
+                Content = new TextBlock
+                {
+                    Text = LocalizationManager.T("Connection.ManualSizeLabel"),
+                    TextWrapping = TextWrapping.Wrap
+                },
                 VerticalAlignment = VerticalAlignment.Center,
                 Margin = new Thickness(0, 3)
             };
@@ -668,7 +770,11 @@ namespace Workspace1C
             // предложит задать пароль.
             var privateCheck = new CheckBox
             {
-                Content = LocalizationManager.T("Connection.PrivateBase"),
+                Content = new TextBlock
+                {
+                    Text = LocalizationManager.T("Connection.PrivateBase"),
+                    TextWrapping = TextWrapping.Wrap
+                },
                 VerticalAlignment = VerticalAlignment.Center,
                 Margin = new Thickness(0, 3)
             };
@@ -723,7 +829,7 @@ namespace Workspace1C
             var addBtn = new Button
             {
                 Content = LocalizationManager.T("Connection.AddTag"),
-                Padding = new Thickness(10, 4),
+                Padding = new Thickness(12, 4),
                 Margin = new Thickness(6, 0, 0, 0),
                 VerticalAlignment = VerticalAlignment.Center
             };
@@ -755,7 +861,7 @@ namespace Workspace1C
                 remove.Click += (_, _) => _viewModel.RemoveTag(chipTag);
                 _tagChipsPanel.Children.Add(new Border
                 {
-                    CornerRadius = new CornerRadius(10),
+                    CornerRadius = new CornerRadius(12),
                     Padding = new Thickness(8, 3),
                     Margin = new Thickness(0, 0, 6, 4),
                     Child = new StackPanel
@@ -812,7 +918,7 @@ namespace Workspace1C
                     Spacing = 6,
                     Children =
                     {
-                        IconHelper.MakeIcon("IconCopy", 15, "SecondaryButtonTextBrush"),
+                        IconHelper.MakeIcon("IconCopy", UiMetrics.IconControl, "SecondaryButtonTextBrush"),
                         new TextBlock
                         {
                             Text = LocalizationManager.T("Connection.PasteString"),
@@ -976,7 +1082,7 @@ namespace Workspace1C
             };
             var dblBox = new ComboBox
             {
-                Width = 220,
+                MinWidth = 220,
                 HorizontalAlignment = HorizontalAlignment.Left,
                 Margin = new Thickness(0, 0, 0, 4)
             };
@@ -985,13 +1091,17 @@ namespace Workspace1C
                 LocalizationManager.T("Connection.DblClickGlobal"),
                 LocalizationManager.T("Connection.DefaultLaunchEnterprise"),
                 LocalizationManager.T("Connection.DefaultLaunchConfigurator"),
-                LocalizationManager.T("Connection.DblClickNone")
+                LocalizationManager.T("Connection.DblClickNone"),
+                // Issue #120 (v1.0.1.55): действие «Активировать окно» — переход к
+                // открытому окну Предприятия/Конфигуратора (7OH, обсуждение issue).
+                LocalizationManager.T("Connection.DblClickActivate")
             };
             dblBox.SelectedIndex = (_viewModel.DoubleClickAction ?? string.Empty).Trim() switch
             {
                 Workspace1C.Models.DoubleClickAction.Enterprise => 1,
                 Workspace1C.Models.DoubleClickAction.Configurator => 2,
                 Workspace1C.Models.DoubleClickAction.None => 3,
+                Workspace1C.Models.DoubleClickAction.ActivateWindow => 4,
                 _ => 0
             };
             dblBox.SelectionChanged += (_, _) =>
@@ -1001,6 +1111,7 @@ namespace Workspace1C
                     1 => Workspace1C.Models.DoubleClickAction.Enterprise,
                     2 => Workspace1C.Models.DoubleClickAction.Configurator,
                     3 => Workspace1C.Models.DoubleClickAction.None,
+                    4 => Workspace1C.Models.DoubleClickAction.ActivateWindow,
                     _ => Workspace1C.Models.DoubleClickAction.Default
                 };
             };
@@ -1048,7 +1159,10 @@ namespace Workspace1C
             postCmd.Padding = new Thickness(8, 6);
             ToolTip.SetTip(postCmd, LocalizationManager.T("Launch.PostCommandTooltip"));
 
-            var content = new StackPanel
+            // issue #93: содержимое вкладки «Запуск» разделено на две под-вкладки:
+            // «Режим запуска клиента» (карточки выбора режима) и «События»
+            // (двойной щелчок, внешняя обработка, команды до/после запуска).
+            var eventsContent = new StackPanel
             {
                 Children =
                 {
@@ -1061,7 +1175,14 @@ namespace Workspace1C
                     preLabel,
                     preCmd,
                     postLabel,
-                    postCmd,
+                    postCmd
+                }
+            };
+
+            var modeContent = new StackPanel
+            {
+                Children =
+                {
                     OptionCard("LaunchMode", "IsAutoMode", "Connection.LaunchAuto", "Connection.LaunchAutoHint", wrapHint: true),
                     OptionCard("LaunchMode", "IsThinClient", "Connection.LaunchThin", "Connection.LaunchThinHint", wrapHint: true),
                     OptionCard("LaunchMode", "IsThickClient", "Connection.LaunchThickManaged", "Connection.LaunchThickManagedHint", wrapHint: true),
@@ -1072,7 +1193,32 @@ namespace Workspace1C
                     Hint(bindingPath: "LaunchModeHint")
                 }
             };
-            return Group("IconApplication", "Connection.GroupLaunchMode", content);
+
+            var launchTabs = new TabControl { Margin = new Thickness(0, 4, 0, 0) };
+            launchTabs.Styled(ControlThemes.SettingsSubTabControl);
+            launchTabs.Items.Add(LaunchSubTab("Connection.LaunchSubtab.Mode", modeContent));
+            launchTabs.Items.Add(LaunchSubTab("Connection.LaunchSubtab.Events", eventsContent));
+            return launchTabs;
+        }
+
+        /// <summary>
+        /// Под-вкладка внутри вкладки «Запуск» (issue #93): заголовок из локализации,
+        /// содержимое в собственной прокрутке — как у SubTab окна настроек.
+        /// </summary>
+        private static TabItem LaunchSubTab(string titleKey, Control content)
+        {
+            var tab = new TabItem
+            {
+                Header = new TextBlock { Text = LocalizationManager.T(titleKey) },
+                Content = new ScrollViewer
+                {
+                    Content = content,
+                    Padding = new Thickness(8, 4, 4, 4),
+                    VerticalScrollBarVisibility = ScrollBarVisibility.Auto
+                }
+            };
+            tab.Styled(ControlThemes.SettingsSubTabItem);
+            return tab;
         }
 
         private Control BuildBitnessTab()
@@ -1083,7 +1229,7 @@ namespace Workspace1C
                 ? "Connection.OsLinux64Text"
                 : "Connection.OsLinux32Text", margin: new Thickness(2, 2, 0, 0));
             if (!Environment.Is64BitOperatingSystem)
-                osHint.Foreground = new SolidColorBrush(Color.Parse("#DC2626"));
+                ThemeBrushes.Bind(osHint, TextBlock.ForegroundProperty, "ErrorBrush");
 
             var content = new StackPanel
             {
@@ -1203,9 +1349,9 @@ namespace Workspace1C
             url.Bind(TextBlock.TextProperty, new Binding("LinkUrl"));
 
             var bind = SecondaryButton("IconLink", "Conn.LinkBind", OnBindConfigLink_Click);
-            bind.Padding = new Thickness(10, 5);
+            bind.Padding = new Thickness(12, 4);
             var clear = SecondaryButton("IconDelete", "Conn.LinkClear", OnClearConfigLink_Click);
-            clear.Padding = new Thickness(10, 5);
+            clear.Padding = new Thickness(12, 4);
             clear.Bind(Button.IsEnabledProperty, new Binding("HasLink"));
 
             var actions = new StackPanel
@@ -1241,11 +1387,11 @@ namespace Workspace1C
             // Значок обновления зелёный, как в разметке (xaml:996).
             var generate = SecondaryButton("IconRefresh", "Connection.GenerateId",
                 () => _viewModel.Id = Guid.NewGuid().ToString("D"), "Connection.GenerateIdTooltip",
-                iconBrush: new SolidColorBrush(Color.Parse("#22C55E")));
-            generate.Padding = new Thickness(10, 5);
+                iconBrush: Themes.ThemeBrushes.Get("SuccessBrush", "#16A34A"));
+            generate.Padding = new Thickness(12, 4);
             generate.Margin = new Thickness(0, 0, 8, 0);
             var copy = SecondaryButton("IconCopy", "Connection.CopyId", OnCopyId_Click, "Connection.CopyIdTooltip");
-            copy.Padding = new Thickness(10, 5);
+            copy.Padding = new Thickness(12, 4);
 
             // Произвольные поля базы (issue #6): таблица «№ | Значение поля» с кнопками
             // Добавить/Изменить/Удалить и открытием списка сценариев.
@@ -1259,9 +1405,10 @@ namespace Workspace1C
             var additionalHint = Hint("Connection.AdditionalFieldsDescription", margin: new Thickness(0, 0, 0, 8), fontSize: 11);
 
             // Шапка таблицы «№ | Значение поля» (issue #6): у ListBox штатной шапки нет,
-            // поэтому рисуем свою строку над списком — контрастный акцентный фон и тёмный
-            // жирный текст (как у акцентных кнопок). Ширины колонок совпадают с шаблоном
-            // строк списка (48 и *), чтобы шапка выравнивалась с данными.
+            // поэтому рисуем свою строку над списком — акцентный фон и контрастный
+            // акценту жирный текст (TextOnAccentBrush, как у акцентных кнопок; аудит UI
+            // P0-1 — ButtonTextBrush на синем акценте давал лишь 4.05:1). Ширины колонок
+            // совпадают с шаблоном строк списка (48 и *), чтобы шапка выравнивалась.
             var additionalHeader = new Grid
             {
                 ColumnDefinitions =
@@ -1278,7 +1425,7 @@ namespace Workspace1C
                 VerticalAlignment = VerticalAlignment.Center,
                 Margin = new Thickness(8, 3, 0, 3)
             };
-            Themes.ThemeBrushes.Bind(headerNumber, TextBlock.ForegroundProperty, "ButtonTextBrush");
+            Themes.ThemeBrushes.Bind(headerNumber, TextBlock.ForegroundProperty, "TextOnAccentBrush");
             Grid.SetColumn(headerNumber, 0);
             additionalHeader.Children.Add(headerNumber);
             var headerValue = new TextBlock
@@ -1289,7 +1436,7 @@ namespace Workspace1C
                 VerticalAlignment = VerticalAlignment.Center,
                 Margin = new Thickness(8, 3, 0, 3)
             };
-            Themes.ThemeBrushes.Bind(headerValue, TextBlock.ForegroundProperty, "ButtonTextBrush");
+            Themes.ThemeBrushes.Bind(headerValue, TextBlock.ForegroundProperty, "TextOnAccentBrush");
             Grid.SetColumn(headerValue, 1);
             additionalHeader.Children.Add(headerValue);
             var additionalHeaderBorder = new Border
@@ -1308,8 +1455,15 @@ namespace Workspace1C
             };
             additionalList.Bind(ListBox.ItemsSourceProperty, new Binding(nameof(ConnectionSettingsViewModel.AdditionalFields)));
             additionalList.Bind(ListBox.SelectedItemProperty, new Binding(nameof(ConnectionSettingsViewModel.SelectedAdditionalField)));
+            // Issue #94: при закрытии окна Avalonia переразбирает контейнеры и вызывает
+            // шаблон с row == null — без проверки падает NRE и обрывается цепочка закрытия.
             additionalList.ItemTemplate = new FuncDataTemplate<AdditionalFieldRow>((row, _) =>
             {
+                if (row is null)
+                {
+                    return new TextBlock();
+                }
+
                 var grid = new Grid
                 {
                     ColumnDefinitions =
@@ -1348,20 +1502,20 @@ namespace Workspace1C
             });
 
             var add = SecondaryButton("IconPlus", "Connection.AdditionalFieldsAdd", OnAddAdditionalField_Click,
-                "Connection.AdditionalFieldsAddTooltip", iconBrush: new SolidColorBrush(Color.Parse("#22C55E")));
-            add.Padding = new Thickness(10, 5);
+                "Connection.AdditionalFieldsAddTooltip", iconBrush: Themes.ThemeBrushes.Get("SuccessBrush", "#16A34A"));
+            add.Padding = new Thickness(12, 4);
             add.Margin = new Thickness(0, 0, 8, 0);
             var edit = SecondaryButton("IconEdit", "Connection.AdditionalFieldsEdit", OnEditAdditionalField_Click,
                 "Connection.AdditionalFieldsEditTooltip");
-            edit.Padding = new Thickness(10, 5);
+            edit.Padding = new Thickness(12, 4);
             edit.Margin = new Thickness(0, 0, 8, 0);
             var remove = SecondaryButton("IconDelete", "Connection.AdditionalFieldsDelete", OnRemoveAdditionalField_Click,
-                "Connection.AdditionalFieldsDeleteTooltip", iconBrush: new SolidColorBrush(Color.Parse("#EF4444")));
-            remove.Padding = new Thickness(10, 5);
+                "Connection.AdditionalFieldsDeleteTooltip", iconBrush: Themes.ThemeBrushes.Get("ErrorBrush", "#DC2626"));
+            remove.Padding = new Thickness(12, 4);
             remove.Margin = new Thickness(0, 0, 8, 0);
             var scenarios = SecondaryButton("IconScript", "Connection.AdditionalFieldsScenarios", OnOpenScenarios_Click,
                 "Connection.AdditionalFieldsScenariosTooltip");
-            scenarios.Padding = new Thickness(10, 5);
+            scenarios.Padding = new Thickness(12, 4);
 
             return new StackPanel
             {
@@ -1611,6 +1765,16 @@ namespace Workspace1C
             if (!string.IsNullOrWhiteSpace(platformVersion))
                 sb.AppendLine().AppendLine($"Версия платформы базы: {platformVersion}");
 
+            // Хост и разрядность безопасного пути (issue #154): при отказе видно, искали ли
+            // коннектор в 64-битном или 32-битном PowerShell. Подсказка о регистрации нужна
+            // только когда COM реально использовался.
+            var host = ConfigurationInfoService.LastUsedHost;
+            if (!string.IsNullOrWhiteSpace(host))
+                sb.AppendLine().AppendLine(string.Format(
+                    LocalizationManager.T("Connection.DetectUsedHostFormat"), host));
+            if (!string.IsNullOrWhiteSpace(progId))
+                sb.AppendLine().AppendLine(LocalizationManager.T("Connection.DetectBitnessHint"));
+
             // Если имя коннектора не соответствует версии платформы базы (например, V85
             // для базы 8.3.x), поясняем причину и подсказываем решение (issue #174).
             if (!ConfigurationInfoService.ProgIdMatchesPlatform(progId, platformVersion))
@@ -1725,6 +1889,9 @@ namespace Workspace1C
         /// <summary>«Добавить»: модальное окно ввода значения (ESC закрывает, фокус в поле).</summary>
         private void OnAddAdditionalField_Click()
         {
+            // Диагностика issue #94: вложенный синхронный диалог из вкладки «Идентификатор» —
+            // кандидат на «висящий» внутренний PushFrame при закрытии окна.
+            ModalCloseTrace.Log("ConnectionSettings: открываю вложенный NameInputWindow (Добавить произвольное поле)");
             var dialog = new NameInputWindow(
                 LocalizationManager.T("Connection.AdditionalFieldEditTitle"),
                 LocalizationManager.T("Connection.AdditionalFieldEditLabel"),
@@ -1745,12 +1912,16 @@ namespace Workspace1C
                     LocalizationManager.T("Connection.AdditionalFieldsTitle"));
                 return;
             }
+            // Диагностика issue #94: вложенный синхронный диалог из вкладки «Идентификатор» —
+            // кандидат на «висящий» внутренний PushFrame при закрытии окна.
+            ModalCloseTrace.Log("ConnectionSettings: открываю вложенный NameInputWindow (Изменить произвольное поле)");
             var dialog = new NameInputWindow(
                 LocalizationManager.T("Connection.AdditionalFieldEditTitle"),
                 LocalizationManager.T("Connection.AdditionalFieldEditLabel"),
                 LocalizationManager.T("Common.Ok"),
                 row.Value);
             dialog.ShowDialogSync(this);
+            ModalCloseTrace.Log("ConnectionSettings: вложенный NameInputWindow закрыт");
             if (dialog.Result is not null)
                 _viewModel.ReplaceAdditionalField(row, dialog.Result);
         }
@@ -1766,6 +1937,19 @@ namespace Workspace1C
         {
             var win = new ScriptScenariosWindow();
             win.ShowSync(this);
+        }
+
+        /// <summary>Показывает окно модально (синхронно).</summary>
+        public bool ShowSync(Window? owner = null) => ShowDialogSync(owner);
+
+        /// <summary>Наблюдатель за значением свойства (паттерн Avalonia-окон; без System.Reactive).</summary>
+        private sealed class PropertyObserver<T> : IObserver<T>
+        {
+            private readonly Action<T> _apply;
+            public PropertyObserver(Action<T> apply) => _apply = apply;
+            public void OnCompleted() { }
+            public void OnError(Exception error) { }
+            public void OnNext(T value) => _apply(value);
         }
     }
 }

@@ -11,7 +11,7 @@
         xmlns:loc="clr-namespace:Workspace1C.Localization"
         xmlns:app="clr-namespace:Workspace1C"
         Icon="{StaticResource AppIcon}"
-        Height="620" Width="1060" MinHeight="440" MinWidth="860"
+        Height="620" Width="1000" MinHeight="440" MinWidth="860"
         WindowStartupLocation="CenterOwner"
         ShowInTaskbar="False"
         Background="{DynamicResource ContentBackgroundBrush}">
@@ -112,7 +112,8 @@
                         Background="{DynamicResource ItemHoverBrush}" Padding="14,5"
                         Command="{Binding RefreshPreviewCommand}">
                     <StackPanel Orientation="Horizontal">
-                        <TextBlock Text="🔍" Margin="0,0,6,0" VerticalAlignment="Center"/>
+                        <Path Data="{DynamicResource IconSearch}" Stretch="Uniform" Width="14" Height="14"
+                              Fill="{DynamicResource TextPrimaryBrush}" Margin="0,0,6,0" VerticalAlignment="Center"/>
                         <TextBlock Text="{loc:Loc ConnectionReplace.FindButton}" VerticalAlignment="Center"/>
                     </StackPanel>
                 </Button>
@@ -121,6 +122,7 @@
 
         <!-- Предпросмотр «База | Поле | Было | Станет»; «Станет» подсвечивается зелёным при Changed. -->
         <DataGrid x:Name="PreviewGrid" Grid.Row="1" AutoGenerateColumns="False" IsReadOnly="True"
+                  ScrollViewer.HorizontalScrollBarVisibility="Auto"
                   HeadersVisibility="Column" CanUserAddRows="False" CanUserDeleteRows="False"
                   ColumnHeaderStyle="{StaticResource CenteredColumnHeader}"
                   SelectionMode="Single" SelectionUnit="FullRow" GridLinesVisibility="Horizontal"
@@ -128,7 +130,7 @@
                   Background="{DynamicResource CardBackgroundBrush}"
                   BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1">
             <DataGrid.CellStyle>
-                <Style TargetType="DataGridCell">
+                <Style TargetType="DataGridCell" BasedOn="{StaticResource {x:Type DataGridCell}}">
                     <Setter Property="VerticalContentAlignment" Value="Center"/>
                     <Setter Property="BorderThickness" Value="0"/>
                     <Setter Property="Padding" Value="0"/>
@@ -140,7 +142,9 @@
                 <DataGridTemplateColumn Width="1.2*" Header="{loc:Loc ConnectionReplace.Columns.Field}">
                     <DataGridTemplateColumn.CellTemplate>
                         <DataTemplate>
-                            <TextBlock Text="{Binding Field, Converter={StaticResource FieldToText}}"
+                            <!-- Конвертер принимает СТРОКУ предпросмотра целиком и показывает
+                                 локализованное имя поля (ConnectionReplace.Fields.*). -->
+                            <TextBlock Text="{Binding Converter={StaticResource FieldToText}}"
                                        Style="{StaticResource CenteredCellText}"/>
                         </DataTemplate>
                     </DataGridTemplateColumn.CellTemplate>
@@ -150,7 +154,8 @@
                 <DataGridTemplateColumn Width="1.6*" Header="{loc:Loc ConnectionReplace.Columns.After}">
                     <DataGridTemplateColumn.CellTemplate>
                         <DataTemplate>
-                            <Border Margin="2,2" CornerRadius="3">
+                            <!-- Шкала скруглений (аудит UI, п. 3.1): выброс 3 → 4. -->
+                            <Border Margin="2,2" CornerRadius="4">
                                 <Border.Style>
                                     <Style TargetType="Border">
                                         <Setter Property="Background" Value="Transparent"/>
@@ -174,18 +179,20 @@
         <StackPanel Grid.Row="2" Margin="0,8,0,0">
             <TextBlock Text="{Binding SummaryText}" FontWeight="SemiBold"/>
             <TextBlock Text="{Binding ResultText}" FontSize="12" Opacity="0.85" Margin="0,2,0,0"/>
-            <TextBlock Text="{Binding ErrorMessage}" FontSize="12" Foreground="#DC2626"
+            <TextBlock Text="{Binding ErrorMessage}" FontSize="12" Foreground="{DynamicResource ErrorBrush}"
                        TextWrapping="Wrap" Margin="0,2,0,0"/>
         </StackPanel>
 
-        <!-- Действия: Заменить (с подтверждением), Отменить последнюю замену, Закрыть. -->
+        <!-- Действия: Заменить (с подтверждением), Отменить последнюю замену, Закрыть.
+             Единый контракт кнопок (issue #26): «Заменить» — акцентная ModernButton
+             (без жёсткой циановой заливки и белого текста). -->
         <StackPanel Grid.Row="3" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,10,0,0">
             <Button x:Name="ApplyButton" Style="{StaticResource ModernButton}"
-                    Background="#06B6D4" Foreground="White" Padding="16,5"
+                    Padding="16,5"
                     IsEnabled="{Binding CanApply}" Click="OnApply_Click">
                 <StackPanel Orientation="Horizontal">
-                    <TextBlock Text="✓" Margin="0,0,6,0" VerticalAlignment="Center" Foreground="White"/>
-                    <TextBlock Text="{loc:Loc ConnectionReplace.ApplyButton}" VerticalAlignment="Center" Foreground="White"/>
+                    <TextBlock Text="✓" Margin="0,0,6,0" VerticalAlignment="Center"/>
+                    <TextBlock Text="{loc:Loc ConnectionReplace.ApplyButton}" VerticalAlignment="Center"/>
                 </StackPanel>
             </Button>
             <Button x:Name="UndoButton" Style="{StaticResource ModernButton}"
@@ -200,7 +207,8 @@
                     Background="{DynamicResource ItemHoverBrush}" Padding="12,5" Margin="8,0,0,0"
                     Foreground="{DynamicResource TextPrimaryBrush}" Click="OnClose_Click">
                 <StackPanel Orientation="Horizontal">
-                    <TextBlock Text="✖" Margin="0,0,6,0" VerticalAlignment="Center"/>
+                    <Path Data="{DynamicResource IconClose}" Stretch="Uniform" Width="12" Height="12"
+                          Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" Margin="0,0,6,0" VerticalAlignment="Center"/>
                     <TextBlock Text="{loc:Loc Common.Close}" VerticalAlignment="Center"/>
                 </StackPanel>
             </Button>

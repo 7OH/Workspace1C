@@ -67,6 +67,20 @@ namespace Workspace1C
         // событие Checked/Unchecked не должно вызывать повторную запись в реестр.
         private bool _suppressAutoStartEvent;
 
+        // ---- «Сворачивать после запуска» (issue #198) ----
+        // Признак начальной установки значения: событие Checked/Unchecked при открытии
+        // окна не должно повторно сохранять настройку.
+        private bool _suppressMinimizeOnStartupEvent;
+
+        // ---- Доли цвета строки-папки (issue #145) ----
+        // Признак «идёт начальная установка значений слайдеров»: пока он стоит,
+        // ValueChanged не должен применять настройки и сохранять их.
+        private bool _suppressGroupTintEvent;
+        // Исходные доли на момент открытия окна: «Отмена» возвращает их,
+        // «ОК» сохраняет текущие значения.
+        private int _originalGroupColorTintPercent = Models.ColorScheme.DefaultGroupRowTintPercent;
+        private int _originalGroupColorHoverTintPercent = Models.ColorScheme.DefaultGroupRowHoverTintPercent;
+
         /// <summary>
         /// Создаёт диалог настроек приложения.
         /// </summary>
@@ -74,7 +88,33 @@ namespace Workspace1C
         public SettingsWindow(MainViewModel viewModel)
         {
             InitializeComponent();
+            // Пункт 2 плана ПРО: блок «Лицензия» на вкладке «О программе» всегда виден.
+            // Метод заполняет элементы, подписывается на EditionService.Changed и
+            // отписывается при закрытии окна (SettingsWindow.Platforms.cs).
+            InitializeAboutLicense();
+            // issue #71 (комментарий 7OH «Я всё ещё могу сжать настройки почти до нуля»):
+            // гарантированный зажим размеров к MinWidth/MinHeight при ЛЮБОМ способе
+            // изменения размера (в т.ч. быстрый ресайз мышью, растяжение оконного
+            // менеджера Linux) — не только при открытии/восстановлении.
+            SizeChanged += (_, e) =>
+            {
+                if (MinWidth > 0 && e.NewSize.Width < MinWidth)
+                {
+                    Width = MinWidth;
+                    return;
+                }
+                if (MinHeight > 0 && e.NewSize.Height < MinHeight)
+                    Height = MinHeight;
+            };
             _viewModel = viewModel;
+            // Issue #145: начальные значения слайдеров долей цвета строки-папки.
+            InitializeGroupColorTintUi();
+            // issue #71 (последний комментарий RizvanShikhammatov «нельзя ли запоминать
+            // размеры этого окна?»): восстановление сохранённых размеров окна (до показа,
+            // чтобы не «мигало») и сохранение фактические размеров при закрытии. Размер
+            // зажимается к MinWidth/MinHeight; 0 в настройках — стартовый размер из XAML.
+            RestoreSavedWindowSize();
+            Closed += (_, _) => SaveWindowSize();
             // Шаблон имени COM-коннектора 1С (issue #175): показываем текущее значение.
             if (ComConnectorNameTemplateBox != null)
                 ComConnectorNameTemplateBox.Text = viewModel.ComConnectorNameTemplate;
@@ -100,6 +140,14 @@ namespace Workspace1C
             // Порог предупреждения «Свободно на диске» в Центре обслуживания (0.3.9.96).
             if (MaintenanceFreeSpaceWarningGbBox != null)
                 MaintenanceFreeSpaceWarningGbBox.Text = viewModel.MaintenanceFreeSpaceWarningGb.ToString();
+            // Общий тип СУБД по умолчанию (issue #106, v1.0.1.73).
+            if (DefaultDbmsCombo != null)
+                DefaultDbmsCombo.SelectedIndex = Services.DbmsDefaults.ParseSetting(viewModel.DefaultDbmsKind) switch
+                {
+                    Services.DbmsKind.PostgreSql => 1,
+                    Services.DbmsKind.MsSql => 2,
+                    _ => 0
+                };
             // Каталоги шаблонов конфигураций: показываем сохранённые значения при открытии,
             // иначе список выглядел бы пустым и «ОК» затирал их пустым списком (как в Avalonia).
             if (TemplatePathsList != null)
@@ -121,6 +169,14 @@ namespace Workspace1C
             // Правка структуры меню «Утилиты» (issue #374).
             if (UtilitiesMenuEditingCheck != null)
                 UtilitiesMenuEditingCheck.IsChecked = viewModel.UtilitiesMenuEditingEnabled;
+            // Правка структуры меню трея (issue #62).
+            if (TrayMenuEditingCheck != null)
+                TrayMenuEditingCheck.IsChecked = viewModel.TrayMenuEditingEnabled;
+            // Правка структуры контекстного меню базы (issue #56).
+            if (ContextMenuEditingCheck != null)
+                ContextMenuEditingCheck.IsChecked = viewModel.ContextMenuEditingEnabled;
+            // Общая авторизация для всех ИБ (issue #57): значения из настроек.
+            InitCommonAuthSettings();
             // Блокировка сеансов ИБ (функция №20, Ctrl+Alt+L) и временная блокировка
             // приложения паролем (функция №19): показываем текущие значения сочетаний.
             if (HotkeySessionLockBox != null)
@@ -132,12 +188,18 @@ namespace Workspace1C
                 HotkeyCheckIntegrityBox.Value = viewModel.HotkeyCheckIntegrity;
             if (HotkeyServerConsoleBox != null)
                 HotkeyServerConsoleBox.Value = viewModel.HotkeyServerConsole;
+            // Инспектор процессов 1С (issue #134, доработка ArtyoZ): Ctrl+Alt+I.
+            if (HotkeyProcessInspectorBox != null)
+                HotkeyProcessInspectorBox.Value = viewModel.HotkeyProcessInspector;
             // Управление службами (issue #11): Ctrl+Shift+S по умолчанию.
             if (HotkeyServicesBox != null)
                 HotkeyServicesBox.Value = viewModel.HotkeyServices;
             // Меню служб (issue #11, пункт 6): Ctrl+Shift+Alt+S по умолчанию.
             if (HotkeyServicesMenuBox != null)
                 HotkeyServicesMenuBox.Value = viewModel.HotkeyServicesMenu;
+            // «Собрать диагностику» (issue #99, v1.0.1.23): по умолчанию пусто.
+            if (HotkeyCollectDiagnosticsBox != null)
+                HotkeyCollectDiagnosticsBox.Value = viewModel.HotkeyCollectDiagnostics;
             // Масштаб строк списка (issue #303): Ctrl++ / Ctrl+- / Ctrl+0.
             if (HotkeyZoomInBox != null)
                 HotkeyZoomInBox.Value = viewModel.HotkeyZoomIn;
@@ -146,6 +208,9 @@ namespace Workspace1C
             if (HotkeyZoomResetBox != null)
                 HotkeyZoomResetBox.Value = viewModel.HotkeyZoomReset;
             _settings = new SettingsViewModel(viewModel);
+            // Дополнительные каталоги кеша 1С (issue #109): один путь в строке.
+            if (AdditionalCacheRootsBox != null)
+                AdditionalCacheRootsBox.Text = string.Join(Environment.NewLine, viewModel.AdditionalCacheRoots);
             _installedPlatformVersions = new List<string>(viewModel.InstalledPlatformVersions);
             foreach (var path in viewModel.AdditionalPlatformSearchPaths)
                 _additionalPlatformPaths.Add(path);
@@ -162,6 +227,10 @@ namespace Workspace1C
             InitializeLanguage();
             InitializeProfileBackupTab();
             InitializeAccountsTab();
+            // Вкладка «Логирование» (issue #80): направления логирования и общий
+            // выключатель «CM_ON». Значения читаются из trace.json (по умолчанию
+            // все направления выключены; ERROR/WARN пишутся всегда).
+            InitializeLoggingTab();
 
             // Интеграция с проводником (функция №12): показываем текущее значение и
             // блокируем событие на время начальной установки (повторная регистрация не нужна).
@@ -173,11 +242,20 @@ namespace Workspace1C
             }
             // Автозапуск при старте ОС (функция №31) и копия экрана (функция №30, Этап 8):
             // показываем текущие значения.
+            // Issue #198: перед показом сверяем настройку с фактическим состоянием
+            // системы (запись в реестре могла быть изменена вне приложения).
+            viewModel.SyncAutoStartState();
             if (AutoStartCheck != null)
             {
                 _suppressAutoStartEvent = true;
                 AutoStartCheck.IsChecked = viewModel.AutoStartEnabled;
                 _suppressAutoStartEvent = false;
+            }
+            if (MinimizeOnStartupCheck != null)
+            {
+                _suppressMinimizeOnStartupEvent = true;
+                MinimizeOnStartupCheck.IsChecked = viewModel.MinimizeOnStartup;
+                _suppressMinimizeOnStartupEvent = false;
             }
             if (ScreenshotDirectoryBox != null)
                 ScreenshotDirectoryBox.Text = viewModel.ScreenshotSaveDirectory;
@@ -201,6 +279,102 @@ namespace Workspace1C
             // при клике в другое окно/приложение открытый тултип исчезает, а не «висит» поверх.
             // Application.Deactivated покрывает все окна приложения целиком.
             Deactivated += (_, _) => ToolTipCloser.CloseAll();
+        }
+
+        // ---- Запоминание размеров окна «Настройки» (issue #71) ----
+
+        /// <summary>
+        /// Восстанавливает сохранённые размеры окна (issue #71): 0 в настройках —
+        /// «не задано», остаётся стартовый размер из XAML; иначе размер зажимается
+        /// к MinWidth/MinHeight. Читается из настроек через репозиторий: WPF-версия
+        /// MainViewModel не ведёт кэш AppSettings-полей размеров окон.
+        /// </summary>
+        private void RestoreSavedWindowSize()
+        {
+            var settings = AppServices.GetRequiredService<IInfobaseRepository>().LoadSettings();
+            var width = WindowSizeStore.ApplyMin(settings.SettingsWindowWidth, MinWidth);
+            var height = WindowSizeStore.ApplyMin(settings.SettingsWindowHeight, MinHeight);
+            if (width > 0) Width = width;
+            if (height > 0) Height = height;
+        }
+
+        /// <summary>
+        /// Сохраняет фактические размеры окна при закрытии (issue #71): только в обычном
+        /// состоянии (не свёрнуто/развёрнуто) и не ниже минимумов. Пишется через репозиторий
+        /// (мутация LoadSettings → SaveSettings): сохранение <see cref="MainViewModel.SaveSettings"/>
+        /// не перезаписывает эти поля (свежезагруженный экземпляр их не трогает).
+        /// </summary>
+        private void SaveWindowSize()
+        {
+            if (WindowState != WindowState.Normal)
+                return;
+            if (!(ActualWidth >= MinWidth && ActualHeight >= MinHeight))
+                return;
+            var repository = AppServices.GetRequiredService<IInfobaseRepository>();
+            var settings = repository.LoadSettings();
+            WindowSizeStore.SaveSize(settings, WindowSizeStore.StoredWindowKind.Settings,
+                ActualWidth, ActualHeight);
+            repository.SaveSettings(settings);
+        }
+
+        // ---- Общая авторизация для всех ИБ (issue #57) ----
+
+        /// <summary>
+        /// Заполняет блок «Общая авторизация» из настроек: для «1С:Предприятия» —
+        /// <see cref="MainViewModel.CommonEnterpriseAuth"/>, для «Конфигуратора» —
+        /// <see cref="MainViewModel.CommonConfiguratorAuth"/>. Режим — соответствующей
+        /// радиокнопкой, логин и пароль — текстовыми полями.
+        /// </summary>
+        private void InitCommonAuthSettings()
+        {
+            InitCommonAuthMode(CommonEnterprisePromptRadio, CommonEnterpriseCredentialsRadio,
+                CommonEnterpriseOsRadio, CommonEnterpriseUserBox, CommonEnterprisePasswordBox,
+                _viewModel.CommonEnterpriseAuth);
+            InitCommonAuthMode(CommonConfiguratorPromptRadio, CommonConfiguratorCredentialsRadio,
+                CommonConfiguratorOsRadio, CommonConfiguratorUserBox, CommonConfiguratorPasswordBox,
+                _viewModel.CommonConfiguratorAuth);
+            UpdateCommonAuthFieldsVisibility();
+        }
+
+        /// <summary>Заполняет один набор радиокнопок и полей логина/пароля из настроек.</summary>
+        private static void InitCommonAuthMode(RadioButton? promptRadio, RadioButton? credentialsRadio,
+            RadioButton? osRadio, TextBox? userBox, PasswordBox? passwordBox, InfobaseAuthSettings? auth)
+        {
+            var mode = auth?.AuthenticationMode ?? AuthenticationMode.Prompt;
+            if (promptRadio != null)
+                promptRadio.IsChecked = mode == AuthenticationMode.Prompt;
+            if (credentialsRadio != null)
+                credentialsRadio.IsChecked = mode == AuthenticationMode.Credentials;
+            if (osRadio != null)
+                osRadio.IsChecked = mode == AuthenticationMode.Windows;
+            if (userBox != null)
+                userBox.Text = auth?.User ?? string.Empty;
+            if (passwordBox != null)
+                passwordBox.Password = auth?.Password ?? string.Empty;
+        }
+
+        /// <summary>Переключает видимость полей логина/пароля: только при «Автоматическом входе».</summary>
+        private void OnCommonAuthMode_Checked(object sender, RoutedEventArgs e)
+            => UpdateCommonAuthFieldsVisibility();
+
+        /// <summary>
+        /// Поля логина/пароля подблоков «Общая авторизация» показываются только в режиме
+        /// «Автоматический вход» (credentials), как в свойствах информационной базы.
+        /// </summary>
+        private void UpdateCommonAuthFieldsVisibility()
+        {
+            if (CommonEnterpriseCredentialsGrid != null)
+            {
+                CommonEnterpriseCredentialsGrid.Visibility = CommonEnterpriseCredentialsRadio?.IsChecked == true
+                    ? Visibility.Visible
+                    : Visibility.Collapsed;
+            }
+            if (CommonConfiguratorCredentialsGrid != null)
+            {
+                CommonConfiguratorCredentialsGrid.Visibility = CommonConfiguratorCredentialsRadio?.IsChecked == true
+                    ? Visibility.Visible
+                    : Visibility.Collapsed;
+            }
         }
 
         /// <summary>
@@ -256,6 +430,19 @@ namespace Workspace1C
             _viewModel.ApplyAutoStart(AutoStartCheck.IsChecked == true);
         }
 
+        /// <summary>
+        /// Переключатель «Сворачивать после запуска» (issue #198): сохраняет настройку сразу.
+        /// Само свёртывание применяется при следующем старте приложения.
+        /// </summary>
+        private void OnMinimizeOnStartup_Toggled(object sender, RoutedEventArgs e)
+        {
+            if (_suppressMinimizeOnStartupEvent)
+                return;
+            if (MinimizeOnStartupCheck is null)
+                return;
+            _viewModel.ApplyMinimizeOnStartup(MinimizeOnStartupCheck.IsChecked == true);
+        }
+
         /// <summary>Выбор каталога сохранения копий экрана (функция №30).</summary>
         private void OnScreenshotBrowse_Click(object sender, RoutedEventArgs e)
         {
@@ -278,14 +465,12 @@ namespace Workspace1C
             string.Format(LocalizationManager.T("Settings.About.Version"), VersionInfo.Display());
 
         /// <summary>
-        /// Строгий разбор времени суток расписания синхронизации (ЧЧ:ММ или Ч:ММ).
-        /// Обычный TryParse принимает «9» как девять суток и «25:00» как длительность,
-        /// поэтому проверяем явно и не принимаем значения от 24 часов и больше.
+        /// Строгий разбор времени суток расписания синхронизации (ЧЧ:ММ или Ч:ММ; issue #199 —
+        /// допускается список времён через запятую). Обычный TryParse принимает «9» как девять
+        /// суток и «25:00» как длительность, поэтому проверяем явно и не принимаем значения
+        /// от 24 часов и больше. Единая точка разбора — <see cref="ScheduleTimeList"/>.
         /// </summary>
-        private static bool IsValidScheduleTime(string value) =>
-            TimeSpan.TryParseExact(value.Trim(), new[] { @"hh\:mm", @"h\:mm" },
-                System.Globalization.CultureInfo.InvariantCulture, out var time)
-            && time >= TimeSpan.Zero && time < TimeSpan.FromDays(1);
+        private static bool IsValidScheduleTime(string value) => ScheduleTimeList.IsValid(value);
 
         /// <summary>Проверяет, что строка — допустимый шаблон даты-времени .NET.</summary>
         private static bool IsValidTimestampFormat(string? format)
@@ -380,6 +565,50 @@ namespace Workspace1C
             win.ShowDialog();
         }
 
+        /// <summary>
+        /// Открывает редактор группы «Мои программы» (issue #91): список своих программ под
+        /// кнопками запуска, иконки из файла и переключатель «списком / иконками».
+        /// После закрытия режим отображения применяется и панель перечитывает список.
+        /// Issue #158 (1.0.1.123): окно открывается через общий guard — повторный клик
+        /// активирует уже открытый редактор, второе окно не создаётся.
+        /// </summary>
+        private void OnCustomProgramsEdit_Click(object sender, RoutedEventArgs e)
+        {
+            var win = CustomProgramsWindow.ShowEditor(this, _viewModel.CustomProgramsViewMode);
+            _viewModel.CustomProgramsViewMode = win.ViewMode;
+            _viewModel.ReloadCustomPrograms();
+        }
+
+        /// <summary>
+        /// Открывает редактор структуры контекстного меню базы (issue #56): дерево
+        /// компоновки, перемещение/отключение/группировка пунктов, разделители,
+        /// сохранение/загрузка в файл context_menu_layout.json.
+        /// </summary>
+        private void OnContextMenuEdit_Click(object sender, RoutedEventArgs e)
+        {
+            var store = AppServices.TryGetService<IContextMenuLayoutStore>();
+            var win = new ContextMenuEditorWindow(store)
+            {
+                Owner = this,
+            };
+            win.ShowDialog();
+        }
+
+        /// <summary>
+        /// Открывает редактор структуры меню трея (issue #62): дерево блоков, порядок,
+        /// видимость, стиль («Блок меню»/«Подменю»), пользовательские группы, разделители,
+        /// сохранение/загрузка в файл tray_menu_layout.json.
+        /// </summary>
+        private void OnTrayMenuEdit_Click(object sender, RoutedEventArgs e)
+        {
+            var store = AppServices.TryGetService<ITrayMenuLayoutStore>();
+            var win = new TrayMenuEditorWindow(store)
+            {
+                Owner = this,
+            };
+            win.ShowDialog();
+        }
+
         private void OnSave_Click(object sender, RoutedEventArgs e)
         {
             // Валидация времени расписания синхронизации: обычный TimeSpan.TryParse
@@ -411,6 +640,11 @@ namespace Workspace1C
             _viewModel.SetAdditionalPlatformSearchPaths(_additionalPlatformPaths);
             _viewModel.SetInstalledPlatformVersions(_installedPlatformVersions);
 
+            // Дополнительные каталоги кеша 1С (issue #109): разбор текстового поля —
+            // один путь в строке; пустые строки и дубликаты отбрасываются.
+            _viewModel.SetAdditionalCacheRoots((AdditionalCacheRootsBox?.Text ?? string.Empty)
+                .Split(new[] { "\r\n", "\n" }, StringSplitOptions.RemoveEmptyEntries));
+
             // Режим «Разрядности по умолчанию» (Настройки → Платформы).
             _viewModel.ApplyDefaultArchitecture(DefaultArchComboBox.SelectedIndex switch
             {
@@ -426,6 +660,26 @@ namespace Workspace1C
             {
                 _viewModel.FunctionalMode = fmCode;
             }
+
+            // Уведомления о длительных операциях (issue #131): канал, группа Telegram,
+            // порог и единица; сохранение — вместе с остальными настройками окна.
+            var longOperationChannel = LongOperationChannelCombo?.SelectedItem is ComboBoxItem loChannel
+                                       && loChannel.Tag is string loChannelCode
+                ? loChannelCode
+                : _viewModel.LongOperationNotificationsChannel;
+            var longOperationUnit = LongOperationThresholdUnitCombo?.SelectedItem is ComboBoxItem loUnit
+                                    && loUnit.Tag is string loUnitCode
+                ? loUnitCode
+                : _viewModel.LongOperationThresholdUnit;
+            var longOperationThreshold = int.TryParse(LongOperationThresholdBox?.Text?.Trim(), out var loValue)
+                ? loValue
+                : _viewModel.LongOperationThresholdValue;
+            _viewModel.ApplyLongOperationNotificationSettings(
+                LongOperationNotificationsCheck?.IsChecked == true,
+                longOperationChannel,
+                LongOperationTelegramTargetBox?.Text,
+                longOperationThreshold,
+                longOperationUnit);
 
             // Сохраняем настройки синхронизации с файлом ibases.v8i.
             var s = _settings.Sync;
@@ -462,7 +716,12 @@ namespace Workspace1C
                 ShowEmptyGroupsCheck?.IsChecked ?? false,
                 _columnOrderItems.Select(i => i.Key).ToList(),
                 VisibleOf("Actions"),
-                VisibleOf("LastBackup"));
+                VisibleOf("LastBackup"),
+                // «Действия только при наведении» (issue #128).
+                ActionsHoverOnlyCheck?.IsChecked ?? false,
+                // Линии сетки списка баз (issue #130).
+                ShowHorizontalGridLinesCheck?.IsChecked ?? false,
+                ShowVerticalGridLinesCheck?.IsChecked ?? false);
 
             // «Дополнение заголовка программы» (issue #28).
             _viewModel.ApplyTitleSuffixSettings(
@@ -471,6 +730,11 @@ namespace Workspace1C
 
             _viewModel.ShowRightPanelDetails = ShowRightPanelDetailsCheck?.IsChecked ?? true;
             _viewModel.ShowSessionLaunchPanel = ShowSessionLaunchPanelCheck?.IsChecked ?? true;
+            // «Системный заголовок окна» (issue #183): на Windows значение применяется
+            // при следующем запуске (главное окно выбирает оформление до создания HWND),
+            // а дочерние окна, открытые после сохранения, берут его сразу через хелпер.
+            _viewModel.UseSystemTitleBar = SystemTitleBarCheck?.IsChecked == true;
+            WindowChromeHelper.ConfigureSystemTitleBar(_viewModel.UseSystemTitleBar);
             _viewModel.ApplyStatusBarSettings(
                 StatusShowConnectionPathCheck?.IsChecked ?? true,
                 StatusShowArchitectureCheck?.IsChecked ?? true,
@@ -504,13 +768,18 @@ namespace Workspace1C
             // Автообновление платформы 1С (функция 9, этап 0.3.9.214): Ctrl+F9.
             var hkPlatformUpdate = ReadHotkeyBox(HotkeyPlatformUpdateBox);
             var hkSwitchUser = ReadHotkeyBox(HotkeySwitchUserBox);
+            // Глобальная горячая клавиша «показать главное окно» (issue #82).
+            var hkShowWindow = ReadHotkeyBox(GlobalShowWindowHotkeyBox);
             var hkSessionLock = ReadHotkeyBox(HotkeySessionLockBox);
             var hkLockApp = ReadHotkeyBox(HotkeyLockAppBox);
             var hkCheckIntegrity = ReadHotkeyBox(HotkeyCheckIntegrityBox);
             var hkServerConsole = ReadHotkeyBox(HotkeyServerConsoleBox);
+            var hkProcessInspector = ReadHotkeyBox(HotkeyProcessInspectorBox);
             var hkServices = ReadHotkeyBox(HotkeyServicesBox);
             // Меню служб (issue #11, пункт 6): настраиваемая горячая клавиша.
             var hkServicesMenu = ReadHotkeyBox(HotkeyServicesMenuBox);
+            // «Собрать диагностику» (issue #99, v1.0.1.23): настраиваемая горячая клавиша.
+            var hkCollectDiagnostics = ReadHotkeyBox(HotkeyCollectDiagnosticsBox);
             // Копия экрана по хоткею (функция №30, Этап 8).
             var hkScreenshot = ReadHotkeyBox(HotkeyScreenshotBox);
             // Масштаб строк списка (issue #303).
@@ -545,8 +814,13 @@ namespace Workspace1C
                 (LocalizationManager.T("AppLock.LockTitle"), hkLockApp),
                 (LocalizationManager.T("Admin.CheckIntegrityTitle"), hkCheckIntegrity),
                 (LocalizationManager.T("Admin.ServerConsoleTitle"), hkServerConsole),
+                // Инспектор процессов 1С (issue #134, доработка ArtyoZ).
+                (LocalizationManager.T("ProcessInspector.Title"), hkProcessInspector),
                 (LocalizationManager.T("Services.MenuItem"), hkServices),
                 (LocalizationManager.T("Settings.Hotkeys.ServicesMenu"), hkServicesMenu),
+                // «Собрать диагностику» (issue #99, v1.0.1.23).
+                (LocalizationManager.T("Settings.Hotkeys.CollectDiagnostics"), hkCollectDiagnostics),
+                (LocalizationManager.T("Settings.Hotkeys.ShowWindow"), hkShowWindow),
                 (LocalizationManager.T("Settings.Screenshot.Title"), hkScreenshot),
                 (LocalizationManager.T("Settings.Hotkeys.ZoomIn"), hkZoomIn),
                 (LocalizationManager.T("Settings.Hotkeys.ZoomOut"), hkZoomOut),
@@ -591,15 +865,50 @@ namespace Workspace1C
             if (MaintenanceFreeSpaceWarningGbBox != null
                 && int.TryParse(MaintenanceFreeSpaceWarningGbBox.Text, out var freeSpaceWarningGb))
                 _viewModel.MaintenanceFreeSpaceWarningGb = Math.Max(0, freeSpaceWarningGb);
+            // Общий тип СУБД по умолчанию (issue #106, v1.0.1.73).
+            if (DefaultDbmsCombo != null)
+            {
+                _viewModel.DefaultDbmsKind = DefaultDbmsCombo.SelectedIndex switch
+                {
+                    1 => Services.DbmsDefaults.PostgreSqlSetting,
+                    2 => Services.DbmsDefaults.MsSqlSetting,
+                    _ => string.Empty
+                };
+            }
             // Глубина истории запусков одной базы (issue #246).
             if (MaxLaunchHistoryDepthBox != null
                 && int.TryParse(MaxLaunchHistoryDepthBox.Text, out var historyDepth))
                 _viewModel.MaxLaunchHistoryPerBase = historyDepth;
 
+            // Тема приложения следует за режимом ОС (issue #108): опция применяется
+            // сразу — наблюдатель подписывается/отписывается в сеттере свойства.
+            _viewModel.ThemeFollowsOs = ThemeFollowsOsCheck?.IsChecked == true;
+
+            // Режим обновления (issue #116): порядок вариантов ComboBox совпадает
+            // с порядком значений enum AppUpdateMode; сбой выбора трактуется как
+            // «обновлять при запуске» (прошлое поведение по умолчанию).
+            var updateMode = UpdateModeComboBox != null && UpdateModeComboBox.SelectedIndex >= 0
+                ? (AppUpdateMode)UpdateModeComboBox.SelectedIndex
+                : AppUpdateMode.InstallOnStartup;
+
+            // Периодичность проверки обновлений (issue #116 v1.0.1.54): «значение +
+            // единица» поля «Интервал» собираются в минуты (ComposeUpdateInterval);
+            // пустое/некорректное значение — параметр не меняется (−1).
+            int updateInterval = -1;
+            if (UpdateIntervalValueBox != null
+                && int.TryParse(UpdateIntervalValueBox.Text?.Trim(), out var intervalValue))
+            {
+                var intervalUnit = UpdateIntervalUnitCombo != null
+                    && UpdateIntervalUnitCombo.SelectedIndex >= 0
+                    && UpdateIntervalUnitCombo.SelectedIndex <= (int)Models.UpdateCheckIntervalUnit.Days
+                    ? (Models.UpdateCheckIntervalUnit)UpdateIntervalUnitCombo.SelectedIndex
+                    : Models.UpdateCheckIntervalUnit.Minutes;
+                updateInterval = AppSettings.ComposeUpdateInterval(intervalValue, intervalUnit);
+            }
+
             _viewModel.ApplyAppBehaviorSettings(
                 AllowMultipleInstancesCheck.IsChecked ?? false,
-                CheckForUpdatesOnStartupCheck?.IsChecked ?? true,
-                AutoUpdateEnabledCheck?.IsChecked ?? true,
+                updateMode,
                 ShowTagFilterPanelCheck.IsChecked ?? true,
                 CloseToTrayCheck.IsChecked ?? false,
                 ShowTrayIconCheck.IsChecked ?? true,
@@ -629,13 +938,20 @@ namespace Workspace1C
                 hotkeyLockApp: hkLockApp,
                 hotkeyCheckIntegrity: hkCheckIntegrity,
                 hotkeyServerConsole: hkServerConsole,
+                hotkeyProcessInspector: hkProcessInspector,
                 hotkeyServices: hkServices,
                 hotkeyServicesMenu: hkServicesMenu,
+                hotkeyCollectDiagnostics: hkCollectDiagnostics,
                 hotkeyZoomIn: hkZoomIn,
                 hotkeyZoomOut: hkZoomOut,
                 hotkeyZoomReset: hkZoomReset,
                 hotkeyShowRunning: hkShowRunning,
-                hotkeyBookmarksMenu: hkBookmarksMenu);
+                hotkeyBookmarksMenu: hkBookmarksMenu,
+                updateCheckIntervalMinutes: updateInterval);
+
+            // Глобальная горячая клавиша «показать главное окно» (issue #82): главное
+            // окно перерегистрирует нативный хук по PropertyChanged — без перезапуска.
+            _viewModel.GlobalShowWindowHotkey = hkShowWindow;
 
             // Автообновление платформы 1С (функция 9, этап 0.3.9.214).
             _viewModel.HotkeyPlatformUpdate = hkPlatformUpdate;
@@ -649,7 +965,38 @@ namespace Workspace1C
             _viewModel.ConfirmCustomActions = ConfirmCustomActionsCheck?.IsChecked ?? true;
             // Правка структуры меню «Утилиты» (issue #374).
             _viewModel.UtilitiesMenuEditingEnabled = UtilitiesMenuEditingCheck?.IsChecked ?? false;
+            // Правка структуры меню трея (issue #62).
+            _viewModel.TrayMenuEditingEnabled = TrayMenuEditingCheck?.IsChecked ?? false;
+            // Правка структуры контекстного меню базы (issue #56).
+            _viewModel.ContextMenuEditingEnabled = ContextMenuEditingCheck?.IsChecked ?? false;
+            // Общая авторизация для всех ИБ (issue #57): раздельная по режимам запуска —
+            // для «1С:Предприятия» и для «Конфигуратора» свои учётные данные. Собираем
+            // из подблоков вкладки «Настройки» ДО вызова SaveSettings (он сохраняет
+            // и статики лаунчера).
+            _viewModel.CommonEnterpriseAuth = new InfobaseAuthSettings
+            {
+                AuthenticationMode = CommonEnterprisePromptRadio?.IsChecked == true
+                    ? AuthenticationMode.Prompt
+                    : CommonEnterpriseOsRadio?.IsChecked == true
+                        ? AuthenticationMode.Windows
+                        : AuthenticationMode.Credentials,
+                User = CommonEnterpriseUserBox?.Text ?? string.Empty,
+                Password = CommonEnterprisePasswordBox?.Password ?? string.Empty
+            };
+            _viewModel.CommonConfiguratorAuth = new InfobaseAuthSettings
+            {
+                AuthenticationMode = CommonConfiguratorPromptRadio?.IsChecked == true
+                    ? AuthenticationMode.Prompt
+                    : CommonConfiguratorOsRadio?.IsChecked == true
+                        ? AuthenticationMode.Windows
+                        : AuthenticationMode.Credentials,
+                User = CommonConfiguratorUserBox?.Text ?? string.Empty,
+                Password = CommonConfiguratorPasswordBox?.Password ?? string.Empty
+            };
             _viewModel.SaveSettings();
+            // Issue #146: галочка правки структуры меню «Утилиты» применена — главное
+            // окно сразу перестраивает кнопки разделов и меню, без перезапуска.
+            UtilitiesMenuEvents.RaiseLayoutChanged();
 
             var templatePaths = TemplatePathsList?.Items.Cast<string>().Where(s => !string.IsNullOrWhiteSpace(s)).ToList()
                 ?? new System.Collections.Generic.List<string>();
@@ -694,6 +1041,11 @@ namespace Workspace1C
                 RefreshSchemeComboBox();
             }
 
+            // Сохраняем настройки вкладки «Логирование» в trace.json (issue #80):
+            // общий выключатель «CM_ON» и галочки направлений/диагностики.
+            // Значения применяются сразу — конфиг перечитывается без перезапуска.
+            SaveLoggingSettings();
+
             DialogResult = true;
         }
 
@@ -701,7 +1053,21 @@ namespace Workspace1C
         {
             // Отмена возвращает прежнюю тему без сохранения (issue #378).
             _viewModel.RevertFullThemePreview();
+            // Issue #145: слайдеры долей цвета применяются сразу, поэтому «Отмена»
+            // возвращает исходные значения (в settings.json они не попали).
+            _viewModel.GroupColorTintPercent = _originalGroupColorTintPercent;
+            _viewModel.GroupColorHoverTintPercent = _originalGroupColorHoverTintPercent;
             DialogResult = false;
+        }
+
+        /// <summary>
+        /// «Синхронизация настроек…» (п.9, 1.0.0.91): открывает окно двусторонней
+        /// синхронизации своих настроек между компьютерами (WebDAV / сетевая папка).
+        /// </summary>
+        private void OnSettingsSync_Click(object sender, RoutedEventArgs e)
+        {
+            var syncWindow = new SettingsSyncWindow { Owner = this };
+            syncWindow.ShowDialog();
         }
 
         /// <summary>Заполняет комбобокс «Действие по двойному щелчку» глобальной настройкой (функция №28 StartManager).</summary>
@@ -712,12 +1078,16 @@ namespace Workspace1C
             {
                 LocalizationManager.T("Connection.DefaultLaunchEnterprise"),
                 LocalizationManager.T("Connection.DefaultLaunchConfigurator"),
-                LocalizationManager.T("Connection.DblClickNone")
+                LocalizationManager.T("Connection.DblClickNone"),
+                // Issue #120 (v1.0.1.55): действие «Активировать окно» — переход к
+                // открытому окну Предприятия/Конфигуратора (7OH, обсуждение issue).
+                LocalizationManager.T("Connection.DblClickActivate")
             };
             DoubleClickActionGlobalCombo.SelectedIndex = _viewModel.DefaultDoubleClickAction switch
             {
                 Workspace1C.Models.DoubleClickAction.Configurator => 1,
                 Workspace1C.Models.DoubleClickAction.None => 2,
+                Workspace1C.Models.DoubleClickAction.ActivateWindow => 3,
                 _ => 0
             };
         }
@@ -731,6 +1101,7 @@ namespace Workspace1C
             {
                 1 => Workspace1C.Models.DoubleClickAction.Configurator,
                 2 => Workspace1C.Models.DoubleClickAction.None,
+                3 => Workspace1C.Models.DoubleClickAction.ActivateWindow,
                 _ => Workspace1C.Models.DoubleClickAction.Enterprise
             });
         }
@@ -882,9 +1253,14 @@ namespace Workspace1C
         /// </summary>
         private void OnSettingsPreviewKeyDown(object sender, KeyEventArgs e)
         {
+            // issue #207: сначала очистка поиска (фокус в поле + непустой текст) —
+            // окно на этом Esc не закрывается; см. TryClearSettingsSearchOnEscape.
+            if (TryClearSettingsSearchOnEscape(e))
+                return;
+
             if (e.Key == Key.Escape &&
                 Keyboard.Modifiers == ModifierKeys.None &&
-                ToolTipCloser.CloseAll())
+                ToolTipCloser.CloseAll(suppressReopen: true))
             {
                 e.Handled = true;
             }
@@ -915,6 +1291,54 @@ namespace Workspace1C
             ReloadItsAccountsCombo();
         }
 
+        // ---- Доли цвета строки-папки (issue #145) ----
+
+        /// <summary>
+        /// Заполняет слайдеры «Доля цвета папки» и «Доля цвета папки при наведении»
+        /// текущими значениями главной модели. Значения по умолчанию — 30/45 %;
+        /// изменение применяется сразу, без перезапуска.
+        /// </summary>
+        private void InitializeGroupColorTintUi()
+        {
+            if (GroupColorTintSlider is null || GroupColorHoverTintSlider is null)
+                return;
+
+            _originalGroupColorTintPercent = _viewModel.GroupColorTintPercent;
+            _originalGroupColorHoverTintPercent = _viewModel.GroupColorHoverTintPercent;
+            _suppressGroupTintEvent = true;
+            GroupColorTintSlider.Value = _originalGroupColorTintPercent;
+            GroupColorHoverTintSlider.Value = _originalGroupColorHoverTintPercent;
+            _suppressGroupTintEvent = false;
+            UpdateGroupColorTintLabels();
+        }
+
+        /// <summary>Слайдер «Доля цвета папки»: применяет значение сразу.</summary>
+        private void OnGroupColorTintChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
+        {
+            if (_suppressGroupTintEvent)
+                return;
+            _viewModel.GroupColorTintPercent = (int)Math.Round(e.NewValue);
+            UpdateGroupColorTintLabels();
+        }
+
+        /// <summary>Слайдер «Доля цвета папки при наведении»: применяет значение сразу.</summary>
+        private void OnGroupColorHoverTintChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
+        {
+            if (_suppressGroupTintEvent)
+                return;
+            _viewModel.GroupColorHoverTintPercent = (int)Math.Round(e.NewValue);
+            UpdateGroupColorTintLabels();
+        }
+
+        /// <summary>Обновляет подписи-проценты рядом со слайдерами долей цвета.</summary>
+        private void UpdateGroupColorTintLabels()
+        {
+            var format = LocalizationManager.T("Settings.GroupColorTintPercentFormat");
+            if (GroupColorTintValueText is not null)
+                GroupColorTintValueText.Text = string.Format(format, _viewModel.GroupColorTintPercent);
+            if (GroupColorHoverTintValueText is not null)
+                GroupColorHoverTintValueText.Text = string.Format(format, _viewModel.GroupColorHoverTintPercent);
+        }
 
     }
 }

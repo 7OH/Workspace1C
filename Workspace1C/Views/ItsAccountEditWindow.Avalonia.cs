@@ -26,8 +26,9 @@ namespace Workspace1C
         private readonly IDialogService _dialogs = AppServices.GetRequiredService<IDialogService>();
         private readonly string _originalId;
 
-        private readonly TextBox _nameBox = new() { Height = 32, VerticalContentAlignment = VerticalAlignment.Center };
-        private readonly TextBox _loginBox = new() { Height = 32, VerticalContentAlignment = VerticalAlignment.Center };
+        // Поля со стилем ModernTextBox — акцентный контур при фокусе из темы (issue #51).
+        private readonly TextBox _nameBox = new TextBox { Height = 32, VerticalContentAlignment = VerticalAlignment.Center }.Styled(ControlThemes.ModernTextBox);
+        private readonly TextBox _loginBox = new TextBox { Height = 32, VerticalContentAlignment = VerticalAlignment.Center }.Styled(ControlThemes.ModernTextBox);
         private readonly PasswordBox _passwordBox = new PasswordBox { Height = 32 }.Styled(ControlThemes.ModernPasswordBox);
 
         /// <summary>Готовая учётная запись при подтверждении, иначе <c>null</c>.</summary>
@@ -125,7 +126,7 @@ namespace Workspace1C
                 Spacing = 10,
                 Margin = new Thickness(0, 12, 0, 0)
             };
-            var save = new Button { Content = T("Updates.Save"), Width = 130, Height = 36, IsDefault = true };
+            var save = new Button { Content = T("Common.Save"), Width = 130, Height = 36, IsDefault = true };
             save.Styled(ControlThemes.DialogConfirmButton);
             save.Click += (_, _) => OnSaveClick();
             var cancel = BuildCancelActionButton(120);

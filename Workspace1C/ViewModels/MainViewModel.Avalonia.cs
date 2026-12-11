@@ -59,6 +59,25 @@ public partial class MainViewModel : ViewModelBase
 
     private AppSettings _settings = new();
 
+    /// <summary>Id последней выбранной базы (issue #182): восстанавливается при запуске.</summary>
+    private string _lastSelectedInfobaseId = string.Empty;
+
+    /// <summary>Полный путь последней выбранной группы (issue #182).</summary>
+    private string _lastSelectedGroupPath = string.Empty;
+
+    /// <summary>
+    /// Debounce-хранилище отложенного сохранения настроек (issue #182): выбор строки
+    /// сохраняется не на каждый клик, а через небольшую задержку; при закрытии окна
+    /// ожидающее сохранение принудительно сбрасывается (<see cref="FlushPendingSettingsSave"/>).
+    /// </summary>
+    private readonly SettingsSaveDebouncer _settingsSaveDebouncer = new();
+
+    /// <summary>Задержка debounce сохранения выбора строки (issue #182).</summary>
+    private static readonly TimeSpan SelectionSaveDebounceDelay = TimeSpan.FromMilliseconds(150);
+
+    /// <summary>Пользовательские параметры запуска, добавленные в справочник параметров (issue #141).</summary>
+    private List<string> _customLaunchParameters = new();
+
     /// <summary>
     /// Текущие настройки приложения (issue #374): нужны построителю меню «Утилиты»
     /// для выбора компоновки (стандартная/пользовательская) по
@@ -73,7 +92,93 @@ public partial class MainViewModel : ViewModelBase
     public bool UtilitiesMenuEditingEnabled
     {
         get => _settings.UtilitiesMenuEditingEnabled;
-        set => _settings.UtilitiesMenuEditingEnabled = value;
+        set
+        {
+            _settings.UtilitiesMenuEditingEnabled = value;
+            // Явное сохранение настройки: флаг инициализации (issue #146) больше не даёт
+            // автоматически включать правку при следующем запуске.
+            _settings.UtilitiesMenuEditingEnabledInitialized = true;
+        }
+    }
+
+    /// <summary>
+    /// Разрешить правку структуры меню трея (issue #62). По умолчанию выключено —
+    /// меню трея строится по стандартной компоновке (обратная совместимость).
+    /// </summary>
+    public bool TrayMenuEditingEnabled
+    {
+        get => _settings.TrayMenuEditingEnabled;
+        set => _settings.TrayMenuEditingEnabled = value;
+    }
+
+    /// <summary>
+    /// Разрешить правку структуры контекстного меню базы (issue #56). По умолчанию
+    /// выключено — контекстное меню строится по стандартной компоновке (обратная
+    /// совместимость).
+    /// </summary>
+    public bool ContextMenuEditingEnabled
+    {
+        get => _settings.ContextMenuEditingEnabled;
+        set => _settings.ContextMenuEditingEnabled = value;
+    }
+
+    /// <summary>
+    /// Общая авторизация для всех ИБ (issue #57): если у базы не задана собственная
+    /// (для режима или базы), при запуске подставляются эти учётные данные.
+    /// Остаётся legacy: применяется для обоих режимов при незаданной раздельной
+    /// общей авторизации. Сеттер немедленно синхронизирует значение со статиком
+    /// <see cref="OneCLauncher.CommonAuthorization"/>, который использует резолвер
+    /// <see cref="InfobaseAuthResolver"/> при сборке аргументов запуска.
+    /// </summary>
+    public InfobaseAuthSettings? CommonAuthorization
+    {
+        get => _settings.CommonAuthorization;
+        set
+        {
+            _settings.CommonAuthorization = value;
+            OneCLauncher.CommonAuthorization = value;
+            // Статики установлены явно — EnsureCommonAuthLoaded() больше не перечитывает
+            // настройки (issue #57, 1.0.1.7).
+            OneCLauncher.MarkCommonAuthLoaded();
+        }
+    }
+
+    /// <summary>
+    /// Раздельная общая авторизация для «1С:Предприятия» (issue #57): применяется для
+    /// запусков в режиме Enterprise, у которых не задана собственная авторизация.
+    /// При незаданной (null или IsDefault) используется прежняя общая
+    /// <see cref="CommonAuthorization"/> (обратная совместимость). Сеттер немедленно
+    /// синхронизирует значение со статиком
+    /// <see cref="OneCLauncher.CommonEnterpriseAuthorization"/>.
+    /// </summary>
+    public InfobaseAuthSettings? CommonEnterpriseAuth
+    {
+        get => _settings.CommonEnterpriseAuth;
+        set
+        {
+            _settings.CommonEnterpriseAuth = value;
+            OneCLauncher.CommonEnterpriseAuthorization = value;
+            OneCLauncher.MarkCommonAuthLoaded();
+        }
+    }
+
+    /// <summary>
+    /// Раздельная общая авторизация для «Конфигуратора» (issue #57): применяется для
+    /// запусков в режиме Configurator, у которых не задана собственная авторизация.
+    /// При незаданной (null или IsDefault) используется прежняя общая
+    /// <see cref="CommonAuthorization"/> (обратная совместимость). Сеттер немедленно
+    /// синхронизирует значение со статиком
+    /// <see cref="OneCLauncher.CommonConfiguratorAuthorization"/>.
+    /// </summary>
+    public InfobaseAuthSettings? CommonConfiguratorAuth
+    {
+        get => _settings.CommonConfiguratorAuth;
+        set
+        {
+            _settings.CommonConfiguratorAuth = value;
+            OneCLauncher.CommonConfiguratorAuthorization = value;
+            OneCLauncher.MarkCommonAuthLoaded();
+        }
     }
 
     /// <summary>Глобальное действие по двойному щелчку на базе (функция №28 StartManager).</summary>
@@ -111,6 +216,12 @@ public partial class MainViewModel : ViewModelBase
 
     private string _sessionClient = "Авто";
     private string _sessionArch = "Авто";
+    /// <summary>
+    /// Скрепка «Текущей сессии» (issue #156, S2): значения не сбрасываются после
+    /// запуска. Только runtime-состояние — в <see cref="Models.AppSettings"/> не
+    /// сохраняется (S3), после перезапуска всегда <c>false</c>.
+    /// </summary>
+    private bool _sessionPinned;
 
     private bool _isExporting;
     private string _exportIndicatorTooltip = string.Empty;
@@ -195,6 +306,44 @@ public partial class MainViewModel : ViewModelBase
     }
 
     /// <summary>
+    /// Диагностика резервного копирования средствами СУБД (issue #143, 1.0.1.125):
+    /// включает подробный журнал <c>dbms-backup-debug.log</c> из окна
+    /// «Настройки → Логирование». Эквивалент <c>CM_DEBUG_DBMS=1</c>; применяется
+    /// сразу, сохраняется в общем файле настроек.
+    /// </summary>
+    public bool DbmsBackupDiagnosticsEnabled
+    {
+        get => _settings.DbmsBackupDiagnosticsEnabled;
+        set
+        {
+            if (_settings.DbmsBackupDiagnosticsEnabled == value)
+                return;
+            _settings.DbmsBackupDiagnosticsEnabled = value;
+            DbmsBackupTrace.ApplySettings(value);
+            SaveSettingsSilently();
+        }
+    }
+
+    /// <summary>
+    /// Подробное логирование создания информационной базы (issue #197): включает журнал
+    /// <c>create-infobase-debug.log</c> из окна «Настройки → Логирование». В журнал пишутся
+    /// команда CREATEINFOBASE (пароль СУБД маскируется), код возврата, stdout/stderr и этап
+    /// операции. Применяется сразу, сохраняется в общем файле настроек.
+    /// </summary>
+    public bool CreateInfobaseVerboseLogging
+    {
+        get => _settings.CreateInfobaseVerboseLogging;
+        set
+        {
+            if (_settings.CreateInfobaseVerboseLogging == value)
+                return;
+            _settings.CreateInfobaseVerboseLogging = value;
+            CreateInfobaseTrace.ApplySettings(value);
+            SaveSettingsSilently();
+        }
+    }
+
+    /// <summary>
     /// Разрешено ли несколько экземпляров: от этого зависит, вернётся ли
     /// спрятанное окно повторным запуском приложения.
     /// </summary>
@@ -205,11 +354,9 @@ public partial class MainViewModel : ViewModelBase
     /// </summary>
     public bool RememberWindowLayout => _settings.RememberWindowLayout;
 
-    /// <summary>Проверять наличие обновлений приложения при запуске (GitHub Releases).</summary>
-    public bool CheckForUpdatesOnStartup => _settings.CheckForUpdatesOnStartup;
-
-    /// <summary>Автоматически устанавливать новые версии без подтверждения.</summary>
-    public bool AutoUpdateEnabled => _settings.AutoUpdateEnabled;
+    /// <summary>Режим обновления приложения (issue #116): «обновлять при запуске»,
+    /// «загружать с предложением установки», «только уведомлять» или «вручную».</summary>
+    public AppUpdateMode UpdateMode => _settings.GetUpdateMode();
 
     /// <summary>Идентификатор выбранной учётной записи ИТС (issue #333); пусто — «Основная».</summary>
     public string ItsAccountId
@@ -239,6 +386,28 @@ public partial class MainViewModel : ViewModelBase
 
     /// <summary>Сохранённое состояние главного окна (Normal, Maximized).</summary>
     public string SavedWindowState => _settings.WindowState;
+
+    /// <summary>
+    /// Глобальная горячая клавиша «показать главное окно» (issue #82): работает из трея,
+    /// свёрнутого или находящегося на заднем плане окна. По умолчанию Ctrl+Alt+W
+    /// (дефолт задаёт свойство AppSettings.GlobalShowWindowHotkey для свежих установок).
+    /// Issue #111: пустое сохранённое значение возвращается как есть — «клавиша снята»,
+    /// дефолт не подставляется. Применяется без перезапуска — окно перерегистрирует
+    /// X11-захват по PropertyChanged.
+    /// </summary>
+    public string GlobalShowWindowHotkey
+    {
+        get => _settings.GlobalShowWindowHotkey ?? string.Empty;
+        set
+        {
+            var normalized = Services.GlobalHotkeyLogic.Normalize(value);
+            if (string.IsNullOrEmpty(_settings.GlobalShowWindowHotkey) == string.IsNullOrEmpty(normalized) &&
+                string.Equals(_settings.GlobalShowWindowHotkey ?? string.Empty, normalized, StringComparison.Ordinal))
+                return;
+            _settings.GlobalShowWindowHotkey = normalized;
+            OnPropertyChanged(nameof(GlobalShowWindowHotkey));
+        }
+    }
 
     /// <summary>Сохраняет размер, положение и состояние главного окна.</summary>
     public void SaveWindowLayout(double width, double height, double left, double top, string state)
@@ -292,6 +461,24 @@ public partial class MainViewModel : ViewModelBase
         }
     }
 
+    /// <summary>
+    /// Общий тип СУБД по умолчанию (issue #106, v1.0.1.73): «PostgreSQL», «MsSql»
+    /// или пусто — «не задан». Используется профилем резервных копий СУБД как fallback.
+    /// </summary>
+    public string DefaultDbmsKind
+    {
+        get => Services.DbmsDefaults.NormalizeSetting(_settings.DefaultDbmsKind);
+        set
+        {
+            var normalized = Services.DbmsDefaults.NormalizeSetting(value);
+            if (string.Equals(_settings.DefaultDbmsKind, normalized, StringComparison.Ordinal))
+                return;
+            _settings.DefaultDbmsKind = normalized;
+            SaveSettingsSilently();
+            OnPropertyChanged();
+        }
+    }
+
     /// <summary>Уводить ли окно в трей вместо выхода при закрытии.</summary>
     public bool CloseToTray => _settings.CloseToTray;
 
@@ -326,24 +513,114 @@ public partial class MainViewModel : ViewModelBase
     public void ApplyBehaviorSettings(
         bool allowMultipleInstances,
         bool rememberWindowLayout,
-        bool checkForUpdatesOnStartup,
-        bool autoUpdateEnabled)
+        AppUpdateMode updateMode,
+        int updateCheckIntervalMinutes = -1)
     {
         _settings.AllowMultipleInstances = allowMultipleInstances;
         _settings.RememberWindowLayout = rememberWindowLayout;
-        _settings.CheckForUpdatesOnStartup = checkForUpdatesOnStartup;
-        _settings.AutoUpdateEnabled = autoUpdateEnabled;
+        // issue #116: единый режим обновления вместо пары флагов; устаревшие флаги
+        // синхронизируются внутри SetUpdateMode.
+        _settings.SetUpdateMode(updateMode);
+        // issue #116 п.2 (v1.0.1.49): периодичность фоновой проверки обновлений
+        // (минуты); −1 — параметр не задан (старые вызовы), значение не менять.
+        if (updateCheckIntervalMinutes >= 0)
+            _settings.UpdateCheckIntervalMinutes =
+                Models.AppSettings.NormalizeUpdateInterval(updateCheckIntervalMinutes);
         // Служба обновления живёт до перезапуска, а кнопка «Проверить обновления» стоит
-        // в том же окне настроек: без этого снятая галка вступала бы в силу только
+        // в том же окне настроек: без этого смена режима вступала бы в силу только
         // со следующего запуска.
-        AppServices.GetRequiredService<UpdateService>().ApplyAutoUpdatePolicy(autoUpdateEnabled);
+        AppServices.GetRequiredService<UpdateService>().ApplyUpdateMode(updateMode);
+        // issue #116 п.2 (v1.0.1.49): периодичность фоновой проверки обновлений —
+        // применяется сразу, не дожидаясь перезапуска.
+        AppServices.GetRequiredService<UpdateService>().ApplyInterval(_settings.UpdateCheckIntervalMinutes);
         if (!SaveSettingsSafe())
             _dialog.ShowError(LocalizationManager.T("Main.SaveFailedHint"),
                 LocalizationManager.T("Settings.Title"));
         OnPropertyChanged(nameof(AllowMultipleInstances));
         OnPropertyChanged(nameof(RememberWindowLayout));
-        OnPropertyChanged(nameof(CheckForUpdatesOnStartup));
-        OnPropertyChanged(nameof(AutoUpdateEnabled));
+        OnPropertyChanged(nameof(UpdateMode));
+        OnPropertyChanged(nameof(UpdateCheckIntervalMinutes));
+    }
+
+    /// <summary>Периодичность фоновой проверки обновлений в минутах (issue #116 п.2):
+    /// 0 — только при запуске и вручную; 60 — час; 360 — 6 часов; 1440 — сутки.</summary>
+    public int UpdateCheckIntervalMinutes => _settings.UpdateCheckIntervalMinutes;
+
+    /// <summary>
+    /// Галочка «Уведомлять» о длительных операциях (issue #131): читается и
+    /// переключается колокольчиком в подвале и в окне настроек.
+    /// </summary>
+    public bool LongOperationNotificationsEnabled
+    {
+        get => _settings.LongOperationNotifications?.Enabled == true;
+        set
+        {
+            var settings = _settings.LongOperationNotifications ??=
+                new Models.LongOperationNotificationsSettings();
+            if (settings.Enabled == value)
+                return;
+            settings.Enabled = value;
+            SaveSettingsSilently();
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(LongOperationAlarmTooltip));
+        }
+    }
+
+    /// <summary>
+    /// Текст подсказки колокольчика (issue #131): тот же контракт, что и в WPF —
+    /// текст вычисляется в VM по текущему состоянию настройки, а не собирается
+    /// конвертером в UI (иначе не пересчитывался при смене языка).
+    /// Смена языка пересчитывает все привязки через <c>OnPropertyChanged(string.Empty)</c>
+    /// в <see cref="ApplyLanguage"/>.
+    /// </summary>
+    public string LongOperationAlarmTooltip =>
+        _settings.LongOperationNotifications?.Enabled == true
+            ? LocalizationManager.T("LongOperation.Alarm.TooltipOn")
+            : LocalizationManager.T("LongOperation.Alarm.TooltipOff");
+
+    /// <summary>Канал уведомлений о длительных операциях (System/Telegram, issue #131).</summary>
+    public string LongOperationNotificationsChannel =>
+        Models.LongOperationNotificationChannels.Normalize(_settings.LongOperationNotifications?.Channel);
+
+    /// <summary>Отдельная группа/подгруппа Telegram для длительных операций (issue #131).</summary>
+    public string LongOperationTelegramTarget =>
+        _settings.LongOperationNotifications?.TelegramTarget ?? "";
+
+    /// <summary>Значение порога «Длительность простоя» (issue #131).</summary>
+    public int LongOperationThresholdValue =>
+        _settings.LongOperationNotifications?.ThresholdValue > 0
+            ? _settings.LongOperationNotifications!.ThresholdValue
+            : 30;
+
+    /// <summary>Единица измерения порога (Seconds/Minutes/Hours, issue #131).</summary>
+    public string LongOperationThresholdUnit =>
+        Models.LongOperationThresholdUnits.Normalize(_settings.LongOperationNotifications?.ThresholdUnit);
+
+    /// <summary>
+    /// Применяет группу «Уведомления о длительных операциях» из окна настроек
+    /// (issue #131). Сохраняется сразу; монитор читает настройки на каждом опросе.
+    /// </summary>
+    public void ApplyLongOperationNotificationSettings(
+        bool enabled, string? channel, string? telegramTarget, int thresholdValue, string? unit)
+    {
+        var settings = _settings.LongOperationNotifications ??=
+            new Models.LongOperationNotificationsSettings();
+        settings.Enabled = enabled;
+        settings.Channel = Models.LongOperationNotificationChannels.Normalize(channel);
+        settings.TelegramTarget = telegramTarget?.Trim() ?? "";
+        settings.ThresholdValue = thresholdValue > 0 ? thresholdValue : 30;
+        settings.ThresholdUnit = Models.LongOperationThresholdUnits.Normalize(unit);
+
+        if (!SaveSettingsSafe())
+            _dialog.ShowError(LocalizationManager.T("Main.SaveFailedHint"),
+                LocalizationManager.T("Settings.Title"));
+
+        OnPropertyChanged(nameof(LongOperationNotificationsEnabled));
+        OnPropertyChanged(nameof(LongOperationAlarmTooltip));
+        OnPropertyChanged(nameof(LongOperationNotificationsChannel));
+        OnPropertyChanged(nameof(LongOperationTelegramTarget));
+        OnPropertyChanged(nameof(LongOperationThresholdValue));
+        OnPropertyChanged(nameof(LongOperationThresholdUnit));
     }
 
     /// <summary>Применяет настройки поведения трея и системных уведомлений из окна настроек.</summary>
@@ -423,6 +700,8 @@ public partial class MainViewModel : ViewModelBase
         TagFilterItems = new ObservableCollection<TagFilterItem>();
 
         // Блок «Текущая сессия» действует на очередной запуск Предприятия.
+        // Issue #156: после успешного запуска с переопределениями LaunchViewModel
+        // сообщает об этом — здесь сбрасываем разовый override в «Авто» (если не закреплён).
         _launchVm = new LaunchViewModel(
             () => SelectedInfobase,
             launcher,
@@ -430,7 +709,8 @@ public partial class MainViewModel : ViewModelBase
             dialog,
             OnLaunched)
         {
-            EnterpriseOverrides = ResolveSessionOverrides
+            EnterpriseOverrides = ResolveSessionOverrides,
+            EnterpriseOverridesConsumed = ResetSessionOverridesAfterLaunch
         };
 
         InitializeCommands();
@@ -451,6 +731,11 @@ public partial class MainViewModel : ViewModelBase
         // Индикатор фоновых загрузок (issue #334, #360, #359): подписка на общий
         // менеджер загрузок, как в конструкторе MainViewModel.WPF.
         InitializeBackgroundDownloadsIndicator();
+
+        // Issue #181: асинхронная ошибка пакетной операции (1С сообщила о монопольном
+        // доступе/занятом файле уже после старта) показывается понятным предупреждением,
+        // а не сырым текстом лога. Подписка живёт вместе с главной ViewModel.
+        OneCLauncher.DesignerBatchCompleted += OnDesignerBatchCompletedLockAware;
     }
 
     // ======================= Коллекции =======================
@@ -474,14 +759,51 @@ public partial class MainViewModel : ViewModelBase
         {
             if (SetPropertyWithRelated(ref _selectedInfobase, value, nameof(SelectedInfobase), nameof(RightPanelTitle), nameof(RightPanelSubtitle),
                     nameof(IsInfobaseSelected), nameof(ShowConnectionInfo), nameof(ShowRightPanelHint),
-                    nameof(RightPanelIconKey), nameof(HasRightPanelIcon)))
+                    nameof(RightPanelIconKey), nameof(HasRightPanelIcon), nameof(ShowOpenFolderLink),
+                    // Issue #180: подсказка кнопки «Конфигуратор» зависит от вида базы.
+                    nameof(ConfiguratorLaunchToolTip)))
             {
                 if (value is not null)
+                {
+                    // issue #182: запоминаем последнюю активную строку для восстановления
+                    // при следующем запуске (в Avalonia сохранение отсутствовало вовсе).
+                    _lastSelectedInfobaseId = value.Id ?? string.Empty;
+                    _lastSelectedGroupPath = string.Empty;
+                    ScheduleSaveSelection();
                     SelectedGroupNode = null;
+                }
+                // Состав блока «Информация о подключении» зависит от вида базы
+                // (issue #138, 1.0.1.84).
+                RebuildConnectionInfoFields();
                 RaiseCommandCanExecuteChanged();
                 UpdateStatus();
             }
         }
+    }
+
+    /// <summary>
+    /// Строки блока «Информация о подключении» (issue #138, 1.0.1.84): заголовки и
+    /// состав зависят от вида информационной базы (файловая, веб-сервер, серверная).
+    /// </summary>
+    public ObservableCollection<ConnectionInfoFieldInfo> ConnectionInfoFields { get; } = new();
+
+    /// <summary>
+    /// Показывать кнопку «Открыть каталог» рядом с заголовком блока подключения
+    /// (issue #138, 1.0.1.84) — только для файловой базы с непустым путём.
+    /// </summary>
+    public bool ShowOpenFolderLink =>
+        SelectedInfobase is { } ib && ConnectionInfoPresenter.CanOpenFolder(ib);
+
+    /// <summary>
+    /// Пересобирает строки блока «Информация о подключении» (issue #138, 1.0.1.84)
+    /// и уведомляет об изменении видимости кнопки «Открыть каталог».
+    /// </summary>
+    private void RebuildConnectionInfoFields()
+    {
+        ConnectionInfoFields.Clear();
+        foreach (var field in ConnectionInfoPresenter.Build(SelectedInfobase))
+            ConnectionInfoFields.Add(field);
+        OnPropertyChanged(nameof(ShowOpenFolderLink));
     }
 
     public GroupNodeViewModel? SelectedGroupNode
@@ -493,6 +815,14 @@ public partial class MainViewModel : ViewModelBase
                     nameof(IsInfobaseSelected), nameof(ShowConnectionInfo), nameof(ShowRightPanelHint),
                     nameof(RightPanelIconKey), nameof(HasRightPanelIcon)))
             {
+                if (value?.Group is not null)
+                {
+                    // issue #182: запоминаем группу (по полному пути) как последнюю активную строку.
+                    _lastSelectedGroupPath = value.FullPath;
+                    _lastSelectedInfobaseId = string.Empty;
+                    ScheduleSaveSelection();
+                }
+
                 if (value is not null)
                     SelectedInfobase = null;
                 UpdateStatus();
@@ -501,6 +831,171 @@ public partial class MainViewModel : ViewModelBase
                 RaiseCommandCanExecuteChanged();
             }
         }
+    }
+
+    /// <summary>Id последней выбранной базы (issue #182) — для восстановления строки при запуске.</summary>
+    public string LastSelectedInfobaseId => _lastSelectedInfobaseId;
+
+    /// <summary>Полный путь последней выбранной группы (issue #182).</summary>
+    public string LastSelectedGroupPath => _lastSelectedGroupPath;
+
+    /// <summary>
+    /// Планирует отложенное сохранение выбора строки (issue #182): значения сразу
+    /// попадают в кэш <see cref="_settings"/>, запись файла — через debounce.
+    /// </summary>
+    private void ScheduleSaveSelection()
+    {
+        _settings.LastSelectedInfobaseId = _lastSelectedInfobaseId;
+        _settings.LastSelectedGroupPath = _lastSelectedGroupPath;
+        // issue #187: секция выделения (Pinned/Home) сохраняется вместе со строкой.
+        _settings.LastSelectionScope = LastSelectionScope;
+
+        var cts = _settingsSaveDebouncer.Schedule();
+        _ = RunDelayedSaveSettingsAsync(cts);
+    }
+
+    /// <summary>
+    /// Отложенная запись настроек (issue #182): отменяется новым выбором строки,
+    /// выполняется на UI-потоке Avalonia (репозиторий не потокобезопасен).
+    /// </summary>
+    private async Task RunDelayedSaveSettingsAsync(System.Threading.CancellationTokenSource cts)
+    {
+        try
+        {
+            await Task.Delay(SelectionSaveDebounceDelay, cts.Token).ConfigureAwait(false);
+            Avalonia.Threading.Dispatcher.UIThread.Post(SaveSettingsSilently);
+        }
+        catch (OperationCanceledException)
+        {
+            // Отменено новым вызовом — штатный debounce.
+        }
+        catch (Exception ex)
+        {
+            _logger.Error("Ошибка отложенного сохранения выбранной строки", ex);
+        }
+        finally
+        {
+            // issue #96/#182: CTS не освобождается; Complete лишь убирает ссылку,
+            // если не запланирован более новый вызов.
+            _settingsSaveDebouncer.Complete(cts);
+        }
+    }
+
+    /// <summary>
+    /// Принудительно сбрасывает отложенное сохранение и пишет настройки на диск
+    /// (issue #182): вызывается при закрытии окна, чтобы последняя активная строка
+    /// гарантированно попала в settings.json.
+    /// </summary>
+    public void FlushPendingSettingsSave()
+    {
+        _settingsSaveDebouncer.CancelPending();
+        _settings.LastSelectedInfobaseId = _lastSelectedInfobaseId;
+        _settings.LastSelectedGroupPath = _lastSelectedGroupPath;
+        // issue #187: секция выделения гарантированно попадает в settings.json.
+        _settings.LastSelectionScope = LastSelectionScope;
+        SaveSettingsSilently();
+    }
+
+    /// <summary>
+    /// Изменение секции выделения (issue #187): обновляем кэш настроек и сохраняем его
+    /// отложенно тем же механизмом, что и саму последнюю строку.
+    /// </summary>
+    partial void OnSelectionScopeChanged()
+    {
+        _settings.LastSelectionScope = LastSelectionScope;
+        ScheduleSaveSelection();
+    }
+
+    /// <summary>
+    /// Принудительно раскрывает цепочку групп до указанного полного пути и убирает
+    /// их из набора свёрнутых (issue #182). Нужно перед восстановлением последней
+    /// активной строки: у свёрнутой группы дочерние строки не материализуются.
+    /// </summary>
+    /// <param name="fullPath">Полный путь группы-цели (для базы — путь её группы).</param>
+    public void ExpandGroupPathForRestore(string? fullPath)
+    {
+        if (string.IsNullOrWhiteSpace(fullPath))
+            return;
+
+        // Служебный узел «Закреплённые» не имеет физического пути группы, поэтому
+        // дополнительно ищем его по NodeKey (issue #187).
+        var node = FindGroupNodeByPathForRestore(fullPath)
+            ?? FindNode(n => n.Group is null && n.IsVisible
+                && string.Equals(n.NodeKey, fullPath, StringComparison.OrdinalIgnoreCase));
+        if (node is null)
+            return;
+
+        var chain = new List<GroupNodeViewModel>();
+        for (var n = node; n is not null; n = n.Parent)
+            chain.Add(n);
+        chain.Reverse();
+        foreach (var n in chain)
+        {
+            n.SetExpandedSilent(true);
+            n.NotifyIsExpanded();
+            // Ключ свёрнутой группы убираем: RebuildTree создаёт узлы заново по
+            // _collapsedGroups, иначе группа-предок осталась бы свёрнутой (issue #182).
+            if (!string.IsNullOrEmpty(n.NodeKey))
+                _collapsedGroups.Remove(n.NodeKey);
+        }
+    }
+
+    /// <summary>
+    /// Строит план раскрытия групп для цели восстановления по текущему дереву и режиму
+    /// списка (issue #187). Если цель видна в «Закреплённых», физическая папка базы
+    /// не раскрывается — окно раскрывает только <see cref="SelectionExpansionPlan.PathsToExpand"/>.
+    /// </summary>
+    /// <param name="target">Цель восстановления (база или группа).</param>
+    public SelectionExpansionPlan PlanLastSelectionExpansion(LastSelectionTarget target)
+    {
+        var infobase = target.Kind == LastSelectionTargetKind.Infobase
+            ? Infobases.FirstOrDefault(i => string.Equals(i.Id, target.Value, StringComparison.Ordinal))
+            : null;
+        var mode = ResolveSelectionListMode();
+        // issue #187: порядок вхождений и раскрытие зависят от сохранённой секции —
+        // для Home первой идёт строка физической группы, для Pinned/Auto — «Закреплённые».
+        var occurrences = SelectionOccurrenceBuilder.Build(GroupNodes, target, mode, infobase, target.Scope);
+        // Свёрнутый узел «Закреплённые» раскрывается только для закреплённого вхождения:
+        // без этого его строки не материализуются (issue #187). Физическая группа при
+        // этом по-прежнему не раскрывается.
+        var pinnedSectionPath = SelectionOccurrenceBuilder.ResolvePinnedSectionPath(GroupNodes);
+        return SelectionRestoreExpansionPlanner.Plan(
+            target, occurrences, mode, pinnedSectionPath, target.Scope);
+    }
+
+    /// <summary>
+    /// Текущий режим списка в терминах политики раскрытия (issue #187): плоские режимы
+    /// («Избранное»/«Недавние»/«Запущенные», поиск, теги, отключённая группировка)
+    /// не имеют дерева групп, поэтому раскрывать в них нечего.
+    /// </summary>
+    private SelectionListMode ResolveSelectionListMode()
+    {
+        if (!_groupByGroup)
+            return SelectionListMode.AllBases;
+        if (!string.IsNullOrWhiteSpace(SearchText))
+            return SelectionListMode.Search;
+        if (HasActiveTagFilter)
+            return SelectionListMode.Tags;
+
+        return _listMode switch
+        {
+            ListViewModes.Favorites => SelectionListMode.Favorites,
+            ListViewModes.Recent => SelectionListMode.Recent,
+            ListViewModes.Running => SelectionListMode.Running,
+            _ => SelectionListMode.Grouped
+        };
+    }
+
+    /// <summary>
+    /// Ищет узел группы по полному пути для восстановления последней активной строки
+    /// (issue #182). Возвращает null, если путь пуст или группа отсутствует в дереве.
+    /// </summary>
+    /// <param name="fullPath">Полный путь группы.</param>
+    public GroupNodeViewModel? FindGroupNodeByPathForRestore(string? fullPath)
+    {
+        if (string.IsNullOrWhiteSpace(fullPath))
+            return null;
+        return FindNode(n => string.Equals(n.FullPath, fullPath, StringComparison.OrdinalIgnoreCase));
     }
 
     // ---- Текущая сессия ----
@@ -514,8 +1009,8 @@ public partial class MainViewModel : ViewModelBase
                     nameof(IsSessionClientThin)))
                 return;
 
-            _settings.SessionClientMode = SessionClientMode().ToString();
-            SaveSettingsSilently();
+            // Issue #156 (S4): значения «Текущей сессии» — runtime-only, в настройки
+            // не пишутся: разовый override не должен переживать перезапуск.
         }
     }
     public bool IsSessionClientAuto { get => SessionClient == "Авто"; set { if (value) SessionClient = "Авто"; } }
@@ -533,8 +1028,7 @@ public partial class MainViewModel : ViewModelBase
 
             // «Текущая сессия» учитывается лаунчером первым шагом приоритета (issue #146).
             OneCLauncher.SessionArchitecture = SessionArchitectureMode();
-            _settings.SessionArchitecture = SessionArchitectureMode().ToString();
-            SaveSettingsSilently();
+            // Issue #156 (S4): в настройки не пишем — значение runtime-only.
         }
     }
 
@@ -554,27 +1048,6 @@ public partial class MainViewModel : ViewModelBase
         "64" => Models.SessionArchitectureMode.X64,
         _ => Models.SessionArchitectureMode.Auto
     };
-
-    private static string SessionClientFromSetting(string? saved) =>
-        Enum.TryParse<SessionClientMode>(saved, true, out var parsed)
-            ? parsed switch
-            {
-                Models.SessionClientMode.Ordinary => "Обычный",
-                Models.SessionClientMode.Thick => "Толстый",
-                Models.SessionClientMode.Thin => "Тонкий",
-                _ => "Авто"
-            }
-            : "Авто";
-
-    private static string SessionArchFromSetting(string? saved) =>
-        Enum.TryParse<SessionArchitectureMode>(saved, true, out var parsed)
-            ? parsed switch
-            {
-                Models.SessionArchitectureMode.X86 => "32",
-                Models.SessionArchitectureMode.X64 => "64",
-                _ => "Авто"
-            }
-            : "Авто";
 
     /// <summary>
     /// Переопределения очередного запуска Предприятия по блоку «Текущая сессия».
@@ -631,6 +1104,54 @@ public partial class MainViewModel : ViewModelBase
     public bool IsSessionArch32 { get => SessionArch == "32"; set { if (value) SessionArch = "32"; } }
     public bool IsSessionArch64 { get => SessionArch == "64"; set { if (value) SessionArch = "64"; } }
 
+    /// <summary>
+    /// Скрепка «Текущей сессии» (issue #156, S2): выбранные значения не сбрасываются
+    /// после успешного запуска «Предприятия». Только runtime-состояние — в настройки
+    /// не пишется, после перезапуска всегда <c>false</c> (S3).
+    /// Кнопка-скрепка в заголовке карточки привязана к этому свойству (A2).
+    /// </summary>
+    public bool IsSessionPinned
+    {
+        get => _sessionPinned;
+        set
+        {
+            if (SetProperty(ref _sessionPinned, value))
+                OnPropertyChanged(nameof(SessionPinTooltip));
+        }
+    }
+
+    /// <summary>
+    /// Локализованная подсказка скрепки «Текущей сессии» (issue #156, A2):
+    /// меняется вместе с состоянием — закрепить или открепить значения.
+    /// </summary>
+    public string SessionPinTooltip =>
+        LocalizationManager.T(IsSessionPinned ? "Main.SessionPinOff" : "Main.SessionPinOn");
+
+    /// <summary>
+    /// Возвращает переключатели «Текущей сессии» в «Авто» после успешного запуска
+    /// «Предприятия» (issue #156, S1). Вызывается из
+    /// <see cref="LaunchViewModel.EnterpriseOverridesConsumed"/> только для запусков,
+    /// к которым применялись переопределения, поэтому «Конфигуратор» и явные
+    /// Thin32/Thick32/Thin64/Thick64 сюда не попадают (S6). Индивидуальные настройки
+    /// баз (<see cref="Infobase.LaunchMode"/>) не меняются никогда (S5).
+    /// </summary>
+    private void ResetSessionOverridesAfterLaunch()
+    {
+        if (!SessionLaunchPolicy.ShouldResetAfterLaunch(
+                _sessionPinned, SessionClientMode(), SessionArchitectureMode(),
+                OneCLaunchMode.Enterprise, launchSucceeded: true))
+        {
+            return;
+        }
+
+        SessionClient = "Авто";
+        SessionArch = "Авто";
+        // Страховка (issue #156, R3): сеттеры не срабатывают при равенстве значений,
+        // а в статике лаунчера могло остаться прежнее переопределение.
+        OneCLauncher.SessionArchitecture = Models.SessionArchitectureMode.Auto;
+        NotifySessionValues();
+    }
+
     // ======================= Загрузка данных =======================
 
     /// <summary>Загружает настройки, список баз и групп, строит дерево.</summary>
@@ -639,6 +1160,19 @@ public partial class MainViewModel : ViewModelBase
         try
         {
             _settings = _repository.LoadSettings();
+            // issue #182: последняя активная строка (база или группа) — для восстановления
+            // выделения и прокрутки после запуска (в Avalonia не сохранялась вовсе).
+            _lastSelectedInfobaseId = _settings.LastSelectedInfobaseId ?? string.Empty;
+            _lastSelectedGroupPath = _settings.LastSelectedGroupPath ?? string.Empty;
+            // issue #187: секция выделения (Pinned/Home); пусто — автоопределение
+            // для старых settings.json.
+            LoadSelectionScope(_settings.LastSelectionScope);
+            // issue #145: доли цвета строки-папки применяются к ThemeManager до
+            // построения дерева, чтобы строки сразу получили правильные кисти.
+            Themes.ThemeManager.ConfigureGroupRowTint(
+                AppSettings.NormalizeGroupColorTintPercent(_settings.GroupColorTintPercent),
+                AppSettings.NormalizeGroupColorTintPercent(_settings.GroupColorHoverTintPercent));
+            _customLaunchParameters = new List<string>(_settings.CustomLaunchParameters ?? new List<string>());
             _allInfobases = _repository.Load();
             _groups = _repository.LoadGroups();
 
@@ -669,19 +1203,35 @@ public partial class MainViewModel : ViewModelBase
             _defaultDoubleClickAction = DoubleClickAction.Normalize(_settings.DefaultDoubleClickAction);
             _sortField = string.IsNullOrWhiteSpace(_settings.SortField) ? "Name" : _settings.SortField;
             _sortAscending = _settings.SortAscending;
-            // Вид списка хранится теми же признаками, что и в WPF: «избранные» / «запущенные».
-            if (_settings.ShowRunningOnly)
-                _listMode = "Running";
-            else
-                _listMode = _settings.ShowFavoritesOnly ? "Favorites" : "All";
-            _sessionClient = SessionClientFromSetting(_settings.SessionClientMode);
-            _sessionArch = SessionArchFromSetting(_settings.SessionArchitecture);
+            // Вид списка хранится единым полем ListMode (issue #52); старые файлы
+            // мигрируются в NormalizeForLoad из флагов ShowFavoritesOnly/ShowRunningOnly.
+            _listMode = ListViewModes.Normalize(_settings.ListMode);
+            // Issue #156 (S4): «Текущая сессия» — runtime-only. Сохранённые ранее
+            // SessionClientMode/SessionArchitecture (устаревшие поля AppSettings)
+            // игнорируются: после старта всегда «Авто»/«Авто», скрепка отжата.
+            _sessionClient = "Авто";
+            _sessionArch = "Авто";
+            _sessionPinned = false;
             // «Текущая сессия» учитывается лаунчером первым шагом приоритета
             // выбора разрядности (issue #146), даже для запусков напрямую.
-            OneCLauncher.SessionArchitecture = SessionArchitectureMode();
+            // Явная установка Auto — страховка от значения, оставшегося в статике (R3).
+            OneCLauncher.SessionArchitecture = Models.SessionArchitectureMode.Auto;
+            // Общая авторизация для всех ИБ (issue #57): fallback при незаданной
+            // авторизации базы. Передаётся резолверу через статики лаунчера.
+            // Раздельные по режимам (Enterprise/Configurator) при незаданности
+            // дают fallback на legacy (CommonAuthorization) — см. InfobaseAuthResolver.
+            OneCLauncher.CommonAuthorization = _settings.CommonAuthorization;
+            OneCLauncher.CommonEnterpriseAuthorization = _settings.CommonEnterpriseAuth;
+            OneCLauncher.CommonConfiguratorAuthorization = _settings.CommonConfiguratorAuth;
+            // Настройки загружены, статики заполнены (issue #57, 1.0.1.7) — ленивое
+            // EnsureCommonAuthLoaded() для CLI/проводника больше не нужно.
+            OneCLauncher.MarkCommonAuthLoaded();
             ApplyDefaultArchitecture();
             ApplyAdditionalSearchPaths();
             ApplyTemplateCatalogPaths();
+            // Дополнительные корни кеша 1С (issue #109): применяются к статическому
+            // OneCCacheCleaner при загрузке настроек.
+            Services.OneCCacheCleaner.SetAdditionalRoots(_settings.AdditionalCacheRoots);
 
             OnPropertyChanged(nameof(GroupByGroup));
             OnPropertyChanged(nameof(ShowEmptyGroups));
@@ -696,6 +1246,12 @@ public partial class MainViewModel : ViewModelBase
             NotifySessionSettings();
 
             RebuildTree();
+            // Группа «Мои программы» (issue #91): «1С:Стартер» переносится в группу при
+            // первом запуске (пустой список), отдельной кнопки стартера на панели нет;
+            // затем список загружается после настроек, чтобы панель запуска сразу
+            // показала сохранённые программы.
+            EnsureCustomProgramsStarterMigration();
+            ReloadCustomPrograms();
             UpdateStatus(string.Format(LocalizationManager.T("Main.LoadedBases"), _allInfobases.Count));
 
             // Дата изменений файла ИБ для колонки «Дата изменений» (Этап 13) считается
@@ -759,6 +1315,21 @@ public partial class MainViewModel : ViewModelBase
     /// помещается в <see cref="Infobase.FileLastWriteTimeUtc"/>, что обновляет колонку.
     /// </summary>
     private async void RefreshFileModifiedTimesInBackground()
+    {
+        // v100114: фоновый async void — исключение не должно ронять приложение;
+        // тихо пишем в журнал (диалоги из фонового обновления колонки не нужны).
+        try
+        {
+            await RefreshFileModifiedTimesInBackgroundCoreAsync();
+        }
+        catch (Exception ex)
+        {
+            _logger.Error("Ошибка фонового расчёта дат изменения файловых баз", ex);
+        }
+    }
+
+    /// <summary>Тело фонового расчёта дат изменения (см. <see cref="RefreshFileModifiedTimesInBackground"/>).</summary>
+    private async System.Threading.Tasks.Task RefreshFileModifiedTimesInBackgroundCoreAsync()
     {
         var fileBases = _allInfobases.Where(ib => ib.Connection.Type == ConnectionType.File).ToList();
         if (fileBases.Count == 0)
@@ -824,7 +1395,6 @@ public partial class MainViewModel : ViewModelBase
                 root.Detach();
         }
         AllGroupNodes.Clear();
-        GroupNodes.Clear();
         FlatItems.Clear();
 
         var roots = GroupNodeViewModel.BuildTree(_groups);
@@ -833,12 +1403,14 @@ public partial class MainViewModel : ViewModelBase
         foreach (var root in roots)
             AllGroupNodes.Add(root);
 
-        // Определяем, какие корневые группы реально показывать (содержат базы).
-        foreach (var root in AllGroupNodes)
-        {
-            if (_showEmptyGroups || root.ContainsInfobases)
-                GroupNodes.Add(root);
-        }
+        // Стабильный набор корней (issue #21, Этап F): плоский узел + все корни групп.
+        // Видимость узлов применяет ApplyFilterCore/ApplyStableRoots — переключение
+        // вкладки не меняет состав GroupNodes (нет Reset, контейнеры корней не
+        // пересоздаются).
+        _flatNode ??= new GroupNodeViewModel(null);
+        var stable = new List<GroupNodeViewModel>(AllGroupNodes.Count + 1) { _flatNode };
+        stable.AddRange(AllGroupNodes);
+        GroupNodes.ReplaceAll(stable);
 
         RebuildTagFilters();
         ApplyFilter();
@@ -1013,6 +1585,12 @@ public partial class MainViewModel : ViewModelBase
         !string.IsNullOrWhiteSpace(SearchText) || HasActiveTagFilter || _listMode != "All";
 
     /// <summary>
+    /// Активен ли плоский режим дерева (issue #21, Этап F): фильтр/поиск/«Избранное»/
+    /// «Недавние»/отключённая группировка — виден только плоский узел, группы скрыты.
+    /// </summary>
+    public bool IsFlatModeActive => !_groupByGroup || IsFilterModeActive();
+
+    /// <summary>
     /// true, если база должна показываться в списках с учётом приватности (0.3.9.85):
     /// не приватная — всегда; приватная — только когда активный профиль разблокирован
     /// паролем (или у профиля нет пароля). Сбой получения сервиса (тестовый контекст)
@@ -1054,12 +1632,13 @@ public partial class MainViewModel : ViewModelBase
         TreeRebuilding?.Invoke();
 
         var filterActive = IsFilterModeActive();
+        var flatMode = filterActive || !_groupByGroup;
 
         // Плоский список нужен в двух случаях: активен фильтр (поиск, теги,
         // «Избранное», «Недавние») либо пользователь отключил группировку.
         // Дерево привязано только к GroupNodes, поэтому результат кладётся
         // одним узлом туда же, иначе список остался бы пустым.
-        if (filterActive || !_groupByGroup)
+        if (flatMode)
         {
             // Для «Избранное»/«Недавние» берётся готовый кэш (не пересчитывается
             // при переключении вкладок без изменения данных, issue #21); для
@@ -1070,32 +1649,73 @@ public partial class MainViewModel : ViewModelBase
             // в списке, не пересоздаются; при неизменном составе событий нет вовсе.
             FlatItems.ReplaceItemWise(visible);
 
+            // Подпись корня (issue #133): при пустом поле поиска — имя раздела
+            // («Все»/«Избранное»/«Недавние»/«Запущенные»), при непустом — «Найдено».
+            // Правило общее для WPF и Avalonia — TreeRootHeaderResolver.
+            var header = TreeRootHeaderResolver.Resolve(
+                TreeRootHeaderResolver.FromListViewMode(ListViewModes.Parse(_listMode)),
+                !string.IsNullOrWhiteSpace(SearchText));
+
             // Постоянный плоский узел (issue #21, Этап C): переиспользуем один узел и
             // обновляем только его содержимое (маркер/имя + Items одним Reset) — контейнер
             // корневого узла в дереве не пересоздаётся при каждом переключении вкладки.
             _flatNode ??= new GroupNodeViewModel(null);
             _flatNode.ResetFlatContent(
                 visible,
-                displayName: filterActive ? LocalizationManager.T("Main.FlatFound") : null,
-                marker: filterActive ? null : GroupNodeViewModel.AllBasesMarker);
+                displayName: LocalizationManager.T(header.NameKey),
+                marker: header.UseAllBasesMarker ? GroupNodeViewModel.AllBasesMarker : null);
             _flatNode.SetExpandedSilent(true);
-
-            GroupNodes.ReplaceItemWise(new[] { _flatNode });
         }
         else
         {
             FlatItems.ReplaceItemWise(Array.Empty<object>());
-            GroupNodes.ReplaceItemWise(
-                AllGroupNodes.Where(root => _showEmptyGroups || root.ContainsInfobases).ToList());
         }
 
-        // Выбранный узел мог исчезнуть из дерева: поиск и отключение группировки
-        // подменяют его плоским списком. Иначе правая панель продолжила бы
-        // показывать группу, которой в дереве уже нет.
-        if (SelectedGroupNode is { } selected && FindNode(node => ReferenceEquals(node, selected)) is null)
+        // Стабильный набор корней (issue #21, Этап F): GroupNodes всегда содержит
+        // плоский узел и все корни AllGroupNodes; переключение вкладки меняет только
+        // видимость узлов, а не состав коллекции — контейнеры корней не пересоздаются
+        // (нет Reset GroupNodes, collReset=0 в CM_TREESWITCH).
+        ApplyStableRoots(flatMode);
+
+        // Выбранный узел мог стать скрытым (плоский режим, пустая группа): иначе
+        // правая панель продолжила бы показывать группу, которой в дереве нет.
+        if (SelectedGroupNode is { } selected && !selected.IsVisible)
             SelectedGroupNode = null;
 
         TreeRebuilt?.Invoke();
+    }
+
+    /// <summary>
+    /// Применяет стабильный набор корней дерева (issue #21, Этап F): GroupNodes всегда
+    /// содержит плоский узел и все корни <see cref="AllGroupNodes"/>, а переключение
+    /// вкладки меняет только видимость узлов (<see cref="GroupNodeViewModel.IsVisible"/>),
+    /// а не состав коллекции. Так контейнеры корней не пересоздаются (нет Reset
+    /// GroupNodes) — источник роста heapAfterGcMb и задержки переключения вкладок.
+    /// </summary>
+    /// <param name="flatMode">true — плоский режим (фильтр/поиск/«Избранное»/«Недавние»/
+    /// отключённая группировка): виден только плоский узел, группы скрыты.</param>
+    private void ApplyStableRoots(bool flatMode)
+    {
+        SyncStableRoots();
+
+        _flatNode.IsVisible = flatMode;
+        foreach (var root in AllGroupNodes)
+            root.IsVisible = !flatMode && (_showEmptyGroups || root.ContainsInfobases);
+    }
+
+    /// <summary>
+    /// Синхронизирует <see cref="GroupNodes"/> со стабильным набором
+    /// [_flatNode, ...AllGroupNodes]. На чистом переключении вкладки состав не меняется —
+    /// <see cref="ObservableRangeCollection{T}.ReplaceItemWise"/> ничего не делает (событий
+    /// нет). Состав меняется только при пересборке дерева или добавлении/удалении узла
+    /// «Закреплённые» — тогда поштучные события (пересечение велико, Reset не нужен).
+    /// </summary>
+    private void SyncStableRoots()
+    {
+        _flatNode ??= new GroupNodeViewModel(null);
+        var desired = new List<GroupNodeViewModel>(AllGroupNodes.Count + 1) { _flatNode };
+        desired.AddRange(AllGroupNodes);
+        GroupNodes.ReplaceItemWise(desired);
     }
 
     /// <summary>
@@ -1148,7 +1768,9 @@ public partial class MainViewModel : ViewModelBase
             if (!ContainsIgnoreCase(ib.Name, q)
                 && !ContainsIgnoreCase(ib.ServerDatabaseDisplay, q)
                 && !ContainsIgnoreCase(ib.ConfigurationName, q)
-                && !ContainsIgnoreCase(ib.PlatformVersion, q))
+                && !ContainsIgnoreCase(ib.PlatformVersion, q)
+                // Заметка базы (п.8, 1.0.0.90): текст карточки участвует в поиске дерева.
+                && !ContainsIgnoreCase(NoteSearchText(ib), q))
                 return false;
         }
 
@@ -1416,7 +2038,7 @@ public partial class MainViewModel : ViewModelBase
         try
         {
             dialog = new Workspace1C.ConnectionSettingsWindow(
-                ib, _groups, InstalledPlatformVersions(), ib.Group,
+                ib, _groups, FindInstalledPlatformVersions(), ib.Group,
                 AvailableServers(), AvailablePorts(), AvailableConfigurations(),
                 // Существующие теги всех баз — для автодополнения при добавлении (issue #283).
                 _allInfobases.SelectMany(i => i.Tags)
@@ -1470,6 +2092,9 @@ public partial class MainViewModel : ViewModelBase
         // Ссылка та же, поэтому сеттер молчит, а в строке состояния остаются
         // прежние порт, версия, пользователь и путь. Пересобираем явно.
         UpdateStatus();
+        // Строки блока «Информация о подключении» тоже пересобираем явно
+        // (issue #138, 1.0.1.84): сеттер не сработал из-за той же ссылки.
+        RebuildConnectionInfoFields();
     }
 
     private void AddInfobase()
@@ -1513,7 +2138,7 @@ public partial class MainViewModel : ViewModelBase
         {
             dialog = new Workspace1C.CreateInfobaseWindow(
                 fromTemplate,
-                InstalledPlatformVersions(),
+                FindInstalledPlatformVersions(),
                 defaultGroupPath,
                 _groups,
                 CreateInfobaseServers());
@@ -1528,6 +2153,7 @@ public partial class MainViewModel : ViewModelBase
             return;
 
         _allInfobases.Add(dialog.Result);
+        Workspace1C.Services.Audit.AuditHub.Write(Workspace1C.Services.Audit.AuditActions.InfobaseAdd, dialog.Result.Name, true);
         SaveSilently();
         RebuildTree();
         ExportToIbasesAfterLocalChange();
@@ -1544,7 +2170,7 @@ public partial class MainViewModel : ViewModelBase
         try
         {
             dialog = new Workspace1C.ConnectionSettingsWindow(
-                null, _groups, InstalledPlatformVersions(), defaultGroupPath,
+                null, _groups, FindInstalledPlatformVersions(), defaultGroupPath,
                 AvailableServers(), AvailablePorts(), AvailableConfigurations(),
                 // Существующие теги всех баз — для автодополнения при добавлении (issue #283).
                 _allInfobases.SelectMany(i => i.Tags)
@@ -1561,6 +2187,7 @@ public partial class MainViewModel : ViewModelBase
             return;
 
         _allInfobases.Add(dialog.Result);
+        Workspace1C.Services.Audit.AuditHub.Write(Workspace1C.Services.Audit.AuditActions.InfobaseAdd, dialog.Result.Name, true);
         SaveSilently();
         RebuildTree();
         ExportToIbasesAfterLocalChange();
@@ -1975,6 +2602,20 @@ public partial class MainViewModel : ViewModelBase
     {
         var targetPath = groupFullPath ?? string.Empty;
         var targetNorm = NormalizeGroupPath(targetPath);
+
+        // Диагностика issue #112: перенос в «Без группы» журналируется со стеком
+        // вызова — по diagnostics-ZIP видно, какой механизм записал Group = ""
+        // (DnD-ghost, стабилизация выделения, пакетная операция и т.п.).
+        if (string.IsNullOrEmpty(targetNorm))
+        {
+            _logger.Warn($"[move] «{infobase.Name}» (Id={infobase.Id}) → «Без группы»; " +
+                         $"была в: «{infobase.Group}»;\n{Environment.StackTrace}");
+        }
+        else
+        {
+            _logger.Info($"[move] «{infobase.Name}» → «{targetNorm}» (была в «{infobase.Group}»)");
+        }
+
         infobase.Group = string.IsNullOrEmpty(targetNorm) ? targetPath : targetNorm;
 
         var siblings = _allInfobases
@@ -2341,9 +2982,56 @@ public partial class MainViewModel : ViewModelBase
             _logger.Error("Не удалось применить язык интерфейса", ex);
         }
 
+        // Вычисляемые локализованные свойства (например, LongOperationAlarmTooltip
+        // у колокольчика, issue #131) не откликаются на смену языка сами: пустое имя
+        // свойства означает «изменились все» — так же делает WPF-версия
+        // (MainViewModel.Theme.cs, HandleLanguageChanged). Подсказку уведомляем и
+        // явно — не полагаемся на обработку пустого имени в привязках Avalonia.
+        OnPropertyChanged(nameof(LongOperationAlarmTooltip));
+        OnPropertyChanged(string.Empty);
         // Строка состояния собрана из локализованных частей и хранится готовой,
         // поэтому её надо пересобрать: сама она на смену языка не откликается.
         UpdateStatus();
+    }
+
+    /// <summary>
+    /// Доля цвета группы в фоне строки-папки, проценты 0–100 (issue #145).
+    /// 0 — цвет не подмешивается, 100 — чистый цвет группы. Изменение применяется
+    /// сразу, без перезапуска: пересчитываются кисти уже построенных строк.
+    /// </summary>
+    public int GroupColorTintPercent
+    {
+        get => AppSettings.NormalizeGroupColorTintPercent(_settings.GroupColorTintPercent);
+        set
+        {
+            var clamped = AppSettings.NormalizeGroupColorTintPercent(value);
+            if (_settings.GroupColorTintPercent == clamped) return;
+            _settings.GroupColorTintPercent = clamped;
+            // Применяем сразу; запись в settings.json выполняет окно настроек
+            // по «ОК», поэтому «Отмена» не сохраняет изменения.
+            Themes.ThemeManager.ConfigureGroupRowTint(
+                GroupColorTintPercent, GroupColorHoverTintPercent);
+            OnPropertyChanged();
+        }
+    }
+
+    /// <summary>
+    /// Доля цвета группы в фоне строки-папки при наведении, проценты 0–100 (issue #145).
+    /// 0 — цвет не подмешивается, 100 — чистый цвет группы.
+    /// </summary>
+    public int GroupColorHoverTintPercent
+    {
+        get => AppSettings.NormalizeGroupColorTintPercent(_settings.GroupColorHoverTintPercent);
+        set
+        {
+            var clamped = AppSettings.NormalizeGroupColorTintPercent(value);
+            if (_settings.GroupColorHoverTintPercent == clamped) return;
+            _settings.GroupColorHoverTintPercent = clamped;
+            // Применяем сразу; сохранение — по «ОК» окна настроек.
+            Themes.ThemeManager.ConfigureGroupRowTint(
+                GroupColorTintPercent, GroupColorHoverTintPercent);
+            OnPropertyChanged();
+        }
     }
 
     /// <summary>
@@ -2355,7 +3043,8 @@ public partial class MainViewModel : ViewModelBase
     {
         _settings.Language = Workspace1C.Localization.LocalizationManager.Instance.CurrentLanguage;
         Console.Error.WriteLine("[l10n-debug] PersistSettings language=" + _settings.Language);
-        SaveSettingsSilently();
+        // issue #182: при закрытии сбрасываем и отложенное сохранение выбранной строки.
+        FlushPendingSettingsSave();
     }
 
     private void ExitApplication()
@@ -2380,8 +3069,45 @@ public partial class MainViewModel : ViewModelBase
 
     private void SaveSettingsSilently()
     {
-        try { _repository.SaveSettings(_settings); }
+        try
+        {
+            // Issue #146: любое сохранение настроек фиксирует явное решение по правке
+            // структуры меню «Утилиты» (автовключение при наличии файла больше не сработает).
+            _settings.UtilitiesMenuEditingEnabledInitialized = true;
+            // issue #71 (запоминание размеров окон настроек): размеры окон «Настройки»
+            // и «Настройка информационной базы» окна пишут напрямую в файл настроек
+            // (репозиторий) — кэш главного VM их не видит. Подхватываем сохранённые
+            // значения в кэш, чтобы очередное сохранение кэша не затирало запомненные
+            // пользователем размеры (единый источник — файл настроек).
+            SyncSettingsWindowSizesFromStore();
+            _repository.SaveSettings(_settings);
+        }
         catch (Exception ex) { _logger.Error("Не удалось сохранить настройки", ex); }
+    }
+
+    /// <summary>
+    /// Синхронизирует сохранённые размеры окон настроек из файла в кэш
+    /// <see cref="_settings"/> (issue #71): окна пишут размеры через репозиторий
+    /// (своего кэша MainViewModel у них нет), а сохранение кэша целиком иначе
+    /// возвращало бы старые (стартовые/нулевые) значения.
+    /// </summary>
+    private void SyncSettingsWindowSizesFromStore()
+    {
+        try
+        {
+            var stored = _repository.LoadSettings();
+            if (stored is null)
+                return;
+            _settings.SettingsWindowWidth = stored.SettingsWindowWidth;
+            _settings.SettingsWindowHeight = stored.SettingsWindowHeight;
+            _settings.ConnectionSettingsWindowWidth = stored.ConnectionSettingsWindowWidth;
+            _settings.ConnectionSettingsWindowHeight = stored.ConnectionSettingsWindowHeight;
+        }
+        catch (Exception)
+        {
+            // Размеры окон не критичны для сохранения остальных настроек: сбой чтения
+            // файла не должен ронять сохранение.
+        }
     }
 }
 #endif

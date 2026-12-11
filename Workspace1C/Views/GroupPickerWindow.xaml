@@ -15,7 +15,6 @@
         MinHeight="480" MinWidth="460"
         WindowStartupLocation="CenterOwner"
         ResizeMode="CanResizeWithGrip"
-        FontFamily="Segoe UI"
         FontSize="13"
         ShowInTaskbar="False"
         Background="{DynamicResource ContentBackgroundBrush}">
@@ -50,7 +49,7 @@
                                         <ToggleButton.Template>
                                             <ControlTemplate TargetType="ToggleButton">
                                                 <TextBlock x:Name="ExpanderSymbol" Text="+"
-                                                           FontSize="16" FontWeight="Bold"
+                                                           FontSize="16" FontWeight="SemiBold"
                                                            HorizontalAlignment="Center" VerticalAlignment="Center"
                                                            Foreground="{DynamicResource TextSecondaryBrush}"/>
                                                 <ControlTemplate.Triggers>
@@ -103,7 +102,7 @@
                         <ControlTemplate.Triggers>
                             <Trigger Property="IsChecked" Value="True">
                                 <Setter TargetName="bd" Property="Background" Value="{DynamicResource AccentBrush}"/>
-                                <Setter Property="Foreground" Value="White"/>
+                                <Setter Property="Foreground" Value="{DynamicResource TextOnAccentBrush}"/>
                             </Trigger>
                             <Trigger Property="IsMouseOver" Value="True">
                                 <Setter TargetName="bd" Property="Background" Value="{DynamicResource ItemHoverBrush}"/>
@@ -113,66 +112,10 @@
                 </Setter.Value>
             </Setter>
         </Style>
-        <Style x:Key="OutlinedButton" TargetType="Button">
-            <Setter Property="Cursor" Value="Hand"/>
-            <Setter Property="Height" Value="38"/>
-            <Setter Property="MinWidth" Value="116"/>
-            <Setter Property="Padding" Value="14,6"/>
-            <Setter Property="Background" Value="Transparent"/>
-            <Setter Property="BorderBrush" Value="{DynamicResource SecondaryButtonBackgroundBrush}"/>
-            <Setter Property="BorderThickness" Value="1.5"/>
-            <Setter Property="Template">
-                <Setter.Value>
-                    <ControlTemplate TargetType="Button">
-                        <Border x:Name="bd" Background="{TemplateBinding Background}"
-                                BorderBrush="{TemplateBinding BorderBrush}"
-                                BorderThickness="{TemplateBinding BorderThickness}"
-                                CornerRadius="10" Padding="{TemplateBinding Padding}">
-                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                        </Border>
-                        <ControlTemplate.Triggers>
-                            <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="bd" Property="Background" Value="{DynamicResource SecondaryButtonHoverBrush}"/>
-                            </Trigger>
-                            <Trigger Property="IsPressed" Value="True">
-                                <Setter TargetName="bd" Property="Background" Value="{DynamicResource SecondaryButtonPressedBrush}"/>
-                            </Trigger>
-                            <Trigger Property="IsEnabled" Value="False">
-                                <Setter TargetName="bd" Property="Opacity" Value="0.5"/>
-                            </Trigger>
-                        </ControlTemplate.Triggers>
-                    </ControlTemplate>
-                </Setter.Value>
-            </Setter>
-        </Style>
-        <Style x:Key="PrimaryButton" TargetType="Button" BasedOn="{StaticResource OutlinedButton}">
-            <Setter Property="Background" Value="{DynamicResource AccentBrush}"/>
-            <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
-            <Setter Property="Foreground" Value="{DynamicResource TextOnAccentBrush}"/>
-            <Setter Property="Template">
-                <Setter.Value>
-                    <ControlTemplate TargetType="Button">
-                        <Border x:Name="bd" Background="{TemplateBinding Background}"
-                                BorderBrush="{TemplateBinding BorderBrush}"
-                                BorderThickness="0"
-                                CornerRadius="10" Padding="{TemplateBinding Padding}">
-                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                        </Border>
-                        <ControlTemplate.Triggers>
-                            <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="bd" Property="Background" Value="{DynamicResource AccentHoverBrush}"/>
-                            </Trigger>
-                            <Trigger Property="IsPressed" Value="True">
-                                <Setter TargetName="bd" Property="Background" Value="{DynamicResource AccentPressedBrush}"/>
-                            </Trigger>
-                            <Trigger Property="IsEnabled" Value="False">
-                                <Setter TargetName="bd" Property="Opacity" Value="0.5"/>
-                            </Trigger>
-                        </ControlTemplate.Triggers>
-                    </ControlTemplate>
-                </Setter.Value>
-            </Setter>
-        </Style>
+        <!-- Единый контракт кнопок (issue #26): «Отмена» — вторичная SecondaryButton,
+             основная кнопка — акцентная ModernButton. Локальные SecondaryButton
+             (янтарный контур) и PrimaryButton (акцент) больше не дублируют темы,
+             а наследуют единые стили; сохранены размеры окна. -->
     </Window.Resources>
 
     <Grid Margin="20,18,20,16">
@@ -193,13 +136,17 @@
             </Grid.ColumnDefinitions>
             <Border Grid.Column="0" Width="40" Height="40" CornerRadius="8" Margin="0,0,12,0"
                     VerticalAlignment="Top" Background="{DynamicResource AccentBrush}">
-                <materialDesign:PackIcon Kind="Folder" Width="20" Height="20" Foreground="White"
+                <materialDesign:PackIcon Kind="Folder" Width="20" Height="20" Foreground="{DynamicResource TextOnAccentBrush}"
                                          HorizontalAlignment="Center" VerticalAlignment="Center"/>
             </Border>
             <StackPanel Grid.Column="1">
-                <TextBlock x:Name="TitleText" Text="" FontSize="17" FontWeight="SemiBold"/>
-                <TextBlock x:Name="SubtitleText" Text="" FontSize="12.5"
-                           Foreground="{DynamicResource TextSecondaryBrush}"/>
+                <!-- Перенос заголовка/подзаголовка (issue #55): при уменьшении ширины
+                     окна текст переносится, а не обрезается правым краем. -->
+                <TextBlock x:Name="TitleText" Text="" FontSize="15" FontWeight="SemiBold"
+                           TextWrapping="Wrap"/>
+                <TextBlock x:Name="SubtitleText" Text="" FontSize="12"
+                           Foreground="{DynamicResource TextSecondaryBrush}"
+                           TextWrapping="Wrap"/>
             </StackPanel>
             <controls:HelpLink x:Name="HelpLink" Grid.Column="2" Margin="8,0,0,0" VerticalAlignment="Top"
                                HelpText=""/>
@@ -230,8 +177,7 @@
                     <Button x:Name="ClearSearch" Grid.Column="2" Background="Transparent" BorderThickness="0"
                             Padding="4,0" Cursor="Hand" Visibility="Collapsed" Click="OnClearSearch_Click"
                             ToolTip="{loc:Loc Main.ClearSearch}">
-                        <materialDesign:PackIcon Kind="Close" Width="13" Height="13"
-                                                 Foreground="{DynamicResource TextSecondaryBrush}"/>
+                        <Path Data="{DynamicResource IconClose}" Stretch="Uniform" Fill="{DynamicResource TextSecondaryBrush}" Width="13" Height="13"/>
                     </Button>
                 </Grid>
             </Border>
@@ -269,9 +215,12 @@
                         <HierarchicalDataTemplate DataType="{x:Type vm:GroupNodeViewModel}"
                                                   ItemsSource="{Binding Children}">
                             <StackPanel Orientation="Horizontal" Margin="0,1">
+                                <!-- Аудит UI P1-2: в списке выбора группы чип остаётся исходным
+                                     цветом группы (HeaderStripeBrush), а не пастелью строки дерева —
+                                     иначе белая иконка теряла бы контраст, а выбор цвета — наглядность. -->
                                 <Border Padding="6,3" CornerRadius="6" Margin="0,0,8,0"
                                         VerticalAlignment="Center"
-                                        Background="{Binding HeaderBrush}">
+                                        Background="{Binding HeaderStripeBrush}">
                                     <Path Width="18" Height="18" Stretch="Uniform"
                                           Fill="{Binding IconBrush}">
                                         <Path.Data>
@@ -283,7 +232,7 @@
                                         </Path.Data>
                                     </Path>
                                 </Border>
-                                <TextBlock Text="{Binding DisplayName}" FontSize="14" VerticalAlignment="Center"
+                                <TextBlock Text="{Binding DisplayName}" FontSize="13" VerticalAlignment="Center"
                                            Foreground="{DynamicResource TextPrimaryBrush}"
                                            TextTrimming="CharacterEllipsis"/>
                             </StackPanel>
@@ -305,28 +254,26 @@
             <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
                 <materialDesign:PackIcon Kind="ChevronRight" Width="15" Height="15"
                                          Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,6,0"/>
-                <TextBlock x:Name="PathLabel" FontSize="12.5" MaxWidth="260"
+                <TextBlock x:Name="PathLabel" FontSize="12" MaxWidth="260"
                            Foreground="{DynamicResource TextSecondaryBrush}"
                            TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
             </StackPanel>
             <StackPanel Grid.Column="1" Orientation="Horizontal">
                 <Button x:Name="SelectButton" Style="{StaticResource PrimaryButton}" IsDefault="True"
+                        Height="38" MinWidth="116"
                         IsEnabled="False" Click="OnSelect_Click" Margin="0,0,8,0">
                     <StackPanel Orientation="Horizontal">
-                        <materialDesign:PackIcon Kind="Check" Width="16" Height="16"
-                                                 Foreground="{DynamicResource TextOnAccentBrush}" Margin="0,0,6,0"
-                                                 VerticalAlignment="Center"/>
+                        <Path Data="{DynamicResource IconCheck}" Stretch="Uniform" Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" Width="16" Height="16" Margin="0,0,6,0" VerticalAlignment="Center"/>
                         <TextBlock Text="{loc:Loc Common.Select}" VerticalAlignment="Center"
-                                   FontWeight="SemiBold" Foreground="{DynamicResource TextOnAccentBrush}"/>
+                                   FontWeight="SemiBold"/>
                     </StackPanel>
                 </Button>
-                <Button Style="{StaticResource OutlinedButton}" IsCancel="True" Click="OnCancel_Click">
+                <Button Style="{StaticResource SecondaryButton}" Height="38" MinWidth="116"
+                        IsCancel="True" Click="OnCancel_Click">
                     <StackPanel Orientation="Horizontal">
-                        <materialDesign:PackIcon Kind="Close" Width="15" Height="15"
-                                                 Foreground="{DynamicResource ButtonTextBrush}" Margin="0,0,6,0"
-                                                 VerticalAlignment="Center"/>
+                        <Path Data="{DynamicResource IconClose}" Stretch="Uniform" Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" Width="15" Height="15" Margin="0,0,6,0" VerticalAlignment="Center"/>
                         <TextBlock Text="{loc:Loc Common.Cancel}" VerticalAlignment="Center"
-                                   FontWeight="SemiBold" Foreground="{DynamicResource ButtonTextBrush}"/>
+                                   FontWeight="SemiBold"/>
                     </StackPanel>
                 </Button>
             </StackPanel>

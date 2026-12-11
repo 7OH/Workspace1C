@@ -6,10 +6,9 @@
         xmlns:loc="clr-namespace:Workspace1C.Localization"
         Title="{loc:Loc DeleteInfobase.Title}"
         Icon="{StaticResource AppIcon}"
-        Width="520" MinWidth="460" Height="Auto" SizeToContent="Height"
+        Width="600" MinWidth="520" MaxWidth="700" MaxHeight="620" Height="Auto" SizeToContent="Height"
         WindowStartupLocation="CenterOwner"
         ResizeMode="NoResize"
-        FontFamily="Segoe UI"
         FontSize="13"
         ShowInTaskbar="False"
         Background="{DynamicResource ContentBackgroundBrush}">
@@ -25,8 +24,10 @@
         </Style>
     </Window.Resources>
 
+    <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
     <Grid Margin="20">
         <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="Auto"/>
@@ -36,8 +37,8 @@
 
         <StackPanel Grid.Row="0" Orientation="Horizontal" Margin="0,0,0,14">
             <materialDesign:PackIcon Kind="AlertCircleOutline" Width="28" Height="28"
-                                     Foreground="#EF4444" VerticalAlignment="Center" Margin="0,0,12,0"/>
-            <TextBlock Text="{loc:Loc DeleteInfobase.Title}" FontSize="16" FontWeight="SemiBold"
+                                     Foreground="{DynamicResource ErrorBrush}" VerticalAlignment="Center" Margin="0,0,12,0"/>
+            <TextBlock Text="{loc:Loc DeleteInfobase.Title}" FontSize="15" FontWeight="SemiBold"
                        VerticalAlignment="Center"/>
         </StackPanel>
 
@@ -87,8 +88,27 @@
         <TextBlock Grid.Row="2" Text="{loc:Loc DeleteInfobase.Note}"
                    Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap" Margin="0,0,0,12"/>
 
-        <Border Grid.Row="3" x:Name="PhysicalPanel" Background="#FEF2F2"
-                BorderBrush="#FECACA" BorderThickness="1" CornerRadius="8" Padding="12" Margin="0,0,0,16">
+        <!-- Панель удаления кэша (issue #119): чекбокс включён по умолчанию, размер кэша
+             подставляется кодом за разметкой. Видна для баз любых типов — кэш 1С
+             хранится локально у клиента и для серверных баз тоже. -->
+        <Border Grid.Row="3" x:Name="CachePanel" Background="{DynamicResource CardBackgroundBrush}"
+                BorderBrush="{DynamicResource BorderBrushColor}" BorderThickness="1"
+                CornerRadius="8" Padding="12" Margin="0,0,0,16">
+            <StackPanel>
+                <StackPanel Orientation="Horizontal">
+                    <CheckBox x:Name="CacheDeleteCheck" IsChecked="True" FontWeight="SemiBold"
+                              VerticalAlignment="Center"/>
+                    <controls:HelpLink Margin="6,0,0,0"
+                                       HelpText="{loc:Loc DeleteInfobase.CacheHelp}"/>
+                </StackPanel>
+                <TextBlock x:Name="CacheHint" Margin="24,6,0,0" FontSize="12"
+                           Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap"
+                           Text="{loc:Loc DeleteInfobase.CacheHint}"/>
+            </StackPanel>
+        </Border>
+
+        <Border Grid.Row="4" x:Name="PhysicalPanel" Background="{DynamicResource DangerSoftBrush}"
+                BorderBrush="{DynamicResource DangerSoftBorderBrush}" BorderThickness="1" CornerRadius="8" Padding="12" Margin="0,0,0,16">
             <StackPanel>
                 <StackPanel Orientation="Horizontal">
                     <CheckBox x:Name="PhysicalDeleteCheck"
@@ -98,56 +118,33 @@
                                        HelpText="{loc:Loc DeleteInfobase.PhysicalHelp}"/>
                 </StackPanel>
                 <TextBlock x:Name="PhysicalHint" Margin="24,6,0,0" FontSize="12"
-                           Foreground="#B91C1C" TextWrapping="Wrap"
+                           Foreground="{DynamicResource ErrorBrush}" TextWrapping="Wrap"
                            Text="{loc:Loc DeleteInfobase.PhysicalHint}"/>
             </StackPanel>
         </Border>
 
-        <StackPanel Grid.Row="4" Orientation="Horizontal" HorizontalAlignment="Right">
-            <Button Width="140" Height="36" Margin="0,0,10,0" IsDefault="True" Click="OnDelete_Click"
-                    Background="#DC2626" BorderThickness="0" Cursor="Hand" Foreground="White">
-                <Button.Template>
-                    <ControlTemplate TargetType="Button">
-                        <Border x:Name="bd" Background="{TemplateBinding Background}" CornerRadius="8" Padding="12,8">
-                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                        </Border>
-                        <ControlTemplate.Triggers>
-                            <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="bd" Property="Background" Value="#B91C1C"/>
-                            </Trigger>
-                        </ControlTemplate.Triggers>
-                    </ControlTemplate>
-                </Button.Template>
+        <!-- Единый контракт кнопок (issue #26): удаление — опасная DangerButton
+             (красная заливка и белый текст), «Отмена» — вторичная SecondaryButton. -->
+        <StackPanel Grid.Row="5" Orientation="Horizontal" HorizontalAlignment="Right">
+            <!-- IsDefault убран (аудит безопасности UI): Enter в диалоге НЕ должен удалять
+                 базу — подтверждение только явным щелчком. Esc-отмена уже работает (IsCancel). -->
+            <Button Width="140" Height="36" Margin="0,0,10,0" Click="OnDelete_Click"
+                    KeyboardNavigation.TabIndex="900"
+                    Style="{DynamicResource DangerButton}">
                 <StackPanel Orientation="Horizontal">
-                    <materialDesign:PackIcon Kind="Delete" Width="16" Height="16" Foreground="White" Margin="0,0,6,0" VerticalAlignment="Center"/>
-                    <TextBlock Text="{loc:Loc DeleteInfobase.Delete}" VerticalAlignment="Center" Foreground="White" FontWeight="SemiBold"/>
+                    <materialDesign:PackIcon Kind="Delete" Width="16" Height="16" Margin="0,0,6,0" VerticalAlignment="Center"/>
+                    <TextBlock Text="{loc:Loc DeleteInfobase.Delete}" VerticalAlignment="Center" FontWeight="SemiBold"/>
                 </StackPanel>
             </Button>
             <Button Width="140" Height="36" IsCancel="True" Click="OnCancel_Click"
-                    Background="Transparent" Cursor="Hand" BorderThickness="1.5"
-                    BorderBrush="{DynamicResource BorderBrushColor}"
-                    Foreground="{DynamicResource TextPrimaryBrush}">
-                <Button.Template>
-                    <ControlTemplate TargetType="Button">
-                        <Border x:Name="bd" Background="{TemplateBinding Background}"
-                                BorderBrush="{TemplateBinding BorderBrush}"
-                                BorderThickness="{TemplateBinding BorderThickness}"
-                                CornerRadius="8" Padding="12,8">
-                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                        </Border>
-                        <ControlTemplate.Triggers>
-                            <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="bd" Property="Background" Value="{DynamicResource ItemHoverBrush}"/>
-                            </Trigger>
-                        </ControlTemplate.Triggers>
-                    </ControlTemplate>
-                </Button.Template>
+                    KeyboardNavigation.TabIndex="1000"
+                    Style="{DynamicResource SecondaryButton}">
                 <StackPanel Orientation="Horizontal">
-                    <materialDesign:PackIcon Kind="Close" Width="16" Height="16" Margin="0,0,6,0" VerticalAlignment="Center"
-                                             Foreground="{DynamicResource TextSecondaryBrush}"/>
-                    <TextBlock Text="{loc:Loc DeleteInfobase.Cancel}" VerticalAlignment="Center" FontWeight="SemiBold"/>
+                    <Path Data="{DynamicResource IconClose}" Stretch="Uniform" Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" Width="16" Height="16" Margin="0,0,6,0" VerticalAlignment="Center"/>
+                    <TextBlock Text="{loc:Loc Common.Cancel}" VerticalAlignment="Center" FontWeight="SemiBold"/>
                 </StackPanel>
             </Button>
         </StackPanel>
     </Grid>
+    </ScrollViewer>
 </Window>

@@ -44,6 +44,56 @@ namespace Workspace1C.Themes
         /// </summary>
         /// <param name="brush">Исходная кисть, обычно из ресурсов темы.</param>
         /// <param name="alpha">Новая альфа (0–255): 0 полностью прозрачно, 255 непрозрачно.</param>
+        /// <summary>
+        /// Отдаёт кисть темы по ключу; при отсутствии — запасной HEX (v100112,
+        /// тематизация остатков хардкод-цветов). Разовое чтение: для свойств
+        /// долгоживущих элементов предпочтительнее <see cref="Bind"/>, но для
+        /// разовых параметров (иконки, Setter'ы, выбор кисти по состоянию) — так.
+        /// </summary>
+        /// <param name="brushKey">Ключ ресурса-кисти темы, например "ErrorBrush".</param>
+        /// <param name="fallbackHex">Запасной HEX вида "#DC2626", если ресурса нет.</param>
+        public static Avalonia.Media.IBrush Get(string brushKey, string fallbackHex)
+            => Avalonia.Application.Current?.TryGetResource(brushKey, Avalonia.Styling.ThemeVariant.Default, out var value) == true
+                && value is Avalonia.Media.IBrush brush
+                    ? brush
+                    : new Avalonia.Media.SolidColorBrush(Avalonia.Media.Color.Parse(fallbackHex));
+
+        /// <summary>
+        /// Кэш сплошных кистей по HEX-спецификации (v100120, оптимизация дерева):
+        /// перерисовки дерева/меню вызывали <see cref="Avalonia.Media.Color.Parse"/>
+        /// и аллокацию <see cref="Avalonia.Media.SolidColorBrush"/> на каждый вызов.
+        /// HEX-литералы от темы не зависят, поэтому кисть можно переиспользовать.
+        /// Ключи «@»-спецификаций в кэш не попадают: их кисти приходят из ресурсов
+        /// темы и меняются вместе со схемой.
+        /// </summary>
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, Avalonia.Media.IBrush> SpecBrushCache = new(System.StringComparer.Ordinal);
+
+        /// <summary>
+        /// Кисть из строковой спецификации: строка с префиксом «@» — кисть ресурса
+        /// темы (обновляется вместе со схемой), иначе — HEX вида «#RRGGBB».
+        /// Нужно хелперам, которые до v100112 принимали только HEX-литералы
+        /// (иконки меню, цветные глифы кнопок) — v100112, тематизация остатков.
+        /// </summary>
+        /// <param name="spec">Спецификация цвета: "@SuccessBrush" или "#16A34A".</param>
+        public static Avalonia.Media.IBrush FromSpec(string spec)
+        {
+            if (!string.IsNullOrWhiteSpace(spec) && spec[0] == '@')
+            {
+                // Issue #89: «@»-спецификация — это ключ кисти, а не цвет: при
+                // отсутствии ресурса (окно строится до применения схемы, ресурс
+                // переименован) раньше строка уходила в Color.Parse и кидала
+                // FormatException «Invalid color string: '@WarningBrush'», валив
+                // старт приложения на Linux. Вместо краха — нейтральная прозрачная
+                // кисть: элемент останется неокрашенным, но приложение запустится.
+                return Avalonia.Application.Current?.TryGetResource(spec[1..],
+                    Avalonia.Styling.ThemeVariant.Default, out var resource) == true
+                    && resource is Avalonia.Media.IBrush brush
+                        ? brush
+                        : Avalonia.Media.Brushes.Transparent;
+            }
+            return SpecBrushCache.GetOrAdd(spec ?? string.Empty, static s => new Avalonia.Media.SolidColorBrush(Avalonia.Media.Color.Parse(s)));
+        }
+
         public static Avalonia.Media.IBrush WithAlpha(Avalonia.Media.IBrush brush, byte alpha)
         {
             if (brush is Avalonia.Media.ISolidColorBrush solid)

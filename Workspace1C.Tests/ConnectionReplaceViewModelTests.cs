@@ -460,4 +460,5 @@ public sealed class ConnectionReplaceViewModelTests
             Assert.Equal(item.DisplayText, item.ToString());
         }
     }
+
 }

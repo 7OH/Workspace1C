@@ -9,9 +9,9 @@
         mc:Ignorable="d"
         Title="{loc:Loc Utilities.Editor.Title}"
         Icon="{StaticResource AppIcon}"
-        Height="560" Width="760"
+        Height="660" Width="820"
+        MinWidth="640" MinHeight="340"
         WindowStartupLocation="CenterOwner"
-        FontFamily="Segoe UI"
         FontSize="13"
         ShowInTaskbar="False"
         Background="{DynamicResource ContentBackgroundBrush}">
@@ -22,30 +22,33 @@
             <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}"/>
         </Style>
         <Style TargetType="ComboBox" BasedOn="{StaticResource ModernComboBox}"/>
-        <!-- Превью иконок каталога (issue #374): строковый ключ → PackIconKind. -->
+        <!-- Превью иконок (issue #146): ТА ЖЕ геометрия Icon*, что рисует меню «Утилиты»
+             (PackIcon-ключ каталога разрешается через WpfIconGeometryKey в
+             DisplayIconGeometryKey), поэтому настройка и рабочее меню совпадают. -->
+        <conv:IconKeyToGeometryConverter x:Key="IconKeyToGeometry"/>
+        <!-- issue #146 (1.0.1.106): конвертер ключа каталога в PackIconKind для
+             выпадающего списка иконок. Объявляется ДО шаблонов — StaticResource
+             резолвится сверху вниз. Без объявления ItemTemplate падал с
+             XamlParseException «Не удается найти ресурс PackIconKindConverter». -->
         <conv:PackIconKindConverter x:Key="PackIconKindConverter"/>
         <!-- Шаблон узла дерева: чекбокс видимости + иконка + заголовок + пометка вида -->
         <HierarchicalDataTemplate x:Key="MenuNodeTemplate" ItemsSource="{Binding Children}">
-            <StackPanel Orientation="Horizontal">
+            <!-- Issue #159 (1.0.1.121): строка растягивается по ширине дерева, фон
+                 прозрачный (участвует в hit-test) — паритет с Avalonia-редактором:
+                 выделение/клик работают по всей строке, а не только по глифам. -->
+            <StackPanel Orientation="Horizontal" HorizontalAlignment="Stretch"
+                        Background="Transparent" MinHeight="24">
                 <!-- issue #4: у группы «Новинки программы» видимость зафиксирована
                      (CanToggleVisibility=false) — чекбокс отключён, менять можно
                      только местоположение. -->
                 <CheckBox IsChecked="{Binding IsVisible}" IsEnabled="{Binding CanToggleVisibility}"
                           VerticalAlignment="Center"
                           ToolTip="{loc:Loc Utilities.Editor.VisibleTooltip}"/>
-                <materialDesign:PackIcon Kind="{Binding DisplayIconKey, Converter={StaticResource PackIconKindConverter}}"
-                                         Width="16" Height="16" Margin="4,0,0,0" VerticalAlignment="Center"
-                                         Foreground="{Binding DisplayIconColor}">
-                    <materialDesign:PackIcon.Style>
-                        <Style TargetType="materialDesign:PackIcon" BasedOn="{StaticResource {x:Type materialDesign:PackIcon}}">
-                            <Style.Triggers>
-                                <DataTrigger Binding="{Binding DisplayIconKey}" Value="">
-                                    <Setter Property="Visibility" Value="Collapsed"/>
-                                </DataTrigger>
-                            </Style.Triggers>
-                        </Style>
-                    </materialDesign:PackIcon.Style>
-                </materialDesign:PackIcon>
+                <!-- Issue #159 (1.0.1.124): единый отступ после галочки — иконка
+                     не «прилипает» к чекбоксу (регресс WPF после правок Linux). -->
+                <Path Data="{Binding DisplayIconGeometryKey, Converter={StaticResource IconKeyToGeometry}}"
+                      Width="16" Height="16" Margin="8,0,0,0" VerticalAlignment="Center"
+                      Stretch="Uniform" Fill="{Binding DisplayIconColor}"/>
                 <TextBlock Text="{Binding Title}" Margin="6,0,0,0" VerticalAlignment="Center"/>
                 <TextBlock Text="{Binding KindLabel}" Margin="8,0,0,0" VerticalAlignment="Center"
                            FontSize="11" Foreground="{DynamicResource TextSecondaryBrush}"/>
@@ -60,9 +63,9 @@
         <StackPanel DockPanel.Dock="Bottom" Orientation="Horizontal"
                     HorizontalAlignment="Right" Margin="0,12,0,0">
             <Button x:Name="OkButton" Width="130" IsDefault="True"
-                    Style="{StaticResource ModernButton}" Click="OnOk_Click">
+                    Style="{StaticResource PrimaryButton}" Click="OnOk_Click">
                 <StackPanel Orientation="Horizontal">
-                    <TextBlock Text="✔" Margin="0,0,6,0" VerticalAlignment="Center"/>
+                    <Path Data="{DynamicResource IconCheck}" Width="16" Height="16" Stretch="Uniform" Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" Margin="0,0,6,0" VerticalAlignment="Center"/>
                     <TextBlock Text="{loc:Loc Utilities.Editor.Done}" VerticalAlignment="Center"/>
                 </StackPanel>
             </Button>
@@ -89,13 +92,19 @@
                                Margin="4,4,4,8" Foreground="{DynamicResource TextSecondaryBrush}"/>
                     <TreeView x:Name="MenuTree" ItemsSource="{Binding Roots}"
                               ItemTemplate="{StaticResource MenuNodeTemplate}"
+                              ItemContainerStyle="{StaticResource ModernTreeViewItem}"
                               SelectedItemChanged="OnTree_SelectedItemChanged"
                               BorderThickness="0" Background="Transparent"/>
                 </DockPanel>
             </Border>
 
-            <!-- Панель операций -->
-            <StackPanel Grid.Column="2">
+            <!-- Правая колонка (issue #146, 1.0.1.118): пояснение — последний элемент
+                 прокручиваемого содержимого, сразу за панелью операций (Margin 14 DIP).
+                 Пустого места перед пояснением нет; прокрутка — только аварийный режим
+                 на маленьком экране. -->
+            <ScrollViewer Grid.Column="2" VerticalScrollBarVisibility="Auto"
+                          HorizontalScrollBarVisibility="Disabled">
+                <StackPanel>
                 <!-- Перемещение -->
                 <TextBlock Text="{loc:Loc Utilities.Editor.MoveHeader}" Margin="0,0,0,4"
                            Foreground="{DynamicResource TextSecondaryBrush}"/>
@@ -168,14 +177,21 @@
                             CommandParameter="{Binding SelectedIconKey}" Padding="10,6" Margin="6,0,0,0">
                         <TextBlock Text="{loc:Loc Utilities.Editor.ApplyIcon}" VerticalAlignment="Center"/>
                     </Button>
-                    <ComboBox x:Name="IconCombo" ItemsSource="{Binding CatalogIcons}"
+                    <!-- issue #146: список с синтетическим слотом текущей иконки узла,
+                         если её ключа нет в каталоге, — поле не показывает чужую иконку. -->
+                    <ComboBox x:Name="IconCombo" ItemsSource="{Binding IconOptions}"
                               SelectedValuePath="Key" SelectedValue="{Binding SelectedIconKey}">
                         <ComboBox.ItemTemplate>
                             <DataTemplate>
+                                <!-- Issue #146: превью — та же геометрия Icon*, что рисуют меню,
+                                     дерево и правка группы (UtilitiesIconOption.GeometryKey),
+                                     а не MaterialDesign PackIcon — иначе поле выбора показывало
+                                     «вторую» иконку. -->
                                 <StackPanel Orientation="Horizontal">
-                                    <materialDesign:PackIcon Kind="{Binding Key, Converter={StaticResource PackIconKindConverter}}"
-                                                             Width="16" Height="16" Margin="0,0,6,0"
-                                                             VerticalAlignment="Center" Foreground="{Binding Color}"/>
+                                    <Path Data="{Binding GeometryKey, Converter={StaticResource IconKeyToGeometry}}"
+                                          Width="16" Height="16" Margin="0,0,6,0"
+                                          Stretch="Uniform" VerticalAlignment="Center"
+                                          Fill="{Binding Color}"/>
                                     <TextBlock Text="{Binding Label}" VerticalAlignment="Center"/>
                                 </StackPanel>
                             </DataTemplate>
@@ -200,7 +216,7 @@
                 <StackPanel Orientation="Horizontal">
                     <Button Style="{StaticResource ModernButton}" Command="{Binding SaveCommand}" Padding="10,6" Margin="0,0,6,0">
                         <StackPanel Orientation="Horizontal">
-                            <materialDesign:PackIcon Kind="ContentSave" Width="16" Height="16" Margin="0,0,4,0"/>
+                            <Path Data="{DynamicResource IconSave}" Stretch="Uniform" Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" Width="16" Height="16" Margin="0,0,4,0"/>
                             <TextBlock Text="{loc:Loc Utilities.Editor.Save}" VerticalAlignment="Center"/>
                         </StackPanel>
                     </Button>
@@ -220,14 +236,16 @@
                     </Button>
                 </StackPanel>
 
-                <!-- Пояснение -->
-                <Border Grid.Column="0" Margin="0,14,0,0" Padding="10" CornerRadius="6"
+                <!-- Пояснение (issue #146, 1.0.1.118): внутри прокручиваемого
+                     содержимого, вплотную за панелью операций. -->
+                <Border Margin="0,14,0,0" Padding="10" CornerRadius="6"
                         Background="{DynamicResource CardBackgroundBrush}"
                         BorderBrush="{DynamicResource BorderBrushColor}" BorderThickness="1">
                     <TextBlock Text="{loc:Loc Utilities.Editor.Hint}" TextWrapping="Wrap"
                                Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12"/>
                 </Border>
-            </StackPanel>
+                </StackPanel>
+            </ScrollViewer>
         </Grid>
     </DockPanel>
 </Window>

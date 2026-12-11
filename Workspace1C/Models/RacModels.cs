@@ -185,6 +185,51 @@ public sealed class RacSessionInfo
 
     /// <summary>Состояние сеанса (колонка «state», например «active», «sleep», «dead»).</summary>
     public string State { get; set; } = string.Empty;
+
+    // ---- Поля лицензий (команда rac «session list --licenses», п.5 «Мониторинг
+    // лицензий», выпуск 1.0.0.87). Не заполнены, если seансы получены обычной
+    // командой «session list» (без параметра). Допускаются разные варианты вывода
+    // rac 8.3/8.5 (табличные колонки и блоки «ключ : значение»). ----
+
+    /// <summary>
+    /// Тип лицензии сеанса (поле «lic-type» вывода «session list --licenses»:
+    /// <c>server</c> — серверная (лицензия на сервер), <c>client</c>/<c>web</c> —
+    /// клиентские/сессионные и т.п.); пустая строка — rac не вернул информацию.
+    /// </summary>
+    public string LicType { get; set; } = string.Empty;
+
+    /// <summary>
+    /// Максимальное число лицензий, доступное сеансу (поле «max-licenses»
+    /// вывода «session list --licenses»); 0 — не указано.
+    /// </summary>
+    public int MaxLicenses { get; set; }
+
+    /// <summary>
+    /// Число лицензий, занятых сеансом (поле «licenses» / «used-licenses»
+    /// вывода «session list --licenses»); 0 — не указано (считается равным 1
+    /// для сеанса с непустым <see cref="LicType"/> при расчёте сводки).
+    /// </summary>
+    public int Licenses { get; set; }
+
+    /// <summary>
+    /// Серия (номер) лицензии — поле «series» вывода «session list --licenses»
+    /// (issue #83, v1.0.1.25); пусто — rac не вернул.
+    /// </summary>
+    public string LicenseSeries { get; set; } = string.Empty;
+
+    /// <summary>
+    /// Представление лицензии — поле «short-presentation» (или «full-presentation»)
+    /// вывода «session list --licenses», например «Клиент 8100000001 1 польз.»
+    /// (issue #83, v1.0.1.25).
+    /// </summary>
+    public string LicensePresentation { get; set; } = string.Empty;
+
+    /// <summary>
+    /// Лицензия выдана сервером 1С (поле «issued-by-server»): true — серверная выдача,
+    /// false — лицензию получил сам клиент (например, лицензия разработчика на
+    /// компьютере пользователя), null — rac не вернул (issue #83, v1.0.1.25).
+    /// </summary>
+    public bool? LicenseIssuedByServer { get; set; }
 }
 
 /// <summary>
@@ -396,6 +441,19 @@ public sealed class RacInfobaseSummary
 
     /// <summary>Признак лицензированной информационной базы (колонка «licensed», «0»/«1»).</summary>
     public bool Licensed { get; set; }
+
+    // ---- Флаги блокировок (issue #69, комментарий 7OH от 2026-10-26: «при переносе/
+    // копировании — копировать флаги блокировок») — доступны не во всех форматах вывода
+    // «infobase summary list» (блочный формат 8.5.x их содержит; табличный — нет).
+    // null — значение rac неизвестно (догружается через «infobase info»). ----
+
+    /// <summary>Блокировка регламентных заданий включена («scheduled-jobs-deny» = on);
+    /// null — в выводе «infobase summary list» значение отсутствует.</summary>
+    public bool? ScheduledJobsDeny { get; set; }
+
+    /// <summary>Блокировка начала сеансов включена («sessions-deny» = on);
+    /// null — в выводе «infobase summary list» значение отсутствует.</summary>
+    public bool? SessionsDeny { get; set; }
 }
 
 /// <summary>

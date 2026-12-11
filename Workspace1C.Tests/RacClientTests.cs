@@ -106,6 +106,153 @@ public sealed class RacClientTests
     }
 
     [Fact]
+    public void SessionTerminateArgs_WithoutProcess_OmitsProcessOption()
+    {
+        // Вкладка «Сеансы»: rac самого находит рабочий процесс — «--process» не нужен.
+        var clusterId = Guid.NewGuid();
+        var sessionId = Guid.NewGuid();
+        var args = RacClient.SessionTerminateArgs(clusterId, sessionId, processId: null);
+
+        Assert.Equal(new[]
+        {
+            "session", "terminate",
+            $"--cluster={clusterId}",
+            $"--session={sessionId}"
+        }, args);
+        Assert.DoesNotContain(args, a => a.StartsWith("--process="));
+    }
+
+    [Fact]
+    public void SessionTerminateArgs_WithProcess_IncludesProcessOption()
+    {
+        // issue #69 («повторить — ошибка», «Ошибка разбора параметра: process»): рабочий
+        // процесс сеанса известен из «connection list» — rac 8.5.4 требует «--process=<pid>».
+        var clusterId = Guid.NewGuid();
+        var sessionId = Guid.NewGuid();
+        var processId = Guid.NewGuid();
+        var args = RacClient.SessionTerminateArgs(clusterId, sessionId, processId);
+
+        Assert.Equal(new[]
+        {
+            "session", "terminate",
+            $"--cluster={clusterId}",
+            $"--process={processId}",
+            $"--session={sessionId}"
+        }, args);
+    }
+
+    [Fact]
+    public void SessionTerminateArgs_WithEmptyProcess_OmitsProcessOption()
+    {
+        var clusterId = Guid.NewGuid();
+        var args = RacClient.SessionTerminateArgs(clusterId, Guid.NewGuid(), Guid.Empty);
+
+        Assert.DoesNotContain(args, a => a.StartsWith("--process="));
+    }
+
+    [Fact]
+    public void ConnectionDisconnectArgs_WithProcess_IncludesProcessOption()
+    {
+        // issue #69: «connection disconnect» тоже требует «--process=<pid>» в rac 8.5.4 —
+        // pid берётся из строки «connection list» (процесс, обслуживающий соединение).
+        var clusterId = Guid.NewGuid();
+        var connectionId = Guid.NewGuid();
+        var processId = Guid.NewGuid();
+        var args = RacClient.ConnectionDisconnectArgs(clusterId, connectionId, processId);
+
+        Assert.Equal(new[]
+        {
+            "connection", "disconnect",
+            $"--cluster={clusterId}",
+            $"--process={processId}",
+            $"--connection={connectionId}"
+        }, args);
+    }
+
+    [Fact]
+    public void ConnectionDisconnectArgs_WithoutProcess_OmitsProcessOption()
+    {
+        var clusterId = Guid.NewGuid();
+        var connectionId = Guid.NewGuid();
+        var args = RacClient.ConnectionDisconnectArgs(clusterId, connectionId);
+
+        Assert.Equal(new[]
+        {
+            "connection", "disconnect",
+            $"--cluster={clusterId}",
+            $"--connection={connectionId}"
+        }, args);
+        Assert.DoesNotContain(args, a => a.StartsWith("--process="));
+    }
+
+    [Fact]
+    public void SessionTerminateArgs_WithCredentials_AddsInfobaseUserAndPassword()
+    {
+        // issue #69, комментарий 7OH от 2026-10-27: rac отклоняет «session terminate»
+        // защищённой базы с «Недостаточно прав пользователя на информационную базу»,
+        // если не переданы --infobase-user/--infobase-pwd — сеансы не снимаются.
+        var clusterId = Guid.NewGuid();
+        var sessionId = Guid.NewGuid();
+        var args = RacClient.SessionTerminateArgs(clusterId, sessionId, processId: null,
+            "ИБ-админ", "секрет");
+
+        Assert.Equal(new[]
+        {
+            "session", "terminate",
+            $"--cluster={clusterId}",
+            $"--session={sessionId}",
+            "--infobase-user=ИБ-админ",
+            "--infobase-pwd=секрет"
+        }, args);
+        Assert.DoesNotContain(args, a => a.StartsWith("--process="));
+    }
+
+    [Fact]
+    public void SessionTerminateArgs_WithoutCredentials_NoInfobaseUserOrPasswordOptions()
+    {
+        // Обычная вкладка «Сеансы»: креды администратора ИБ неизвестны — флагов нет.
+        var clusterId = Guid.NewGuid();
+        var sessionId = Guid.NewGuid();
+        var args = RacClient.SessionTerminateArgs(clusterId, sessionId);
+
+        Assert.DoesNotContain(args, a => a.StartsWith("--infobase-user="));
+        Assert.DoesNotContain(args, a => a.StartsWith("--infobase-pwd="));
+    }
+
+    [Fact]
+    public void ConnectionDisconnectArgs_WithCredentials_AddsInfobaseUserAndPassword()
+    {
+        // issue #69, комментарий 7OH от 2026-10-27: то же, что и «session terminate», —
+        // «connection disconnect» защищённой базы без кредов падает «Недостаточно прав».
+        var clusterId = Guid.NewGuid();
+        var connectionId = Guid.NewGuid();
+        var processId = Guid.NewGuid();
+        var args = RacClient.ConnectionDisconnectArgs(clusterId, connectionId, processId,
+            "ИБ-админ", "секрет");
+
+        Assert.Equal(new[]
+        {
+            "connection", "disconnect",
+            $"--cluster={clusterId}",
+            $"--process={processId}",
+            $"--connection={connectionId}",
+            "--infobase-user=ИБ-админ",
+            "--infobase-pwd=секрет"
+        }, args);
+    }
+
+    [Fact]
+    public void ConnectionDisconnectArgs_WithoutCredentials_NoInfobaseUserOrPasswordOptions()
+    {
+        var clusterId = Guid.NewGuid();
+        var connectionId = Guid.NewGuid();
+        var args = RacClient.ConnectionDisconnectArgs(clusterId, connectionId);
+
+        Assert.DoesNotContain(args, a => a.StartsWith("--infobase-user="));
+        Assert.DoesNotContain(args, a => a.StartsWith("--infobase-pwd="));
+    }
+
+    [Fact]
     public void BuildArguments_ClusterInfo_IncludesHostPortToken_AndClusterOption()
     {
         // Команда «cluster info» (данные кластера на вкладке «Информация о кластере»,
@@ -1045,6 +1192,48 @@ public sealed class RacClientTests
         Assert.DoesNotContain(args, a => a.StartsWith("--security-level="));
         Assert.DoesNotContain(args, a => a == "--create-database");
         Assert.DoesNotContain(args, a => a.StartsWith("--scheduled-jobs-deny"));
+        Assert.DoesNotContain(args, a => a.StartsWith("--sessions-deny"));
+    }
+
+    [Fact]
+    public void InfobaseCreateArgs_SessionsDeny_OnlyWhenOn()
+    {
+        // issue #69, комментарий 7OH от 2026-10-26: «при переносе/копировании — копировать
+        // флаги блокировок» — rac «infobase create --sessions-deny=on» передаётся ТОЛЬКО
+        // для фактически выставленной блокировки начала сеансов источника; false/null —
+        // ключ не добавляется (новая база и так без блокировки).
+        var clusterId = Guid.NewGuid();
+
+        var on = RacClient.InfobaseCreateArgs(clusterId, new RacInfobaseCreateRequest
+        {
+            Name = "Блокированная",
+            Dbms = "MSSQLServer",
+            DbServer = "sql-01",
+            DbName = "blocked",
+            ScheduledJobsDeny = true,
+            SessionsDeny = true
+        });
+        Assert.Contains(on, a => a == "--scheduled-jobs-deny=on");
+        Assert.Contains(on, a => a == "--sessions-deny=on");
+
+        var off = RacClient.InfobaseCreateArgs(clusterId, new RacInfobaseCreateRequest
+        {
+            Name = "Свободная",
+            Dbms = "MSSQLServer",
+            DbServer = "sql-01",
+            DbName = "free",
+            SessionsDeny = false
+        });
+        Assert.DoesNotContain(off, a => a.StartsWith("--sessions-deny"));
+
+        var unknown = RacClient.InfobaseCreateArgs(clusterId, new RacInfobaseCreateRequest
+        {
+            Name = "По умолчанию",
+            Dbms = "MSSQLServer",
+            DbServer = "sql-01",
+            DbName = "default"
+        });
+        Assert.DoesNotContain(unknown, a => a.StartsWith("--sessions-deny"));
     }
 
     [Fact]
@@ -1098,6 +1287,46 @@ public sealed class RacClientTests
             "--descr=Новое описание",
             "--scheduled-jobs-deny=on"
         }, args);
+    }
+
+    [Fact]
+    public void InfobaseUpdateArgs_BlockScheduledJobs_SwitchesOnOff()
+    {
+        // issue #69, комментарий 7OH от 2026-10-26 («Установить блокировку регламентных
+        // заданий»): для удаления занятой базы VM вызывает «infobase update» с
+        // ScheduledJobsDeny=true → rac-аргумент «--scheduled-jobs-deny=on»; null-свойства
+        // (полная блокировка сеансов и пр.) не добавляют лишних ключей.
+        var clusterId = Guid.NewGuid();
+        var infobaseId = Guid.NewGuid();
+        var onArgs = RacClient.InfobaseUpdateArgs(clusterId, infobaseId, new RacInfobaseUpdateRequest
+        {
+            Dbms = "MSSQLServer",
+            DbServer = "sql-01",
+            DbName = "buho",
+            ScheduledJobsDeny = true
+        });
+
+        Assert.Equal(new[]
+        {
+            "infobase", "update",
+            $"--cluster={clusterId}",
+            $"--infobase={infobaseId}",
+            "--dbms=MSSQLServer",
+            "--db-server=sql-01",
+            "--db-name=buho",
+            "--descr=",
+            "--scheduled-jobs-deny=on"
+        }, onArgs);
+
+        var offArgs = RacClient.InfobaseUpdateArgs(clusterId, infobaseId, new RacInfobaseUpdateRequest
+        {
+            Dbms = "MSSQLServer",
+            DbServer = "sql-01",
+            DbName = "buho",
+            ScheduledJobsDeny = false
+        });
+        Assert.Contains(offArgs, a => a == "--scheduled-jobs-deny=off");
+        Assert.DoesNotContain(offArgs, a => a == "--scheduled-jobs-deny=on");
     }
 
     [Fact]
@@ -1155,17 +1384,30 @@ public sealed class RacClientTests
     }
 
     [Fact]
-    public void InfobaseUpdateArgs_MissingDbFields_Throw()
+    public void InfobaseUpdateArgs_MissingDbFields_AreOmittedInsteadOfThrowing()
     {
-        Assert.Throws<ArgumentException>(() =>
-            RacClient.InfobaseUpdateArgs(Guid.NewGuid(), Guid.NewGuid(), new RacInfobaseUpdateRequest
-            {
-                Dbms = "MSSQLServer",
-                DbServer = "",
-                DbName = "newbase"
-            }));
+        // issue #69, комментарий 7OH от 2026-10-26: «infobase update» с пустым «--dbms=»
+        // раньше давал ArgumentException из сборщика аргументов → блокировка регламентных
+        // заданий не ставилась («удаляет, но не каждый раз»). Пустые параметры СУБД теперь
+        // НЕ попадают в аргументы: rac сам вернёт понятную ошибку, а VM догружает параметры
+        // через «infobase info» перед запросом блокировки.
+        var args = RacClient.InfobaseUpdateArgs(Guid.NewGuid(), Guid.NewGuid(), new RacInfobaseUpdateRequest
+        {
+            // Dbms модели по умолчанию равен "MSSQLServer" — явно обнуляем, как при
+            // отсутствии параметров СУБД в summary удаляемой базы (issue #69).
+            Dbms = string.Empty,
+            DbServer = string.Empty,
+            DbName = string.Empty,
+            ScheduledJobsDeny = true
+        });
+
+        Assert.DoesNotContain(args, a => a.StartsWith("--dbms=", StringComparison.Ordinal));
+        Assert.DoesNotContain(args, a => a.StartsWith("--db-server=", StringComparison.Ordinal));
+        Assert.DoesNotContain(args, a => a.StartsWith("--db-name=", StringComparison.Ordinal));
+        Assert.Contains(args, a => a == "--scheduled-jobs-deny=on");
+
         Assert.Throws<ArgumentNullException>(() =>
-            RacClient.InfobaseUpdateArgs(Guid.NewGuid(), Guid.NewGuid(), null));
+            RacClient.InfobaseUpdateArgs(Guid.NewGuid(), Guid.NewGuid(), null!));
     }
 
     [Fact]
@@ -1182,6 +1424,40 @@ public sealed class RacClientTests
                 "--infobase-user=admin", "--infobase-pwd=p"
             },
             RacClient.InfobaseInfoArgs(clusterId, infobaseId, "admin", "p"));
+    }
+
+    [Fact]
+    public void InfobaseInfoArgsByFormat_AllClusterFormats()
+    {
+        // Issue #79 (v1.0.1.30): «infobase info» выполняется с перебором форматов
+        // передачи идентификатора кластера (как list-команды, issue #25) — форматы
+        // 0/1/2 строят корректные аргументы, креды ИБ сохраняются.
+        var clusterId = Guid.NewGuid();
+        var infobaseId = Guid.NewGuid();
+
+        Assert.Equal(
+            new[] { "infobase", "info", $"--cluster={clusterId}", $"--infobase={infobaseId}", "--infobase-user=u", "--infobase-pwd=p" },
+            RacClient.InfobaseInfoArgsByFormat(0, clusterId, infobaseId, "u", "p"));
+        Assert.Equal(
+            new[] { "infobase", "info", "--cluster", clusterId.ToString(), $"--infobase={infobaseId}" },
+            RacClient.InfobaseInfoArgsByFormat(1, clusterId, infobaseId, null, null));
+        Assert.Equal(
+            new[] { "infobase", "info", clusterId.ToString(), $"--infobase={infobaseId}" },
+            RacClient.InfobaseInfoArgsByFormat(2, clusterId, infobaseId, null, null));
+    }
+
+    [Fact]
+    public void LooksLikeArgumentParseError_MatchesRacParseErrors()
+    {
+        // Issue #92 (v1.0.1.30): rac 8.5.4 на «session terminate --infobase-user=…»
+        // отвечает «Ошибка разбора параметра» — по этому признаку выполняется ретрай
+        // без кредов ИБ; ошибки прав/отмены признаком разбора НЕ являются.
+        Assert.True(RacClient.LooksLikeArgumentParseError(
+            "Ошибка разбора параметра: --infobase-user=Администратор"));
+        Assert.True(RacClient.LooksLikeArgumentParseError("Invalid option: --infobase-user"));
+        Assert.False(RacClient.LooksLikeArgumentParseError("Недостаточно прав пользователя на информационную базу"));
+        Assert.False(RacClient.LooksLikeArgumentParseError(null));
+        Assert.False(RacClient.LooksLikeArgumentParseError(string.Empty));
     }
 
     [Fact]
@@ -1210,6 +1486,53 @@ public sealed class RacClientTests
                 "--drop-database"
             },
             RacClient.InfobaseDropArgs(clusterId, infobaseId, dropDatabase: true));
+    }
+
+    [Fact]
+    public void InfobaseDropArgs_WithCredentials_AddsInfobaseUserAndPassword()
+    {
+        // Issue #69: повторное удаление защищённой базы с учётными данными администратора
+        // ИБ — rac-команда получает «--infobase-user=...» и «--infobase-pwd=...»
+        // (по образцу InfobaseInfoArgs), флаг «--drop-database» не теряется.
+        var clusterId = Guid.NewGuid();
+        var infobaseId = Guid.NewGuid();
+
+        Assert.Equal(
+            new[]
+            {
+                "infobase", "drop", $"--cluster={clusterId}", $"--infobase={infobaseId}",
+                "--infobase-user=admin", "--infobase-pwd=secret", "--drop-database"
+            },
+            RacClient.InfobaseDropArgs(clusterId, infobaseId, dropDatabase: true, "admin", "secret"));
+    }
+
+    [Fact]
+    public void InfobaseDropArgs_WithoutCredentials_NoUserOrPasswordArguments()
+    {
+        // Регресс (issue #69): пустые учётные данные не добавляют к команде удаления
+        // аргументов администратора ИБ — первая попытка выполняется как раньше.
+        var clusterId = Guid.NewGuid();
+        var infobaseId = Guid.NewGuid();
+
+        Assert.Equal(
+            new[] { "infobase", "drop", $"--cluster={clusterId}", $"--infobase={infobaseId}" },
+            RacClient.InfobaseDropArgs(clusterId, infobaseId, dropDatabase: false, null, null));
+        Assert.Equal(
+            new[] { "infobase", "drop", $"--cluster={clusterId}", $"--infobase={infobaseId}", "--drop-database" },
+            RacClient.InfobaseDropArgs(clusterId, infobaseId, dropDatabase: true, string.Empty, string.Empty));
+    }
+
+    [Fact]
+    public void MaskRacPassword_HidesDropInfobasePassword()
+    {
+        // Issue #69: пароль администратора ИБ не должен попадать в журнал rac-команды
+        // «infobase drop» (маскируется, как пароли info/update).
+        var masked = SensitiveDataMasker.MaskRacPassword(
+            "infobase drop --cluster=1111 --infobase=2222 --infobase-user=adm --infobase-pwd=topsecret");
+
+        Assert.DoesNotContain("topsecret", masked);
+        Assert.Contains("--infobase-user=adm", masked);
+        Assert.Contains("--infobase-pwd=***", masked);
     }
 
     [Fact]

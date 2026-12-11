@@ -57,7 +57,6 @@ namespace Workspace1C
         }
 
         /// <summary>
-        /// <summary>
         /// Редактирование служебного узла «Без группы» / «Закреплённые» (у него нет модели Group).
         /// Открывается то же окно, но только с вкладками «Цвет» и «Иконка»,
         /// как для обычной группы (по аналогии с настройками группы).
@@ -194,11 +193,18 @@ namespace Workspace1C
 
                 if (string.IsNullOrEmpty(key))
                 {
+                    // Issue #107 п.3 (v1.0.1.50): глиф «∅» стоит на плитке пикера с
+                    // НЕакцентной подложкой (IconPickerBaseBrush), поэтому «Текст на
+                    // акцентном фоне» применяться к нему не должен — кисть вернута
+                    // к штатной TextPrimaryBrush (соседние Path-иконки красятся
+                    // выбранным цветом иконки, глиф «пусто» — текстом темы).
                     btn.Content = new TextBlock
                     {
                         Text = "∅",
                         FontSize = 14,
-                        Foreground = Brushes.White,
+                        Foreground = (TryFindResource("TextPrimaryBrush") as Brush)
+                            ?? (TryFindResource("TextOnAccentBrush") as Brush)
+                            ?? System.Windows.Media.Brushes.Gray,
                         HorizontalAlignment = HorizontalAlignment.Center,
                         VerticalAlignment = VerticalAlignment.Center
                     };
@@ -259,8 +265,15 @@ namespace Workspace1C
             }
         }
 
-        private static readonly Brush IconPickBaseBackground =
-            new SolidColorBrush(Color.FromRgb(0x37, 0x41, 0x51)); // #374151
+        // Плитки пикера на кистях темы (аудит UI, п. 2.6): с фиксированных
+        // #374151/#4B5563 уходим на IconPickerBaseBrush/IconPickerHoverBrush.
+        private Brush IconPickBaseBrush =>
+            (TryFindResource("IconPickerBaseBrush") as Brush)
+            ?? new SolidColorBrush(Color.FromRgb(0x37, 0x41, 0x51)); // #374151 — запасной
+
+        private Brush IconPickHoverBrush =>
+            (TryFindResource("IconPickerHoverBrush") as Brush)
+            ?? new SolidColorBrush(Color.FromRgb(0x4B, 0x55, 0x63)); // #4B5563 — запасной
 
         private void HighlightSelectedIcon()
         {
@@ -274,11 +287,13 @@ namespace Workspace1C
                     var isSelected = string.Equals(key, _icon, StringComparison.Ordinal);
                     button.BorderBrush = isSelected
                         ? (isLightIcon
-                            ? new SolidColorBrush(Color.FromRgb(0xFB, 0xBF, 0x24)) // янтарь
+                            // Подсветка светлой иконки — семантическая WarningBrush темы
+                            // (аудит UI) вместо фиксированного янтаря #FBBF24.
+                            ? ((TryFindResource("WarningBrush") as Brush) ?? new SolidColorBrush(Color.FromRgb(0xFB, 0xBF, 0x24)))
                             : new SolidColorBrush(c))
-                        : new SolidColorBrush(Color.FromRgb(0x4B, 0x55, 0x63));
+                        : IconPickHoverBrush;
                     button.BorderThickness = new Thickness(isSelected ? 2.5 : 1);
-                    button.Background = IconPickBaseBackground;
+                    button.Background = IconPickBaseBrush;
                 }
             }
         }

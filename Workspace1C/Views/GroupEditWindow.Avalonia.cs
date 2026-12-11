@@ -95,7 +95,8 @@ namespace Workspace1C
             Width = 540;
             MinWidth = 460;
             MinHeight = 520;
-            MaxHeight = 880;
+            // Issue #119 (T3): локальный «магический» MaxHeight (880) убран —
+            // верхнюю границу задаёт единая WindowBoundsPolicy в ModalWindowBase.
             // Высота задана числом, а не по содержимому: с SizeToContent окно
             // меряет только первую вкладку и после переключения не пересчитывается,
             // а прокрутка внутри при бесконечной высоте не включается вовсе.
@@ -371,13 +372,16 @@ namespace Workspace1C
                 new Avalonia.Data.Binding(nameof(TabItem.Foreground)) { Source = tab });
             icon.Margin = new Thickness(0, 0, 6, 0);
 
+            var tabCaption = new TextBlock { Text = LocalizationManager.T(titleKey), VerticalAlignment = VerticalAlignment.Center };
+            // Issue #61: текст заголовка вкладки привязан к кисти темы.
+            Themes.ThemeBrushes.Bind(tabCaption, TextBlock.ForegroundProperty, "FormLabelBrush");
             tab.Header = new StackPanel
             {
                 Orientation = Orientation.Horizontal,
                 Children =
                 {
                     icon,
-                    new TextBlock { Text = LocalizationManager.T(titleKey), VerticalAlignment = VerticalAlignment.Center }
+                    tabCaption
                 }
             };
             return tab;
@@ -408,7 +412,10 @@ namespace Workspace1C
 
                 if (string.IsNullOrEmpty(key))
                 {
-                    btn.Content = IconHelper.MakeIcon("IconClose", 16, "TextOnAccentColorBrush");
+                    // Аудит UI P0-1: ключ кисти — TextOnAccentBrush. Прежний ключ
+                    // с суффиксом ColorBrush в ресурсах не существует, и значок
+                    // молча оставался невидимым.
+                    btn.Content = IconHelper.MakeIcon("IconClose", 16, "TextOnAccentBrush");
                 }
                 else
                 {
@@ -451,6 +458,12 @@ namespace Workspace1C
         {
             var c = ParseColor(_iconColor);
             var isLightIcon = (c.R + c.G + c.B) / 3.0 > 200;
+            // Плитки пикера на кистях темы (аудит UI, п. 2.6) вместо фиксированных
+            // тёмно-серых #374151/#4B5563.
+            var baseBrush = ThemeResourceBrush("IconPickerBaseBrush",
+                Color.FromRgb(0x37, 0x41, 0x51));
+            var hoverBrush = ThemeResourceBrush("IconPickerHoverBrush",
+                Color.FromRgb(0x4B, 0x55, 0x63));
             foreach (var child in _iconPickerPanel.Children)
             {
                 if (child is Button { Tag: string key } button)
@@ -460,12 +473,19 @@ namespace Workspace1C
                         ? (isLightIcon
                             ? new SolidColorBrush(Color.FromRgb(0xFB, 0xBF, 0x24))
                             : new SolidColorBrush(c))
-                        : new SolidColorBrush(Color.FromRgb(0x4B, 0x55, 0x63));
+                        : hoverBrush;
                     button.BorderThickness = new Thickness(isSelected ? 2.5 : 1);
-                    button.Background = new SolidColorBrush(Color.FromRgb(0x37, 0x41, 0x51));
+                    button.Background = baseBrush;
                 }
             }
         }
+
+        /// <summary>Читает кисть темы по ключу; при отсутствии — запасной цвет.</summary>
+        private static Avalonia.Media.IBrush ThemeResourceBrush(string key, Color fallback)
+            => Avalonia.Application.Current?.TryGetResource(key, Avalonia.Styling.ThemeVariant.Default, out var value) == true
+                && value is Avalonia.Media.IBrush brush
+                    ? brush
+                    : new SolidColorBrush(fallback);
 
         private void OnSelectParent_Click()
         {

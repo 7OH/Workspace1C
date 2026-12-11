@@ -9,7 +9,6 @@
         MinHeight="440" MinWidth="600"
         WindowStartupLocation="CenterOwner"
         ResizeMode="CanResizeWithGrip"
-        FontFamily="Segoe UI"
         FontSize="13"
         ShowInTaskbar="False"
         Background="{DynamicResource ContentBackgroundBrush}">
@@ -20,33 +19,6 @@
         </Style>
 
         <!-- Кнопки «Отметить все / Снять все / Инвертировать»: без рамки, с подсветкой при наведении -->
-        <Style x:Key="SelectAllButtonStyle" TargetType="Button">
-            <Setter Property="Background" Value="Transparent"/>
-            <Setter Property="BorderThickness" Value="0"/>
-            <Setter Property="Cursor" Value="Hand"/>
-            <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}"/>
-            <Setter Property="VerticalAlignment" Value="Center"/>
-            <Setter Property="Template">
-                <Setter.Value>
-                    <ControlTemplate TargetType="Button">
-                        <Border x:Name="bd" Background="{TemplateBinding Background}" CornerRadius="6" Padding="8,5">
-                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                        </Border>
-                        <ControlTemplate.Triggers>
-                            <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="bd" Property="Background" Value="{DynamicResource ItemHoverBrush}"/>
-                            </Trigger>
-                            <Trigger Property="IsPressed" Value="True">
-                                <Setter TargetName="bd" Property="Opacity" Value="0.7"/>
-                            </Trigger>
-                            <Trigger Property="IsEnabled" Value="False">
-                                <Setter TargetName="bd" Property="Opacity" Value="0.5"/>
-                            </Trigger>
-                        </ControlTemplate.Triggers>
-                    </ControlTemplate>
-                </Setter.Value>
-            </Setter>
-        </Style>
 
         <!-- Вертикальное центрирование текста текстовых колонок DataGrid (#254): сгенерированный
              DataGridTextColumn TextBlock по умолчанию растягивается на всю высоту ячейки и текст
@@ -88,32 +60,32 @@
                             <ColumnDefinition Width="*"/>
                             <ColumnDefinition Width="Auto"/>
                         </Grid.ColumnDefinitions>
-                        <Button x:Name="CheckAllButton" Style="{StaticResource SelectAllButtonStyle}"
+                        <Button x:Name="CheckAllButton" Style="{StaticResource SelectAllButton}"
                                 ToolTip="{loc:Loc DetectConfigs.Button.CheckAllTooltip}"
                                 Click="OnCheckAllClick">
                             <StackPanel Orientation="Horizontal">
                                 <materialDesign:PackIcon Kind="CheckboxMultipleMarked" Width="16" Height="16"
-                                                         Foreground="#16A34A" VerticalAlignment="Center"/>
+                                                         Foreground="{DynamicResource SuccessBrush}" VerticalAlignment="Center"/>
                                 <TextBlock Text="{loc:Loc DetectConfigs.Button.CheckAll}" Margin="6,0,0,0" VerticalAlignment="Center"/>
                             </StackPanel>
                         </Button>
                         <Button Grid.Column="1" x:Name="UncheckAllButton"
-                                Style="{StaticResource SelectAllButtonStyle}"
+                                Style="{StaticResource SelectAllButton}"
                                 Margin="16,0,0,0" ToolTip="{loc:Loc DetectConfigs.Button.UncheckAllTooltip}"
                                 Click="OnUncheckAllClick">
                             <StackPanel Orientation="Horizontal">
                                 <materialDesign:PackIcon Kind="CheckboxMultipleBlankOutline" Width="16" Height="16"
-                                                         Foreground="#EF4444" VerticalAlignment="Center"/>
+                                                         Foreground="{DynamicResource ErrorBrush}" VerticalAlignment="Center"/>
                                 <TextBlock Text="{loc:Loc DetectConfigs.Button.UncheckAll}" Margin="6,0,0,0" VerticalAlignment="Center"/>
                             </StackPanel>
                         </Button>
                         <Button Grid.Column="2" x:Name="InvertButton"
-                                Style="{StaticResource SelectAllButtonStyle}"
+                                Style="{StaticResource SelectAllButton}"
                                 Margin="16,0,0,0" ToolTip="{loc:Loc DetectConfigs.Button.InvertTooltip}"
                                 Click="OnInvertClick">
                             <StackPanel Orientation="Horizontal">
                                 <materialDesign:PackIcon Kind="SelectInverse" Width="16" Height="16"
-                                                         Foreground="#8B5CF6" VerticalAlignment="Center"/>
+                                                         Foreground="{DynamicResource PurpleAccentBrush}" VerticalAlignment="Center"/>
                                 <TextBlock Text="{loc:Loc DetectConfigs.Button.Invert}" Margin="6,0,0,0" VerticalAlignment="Center"/>
                             </StackPanel>
                         </Button>
@@ -135,7 +107,7 @@
                           RowHeight="32" VerticalContentAlignment="Center"
                           AlternatingRowBackground="{DynamicResource CardBackgroundBrush}">
                     <DataGrid.CellStyle>
-                        <Style TargetType="DataGridCell">
+                        <Style TargetType="DataGridCell" BasedOn="{StaticResource {x:Type DataGridCell}}">
                             <Setter Property="VerticalContentAlignment" Value="Center"/>
                             <Setter Property="BorderThickness" Value="0"/>
                             <Setter Property="Padding" Value="0"/>
@@ -177,21 +149,20 @@
                         <DataGridTemplateColumn Width="40" Header="{loc:Loc DetectConfigs.Column.Credentials}">
                             <DataGridTemplateColumn.CellTemplate>
                                 <DataTemplate>
-                                    <TextBlock Text="●" FontSize="16" HorizontalAlignment="Center" VerticalAlignment="Center"
-                                               ToolTip="{loc:Loc DetectConfigs.CredentialsMissingTooltip}">
-                                        <TextBlock.Style>
-                                            <Style TargetType="TextBlock">
-                                                <Setter Property="Foreground" Value="#EF4444"/>
+                                    <Path Data="{DynamicResource IconBullet}" Width="16" Height="16" Stretch="Uniform" VerticalAlignment="Center" HorizontalAlignment="Center" ToolTip="{loc:Loc DetectConfigs.CredentialsMissingTooltip}">
+                                        <Path.Style>
+                                            <Style TargetType="Path">
+                                                <Setter Property="Fill" Value="{DynamicResource ErrorBrush}"/>
                                                 <Style.Triggers>
                                                     <DataTrigger Binding="{Binding HasCredentials}" Value="True">
-                                                        <Setter Property="Foreground" Value="#16A34A"/>
+                                                        <Setter Property="Fill" Value="{DynamicResource SuccessBrush}"/>
                                                         <Setter Property="ToolTip"
                                                                 Value="{loc:Loc DetectConfigs.CredentialsFilledTooltip}"/>
                                                     </DataTrigger>
                                                 </Style.Triggers>
                                             </Style>
-                                        </TextBlock.Style>
-                                    </TextBlock>
+                                        </Path.Style>
+                                    </Path>
                                 </DataTemplate>
                             </DataGridTemplateColumn.CellTemplate>
                         </DataGridTemplateColumn>
@@ -201,10 +172,10 @@
                             <DataGridTemplateColumn.CellTemplate>
                                 <DataTemplate>
                                     <Button Click="OnPropertiesClick" Cursor="Hand" Background="Transparent"
-                                            BorderThickness="0" Style="{StaticResource SelectAllButtonStyle}"
+                                            BorderThickness="0" Style="{StaticResource SelectAllButton}"
                                             ToolTip="{loc:Loc DetectConfigs.Button.PropertiesTooltip}">
                                         <materialDesign:PackIcon Kind="CogOutline" Width="16" Height="16"
-                                                                 Foreground="#8B5CF6"/>
+                                                                 Foreground="{DynamicResource PurpleAccentBrush}"/>
                                     </Button>
                                 </DataTemplate>
                             </DataGridTemplateColumn.CellTemplate>
@@ -230,82 +201,33 @@
                            TextTrimming="CharacterEllipsis"/>
             </StackPanel>
 
+            <!-- Единый контракт кнопок (issue #26): «Остановить» — опасная DangerButton,
+                 «Найти» — акцентная ModernButton, «Закрыть» — вторичная SecondaryButton. -->
             <StackPanel Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Right">
                 <Button x:Name="StopButton" Width="120" Height="36" Margin="0,0,10,0" IsEnabled="False"
-                        Click="OnStop_Click" Cursor="Hand" Background="#EF4444" BorderThickness="0"
-                        ToolTip="{loc:Loc DetectConfigs.Button.StopTooltip}" Foreground="White">
-                    <Button.Template>
-                        <ControlTemplate TargetType="Button">
-                            <Border x:Name="bd" Background="{TemplateBinding Background}" CornerRadius="8" Padding="12,8">
-                                <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                            </Border>
-                            <ControlTemplate.Triggers>
-                                <Trigger Property="IsMouseOver" Value="True">
-                                    <Setter TargetName="bd" Property="Background" Value="#DC2626"/>
-                                </Trigger>
-                                <Trigger Property="IsPressed" Value="True">
-                                    <Setter TargetName="bd" Property="Background" Value="#B91C1C"/>
-                                </Trigger>
-                                <Trigger Property="IsEnabled" Value="False">
-                                    <Setter TargetName="bd" Property="Opacity" Value="0.45"/>
-                                </Trigger>
-                            </ControlTemplate.Triggers>
-                        </ControlTemplate>
-                    </Button.Template>
+                        Click="OnStop_Click"
+                        ToolTip="{loc:Loc DetectConfigs.Button.StopTooltip}"
+                        Style="{DynamicResource DangerButton}">
                     <StackPanel Orientation="Horizontal">
-                        <materialDesign:PackIcon Kind="StopCircleOutline" Width="16" Height="16" Foreground="White"
+                        <materialDesign:PackIcon Kind="StopCircleOutline" Width="16" Height="16"
                                                  Margin="0,0,6,0" VerticalAlignment="Center"/>
                         <TextBlock Text="{loc:Loc DetectConfigs.Button.Stop}" VerticalAlignment="Center"
-                                   Foreground="White" FontWeight="SemiBold"/>
+                                   FontWeight="SemiBold"/>
                     </StackPanel>
                 </Button>
                 <Button x:Name="DetectButton" Width="180" Height="36" Margin="0,0,10,0" IsDefault="True"
                         Click="OnDetect_Click"
-                        Background="#16A34A" BorderThickness="0" Cursor="Hand" Foreground="White">
-                    <Button.Template>
-                        <ControlTemplate TargetType="Button">
-                            <Border x:Name="bd" Background="{TemplateBinding Background}" CornerRadius="8" Padding="12,8">
-                                <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                            </Border>
-                            <ControlTemplate.Triggers>
-                                <Trigger Property="IsMouseOver" Value="True">
-                                    <Setter TargetName="bd" Property="Background" Value="#15803D"/>
-                                </Trigger>
-                                <Trigger Property="IsPressed" Value="True">
-                                    <Setter TargetName="bd" Property="Background" Value="#166534"/>
-                                </Trigger>
-                                <Trigger Property="IsEnabled" Value="False">
-                                    <Setter TargetName="bd" Property="Opacity" Value="0.45"/>
-                                </Trigger>
-                            </ControlTemplate.Triggers>
-                        </ControlTemplate>
-                    </Button.Template>
+                        Style="{DynamicResource PrimaryButton}">
                     <StackPanel Orientation="Horizontal">
-                        <materialDesign:PackIcon Kind="MagnifyScan" Width="16" Height="16" Foreground="White" Margin="0,0,6,0" VerticalAlignment="Center"/>
-                        <TextBlock Text="{loc:Loc DetectConfigs.Button.Detect}" VerticalAlignment="Center" Foreground="White" FontWeight="SemiBold"/>
+                        <materialDesign:PackIcon Kind="MagnifyScan" Width="16" Height="16" Margin="0,0,6,0" VerticalAlignment="Center"/>
+                        <TextBlock Text="{loc:Loc DetectConfigs.Button.Detect}" VerticalAlignment="Center" FontWeight="SemiBold"/>
                     </StackPanel>
                 </Button>
                 <Button Width="140" Height="36" IsCancel="True"
-                        Background="Transparent" Cursor="Hand" BorderThickness="1.5"
-                        BorderBrush="#EF4444" Foreground="#EF4444" Click="OnClose_Click">
-                    <Button.Template>
-                        <ControlTemplate TargetType="Button">
-                            <Border x:Name="bd" Background="{TemplateBinding Background}"
-                                    BorderBrush="{TemplateBinding BorderBrush}"
-                                    BorderThickness="{TemplateBinding BorderThickness}"
-                                    CornerRadius="8" Padding="12,8">
-                                <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                            </Border>
-                            <ControlTemplate.Triggers>
-                                <Trigger Property="IsMouseOver" Value="True">
-                                    <Setter TargetName="bd" Property="Background" Value="#FEF2F2"/>
-                                </Trigger>
-                            </ControlTemplate.Triggers>
-                        </ControlTemplate>
-                    </Button.Template>
+                        Style="{DynamicResource SecondaryButton}" Click="OnClose_Click">
                     <StackPanel Orientation="Horizontal">
-                        <materialDesign:PackIcon Kind="Close" Width="16" Height="16" Foreground="#EF4444" Margin="0,0,6,0" VerticalAlignment="Center"/>
-                        <TextBlock Text="{loc:Loc Common.Close}" VerticalAlignment="Center" Foreground="#EF4444" FontWeight="SemiBold"/>
+                        <Path Data="{DynamicResource IconClose}" Stretch="Uniform" Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" Width="16" Height="16" Margin="0,0,6,0" VerticalAlignment="Center"/>
+                        <TextBlock Text="{loc:Loc Common.Close}" VerticalAlignment="Center" FontWeight="SemiBold"/>
                     </StackPanel>
                 </Button>
             </StackPanel>

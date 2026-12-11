@@ -1,4 +1,4 @@
-#if LINUX
+﻿#if LINUX
 using System;
 using System.Collections.Generic;
 using Avalonia;
@@ -91,7 +91,7 @@ namespace Workspace1C
             // ---- Шапка конфигурации ----
             var configTitle = new TextBlock
             {
-                FontSize = 14,
+                FontSize = ThemeManager.FontSizeSubtitle,
                 FontWeight = FontWeight.SemiBold,
                 Margin = new Thickness(0, 12, 0, 4)
             };
@@ -108,13 +108,14 @@ namespace Workspace1C
                 TextWrapping = TextWrapping.Wrap
             };
             status.Bind(TextBlock.TextProperty, new Binding("StatusText"));
+            // Ошибка — на семантической кисти темы (аудит UI, п. 2.9).
             var error = new TextBlock
             {
                 FontSize = 12,
-                Foreground = new SolidColorBrush(Color.Parse("#DC2626")),
                 TextWrapping = TextWrapping.Wrap,
                 MaxHeight = 60
             };
+            ThemeBrushes.Bind(error, TextBlock.ForegroundProperty, "ErrorBrush");
             error.Bind(TextBlock.TextProperty, new Binding("ErrorMessage"));
             // issue #365: строка ошибки обрезается (MaxHeight=60) — полный текст в тултипе.
             error.Bind(ToolTip.TipProperty, new Binding("ErrorMessage"));
@@ -429,7 +430,7 @@ namespace Workspace1C
             };
             // Подсветка совпадения поиска: фон узла по IsMatch (этап 3). DataTrigger
             // в код-билде Avalonia неудобен — подписываемся на смену пометки узла.
-            var highlightBrush = new SolidColorBrush(Color.Parse("#06B6D4"));
+            var highlightBrush = Themes.ThemeBrushes.Get("InfoBrush", "#0EA5E9");
             void ApplyMatchHighlight()
             {
                 name.Background = node.IsMatch ? highlightBrush : Brushes.Transparent;
@@ -513,7 +514,7 @@ namespace Workspace1C
                 Margin = new Thickness(12, 0, 0, 0),
                 Padding = new Thickness(12),
                 BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(6),
+                CornerRadius = new CornerRadius(8),
                 Child = new ScrollViewer
                 {
                     Content = content,
@@ -605,6 +606,8 @@ namespace Workspace1C
         /// выполнение выгрузки; результат — дерево, ошибки — в статус-строку VM.</summary>
         private async void OnLoad_Click(object? sender, RoutedEventArgs e)
         {
+            // v100120: async void — исключение не должно уходить в глобальный обработчик
+            // без контекста операции (аудит async void, шаблон RelayCommand.Execute).
             var progress = new MetadataExplorerProgressWindow();
             progress.SetStage(LocalizationManager.T("MetadataExplorer.Status.Dumping"));
             Action<string> onStage = progress.SetStage;
@@ -613,6 +616,10 @@ namespace Workspace1C
             try
             {
                 await _vm.LoadAsync();
+            }
+            catch (Exception ex)
+            {
+                try { AppServices.TryGetService<Services.IAppLogger>()?.Error("Ошибка загрузки метаданных", ex); } catch { /* лог не роняет обработчик */ }
             }
             finally
             {

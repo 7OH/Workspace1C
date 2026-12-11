@@ -559,7 +559,7 @@ namespace Workspace1C
             _resultText.FontSize = 12;
             _resultText.TextWrapping = TextWrapping.Wrap;
             _resultText.Margin = new Thickness(0, 8, 0, 0);
-            _resultText.Foreground = new SolidColorBrush(Color.Parse("#16A34A"));
+            Themes.ThemeBrushes.Bind(_resultText, TextBlock.ForegroundProperty, "SuccessBrush");
             form.Children.Add(_resultText);
 
             var scroll = new ScrollViewer { Content = form, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
@@ -577,7 +577,8 @@ namespace Workspace1C
                 HorizontalAlignment = HorizontalAlignment.Right,
                 Spacing = 10
             };
-            var save = new Button { Content = T("Updates.Save"), Width = 150, Height = 36, IsDefault = true };
+            // Аудит UI P1c: минимальная ширина вместо фиксированной.
+            var save = new Button { Content = T("Common.Save"), MinWidth = 140, Height = 36, IsDefault = true };
             save.Styled(ControlThemes.DialogConfirmButton);
             save.Click += (_, _) => OnSaveClick();
 

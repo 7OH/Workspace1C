@@ -111,14 +111,35 @@ namespace Workspace1C.Services
         /// <summary>Запускает конфигуратор в пакетном режиме (выгрузка .dt/.cf или тест).</summary>
         public static bool RunDesignerBatch(Infobase infobase, DesignerBatchOperation operation, string? outputPath = null,
             BackupCredential? credential = null, int? repositoryVersion = null, int? repositoryReportBegin = null,
-            int? repositoryReportEnd = null)
+            int? repositoryReportEnd = null, string? permissionCode = null)
             => RunDesignerBatch(infobase, operation, outputPath, credential, repositoryVersion,
-                repositoryReportBegin, repositoryReportEnd, out _);
+                repositoryReportBegin, repositoryReportEnd, permissionCode, out _);
 
         /// <summary>То же, но при отказе запуска возвращает локализованную причину (issue #365).</summary>
         public static bool RunDesignerBatch(Infobase infobase, DesignerBatchOperation operation, string? outputPath,
             BackupCredential? credential, int? repositoryVersion, int? repositoryReportBegin,
-            int? repositoryReportEnd, out string? startError)
+            int? repositoryReportEnd, string? permissionCode, out string? startError)
+        {
+            var started = TryStartDesignerBatch(infobase, operation, outputPath, credential, repositoryVersion,
+                repositoryReportBegin, repositoryReportEnd, permissionCode, out startError);
+            if (!started)
+                WriteDesignerAudit(operation, infobase.Name, false);
+            return started;
+        }
+
+        private static void WriteDesignerAudit(DesignerBatchOperation operation, string target, bool success, string? source = null)
+        {
+            if (operation == DesignerBatchOperation.DumpIB)
+                Audit.AuditHub.Write(Audit.AuditActions.DtDump, target, success, source: source);
+            else if (operation == DesignerBatchOperation.LoadCfg)
+                Audit.AuditHub.Write(Audit.AuditActions.CfLoad, target, success, source: source);
+            else if (operation == DesignerBatchOperation.UnlockIB)
+                Audit.AuditHub.Write(Audit.AuditActions.SessionUnlock, target, success, source: source);
+        }
+
+        private static bool TryStartDesignerBatch(Infobase infobase, DesignerBatchOperation operation, string? outputPath,
+            BackupCredential? credential, int? repositoryVersion, int? repositoryReportBegin,
+            int? repositoryReportEnd, string? permissionCode, out string? startError)
         {
             startError = null;
             var arch = ResolveArchitecture(infobase.Architecture, infobase.PlatformVersion);
@@ -158,6 +179,16 @@ namespace Workspace1C.Services
                         startError = string.Format(LocalizationManager.T("Launcher.CreateDirFailedFormat"), dir, ex.Message);
                         return false;
                     }
+                }
+
+                // Issue #181: файл назначения занят другим процессом — выгрузка не сможет
+                // его перезаписать. Понятное предупреждение до запуска конфигуратора.
+                if (operation is DesignerBatchOperation.DumpIB or DesignerBatchOperation.DumpCfg &&
+                    DesignerLockClassifier.IsFileLocked(outputPath))
+                {
+                    startError = string.Format(
+                        LocalizationManager.T("Launcher.OutputFileLockedFormat"), outputPath);
+                    return false;
                 }
             }
             else if (operation is DesignerBatchOperation.RepositoryLock or DesignerBatchOperation.RepositoryUnlock)
@@ -240,7 +271,9 @@ namespace Workspace1C.Services
             // /Out — путь к временному логу, всегда системный GUID-файл (без пользовательских
             // данных), поэтому экранирование не требуется (вектора инъекции нет).
             var outLog = Path.Combine(Path.GetTempPath(), $"1c_batch_{Guid.NewGuid():N}.log");
-            var arguments = $"DESIGNER {connectionArg}{authArg} {opArg} /DisableStartupDialogs /DisableStartupMessages /Out\"{outLog}\"";
+            // Код разрешения «/UC"код"» (issue #106): Конфигуратор входит в базу с
+            // блокировкой начала сеансов (rac --sessions-deny=on + --permission-code).
+            var arguments = $"DESIGNER {connectionArg}{authArg} {opArg}{PermissionCodeArgument(permissionCode)} /DisableStartupDialogs /DisableStartupMessages /Out\"{outLog}\"";
 
             try
             {
@@ -272,6 +305,18 @@ namespace Workspace1C.Services
             }
         }
 
+        /// <summary>
+        /// Ключ кода разрешения «/UC"код"» (issue #106, массовая загрузка cf через
+        /// Конфигуратор): Конфигуратор входит в базу с блокировкой начала сеансов
+        /// (rac «--sessions-deny=on --permission-code=код»). null/пусто — пустой
+        /// суффикс (опция не задана). Значение проверяется как значения операций
+        /// (кавычка в коде недопустима — см. IsSafeCliValue). Internal — юнит-тесты.
+        /// </summary>
+        internal static string PermissionCodeArgument(string? permissionCode)
+            => string.IsNullOrWhiteSpace(permissionCode) || !IsSafeCliValue(permissionCode!.Trim())
+                ? string.Empty
+                : $" /UC\"{permissionCode.Trim()}\"";
+
         /// <summary>Токен подключения базы для сопоставления с командной строкой процесса.</summary>
         public static string GetBaseConnectionToken(Infobase infobase)
         {
@@ -291,6 +336,7 @@ namespace Workspace1C.Services
                 return;
 
             _activeBatchProcesses[token] = process;
+            var auditSource = Audit.AuditHub.CurrentSource;
             try
             {
                 process.EnableRaisingEvents = true;
@@ -299,6 +345,7 @@ namespace Workspace1C.Services
                     _activeBatchProcesses.TryRemove(token, out _);
                     try { CompleteDesignerBatch(process, info); }
                     catch { }
+                    WriteDesignerAudit(info.Operation, info.InfobaseName, info.Success, auditSource);
                     DesignerBatchCompleted?.Invoke(null, info);
                 };
             }
@@ -432,6 +479,15 @@ namespace Workspace1C.Services
                 return true;
             }
 
+            // Issue #181: файл базы занят другим процессом (открыт конфигуратор/сеанс 1С),
+            // но командную строку процесса прочитать не удалось — выгрузка всё равно
+            // требует монопольного доступа. Паритет с Windows-веткой.
+            if (DesignerLockClassifier.IsInfobaseLocked(infobase))
+            {
+                reason = LocalizationManager.T("Launcher.BaseLockedFormat");
+                return true;
+            }
+
             return false;
         }
 
@@ -441,6 +497,71 @@ namespace Workspace1C.Services
             {
                 if (kvp.Value == null || kvp.Value.HasExited)
                     _activeBatchProcesses.TryRemove(kvp.Key, out _);
+            }
+        }
+
+        /// <summary>
+        /// Завершает активную пакетную операцию DESIGNER для базы (issue #92, v1.0.1.28):
+        /// кнопка «Остановить» окна массовой выгрузки при движке «Конфигуратор» гасит
+        /// процесс 1cv8, а не оставляет его висеть. Процесс ищется по токену подключения
+        /// базы; возвращает true, если процесс был найден и завершён (или уже отсутствует).
+        /// <para>
+        /// Issue #92 (v1.0.1.30, репорт 7OH «остановить по-прежнему ничего не даёт»):
+        /// процесс-лаунчер 1cv8 может уже завершиться, а работа идёт в порождённом
+        /// процессе. Поэтому дополнительно гасятся процессы DESIGNER этой базы по
+        /// командной строке из /proc (как в <see cref="IsConfiguratorRunningForBase"/>;
+        /// <paramref name="outputPath"/>, если задан, сужает поиск до нашей операции).
+        /// </para>
+        /// </summary>
+        public static bool TerminateBatchProcess(Infobase infobase, string? outputPath = null)
+        {
+            var token = GetBaseConnectionToken(infobase);
+            var killed = false;
+            if (!string.IsNullOrWhiteSpace(token) && _activeBatchProcesses.TryRemove(token, out var process) &&
+                process is not null)
+            {
+                try
+                {
+                    if (!process.HasExited)
+                    {
+                        process.Kill(entireProcessTree: true);
+                        process.WaitForExit(3000);
+                    }
+                    killed = true;
+                }
+                catch
+                {
+                    // Лучшее усилие: процесс мог завершиться между проверкой и Kill —
+                    // порождённые процессы догоняются поиском по /proc ниже.
+                }
+            }
+
+            if (string.IsNullOrWhiteSpace(token))
+                return killed;
+
+            try
+            {
+                var victims = LinuxProc.Enumerate1C()
+                    .Where(p => (p.Name ?? string.Empty).StartsWith("1cv8", StringComparison.OrdinalIgnoreCase))
+                    .Where(p =>
+                    {
+                        var cmd = p.CmdLine ?? string.Empty;
+                        return cmd.Contains("DESIGNER", StringComparison.OrdinalIgnoreCase) &&
+                               cmd.Contains(token, StringComparison.OrdinalIgnoreCase) &&
+                               (string.IsNullOrWhiteSpace(outputPath) ||
+                                cmd.Contains(outputPath, StringComparison.OrdinalIgnoreCase));
+                    })
+                    .Select(p => (p.Pid, p.StartTime))
+                    .ToList();
+                if (victims.Count == 0)
+                    return killed;
+                LinuxProc.KillOneC(victims);
+                return true;
+            }
+            catch
+            {
+                // Чтение /proc недоступно — лучшее усилие.
+                return killed;
             }
         }
 
@@ -457,8 +578,10 @@ namespace Workspace1C.Services
                     if (!n.StartsWith("1cv8", StringComparison.OrdinalIgnoreCase))
                         continue;
                     var c = cmd ?? string.Empty;
+                    // Issue #181: сравнение токена базы терпимо к регистру, кавычкам,
+                    // префиксу File= и клиент-серверной форме Srvr/Ref.
                     if (c.Contains("DESIGNER", StringComparison.OrdinalIgnoreCase) &&
-                        c.Contains(baseToken, StringComparison.OrdinalIgnoreCase))
+                        DesignerLockClassifier.CommandLineMatchesBase(c, baseToken))
                         return true;
                 }
             }

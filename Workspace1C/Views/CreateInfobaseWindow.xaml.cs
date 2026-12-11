@@ -7,6 +7,7 @@ using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
+using Workspace1C.Controls;
 using Workspace1C.Localization;
 using Workspace1C.Models;
 using Workspace1C.Services;
@@ -81,14 +82,39 @@ namespace Workspace1C
                 ? LocalizationManager.T("CreateInfobase.TitleFromTemplate")
                 : LocalizationManager.T("CreateInfobase.TitleEmpty");
 
-            TemplatePanel.Visibility = fromTemplate ? Visibility.Visible : Visibility.Collapsed;
+            // Issue #196: данные шаблона вынесены в отдельную сворачиваемую группу «Шаблон»,
+            // серверные поля — в «Данные ИБ». Группа шаблона существует только при создании
+            // из шаблона (окно пустого создания — без неё).
+            TemplateGroup.Visibility = fromTemplate ? Visibility.Visible : Visibility.Collapsed;
+
+            // Issue #196 (п.2): по умолчанию развёрнута только верхняя группа («Данные ИБ»),
+            // группа «Шаблон» — свёрнута; так окно ниже и помещается в экран без прокрутки.
+            // Если группа одна (пустая файловая база), сворачивание не применяется: единственная
+            // группа всегда развёрнута и не сворачивается (символ сворачивания скрыт).
+            var groupCount = CreateInfobaseGroupState.VisibleGroupCount(fromTemplate);
+            DataGroupExpander.IsExpanded = CreateInfobaseGroupState.IsExpandedInitially(
+                CreateInfobaseGroupState.DataGroupIndex);
+            TemplateGroup.IsExpanded = CreateInfobaseGroupState.IsExpandedInitially(
+                CreateInfobaseGroupState.TemplateGroupIndex);
+            ExpanderExtensions.SetCanCollapse(
+                DataGroupExpander, CreateInfobaseGroupState.IsCollapsible(groupCount));
             GroupPathBox.Text = string.IsNullOrWhiteSpace(_selectedGroupPath)
                 ? LocalizationManager.T("Connection.NoGroup")
                 : _selectedGroupPath;
 
-            HintText.Text = fromTemplate
-                ? LocalizationManager.T("CreateInfobase.HintTemplate")
-                : LocalizationManager.T("CreateInfobase.HintEmpty");
+            // Issue #196: подсказка «Выберите шаблон…» перенесена из-под «Группа в списке»
+            // в группу «Шаблон», а подсказка пустого создания — в группу «Данные ИБ».
+            HintText.Text = LocalizationManager.T("CreateInfobase.HintTemplate");
+            EmptyHintText.Text = LocalizationManager.T("CreateInfobase.HintEmpty");
+            EmptyHintText.Visibility = fromTemplate ? Visibility.Collapsed : Visibility.Visible;
+
+            // Issue #196 (п.2): стартовая высота — под одну развёрнутую верхнюю группу,
+            // чтобы окно помещалось в экран без прокрутки. Политика общая с Avalonia.
+            Height = CreateInfobaseWindowLayout.StartHeight;
+
+            // Issue #196: окно не должно выходить за рабочую область монитора — иначе
+            // закреплённые внизу кнопки «Создать»/«Отмена» уходят за край экрана.
+            ApplyWorkAreaLimits();
 
             RefreshPlatformList();
             RememberPlatformSelection(true, PlatformBox.Text);
@@ -100,6 +126,20 @@ namespace Workspace1C
             // подстраиваемся под контент и держим окно в рабочей области. Регресс «странного/
             // пустого окна» (issues #305/#308) был связан с хрупким авторазмером при модальном показе.
             ContentRendered += (_, _) => FitHeightToContent();
+        }
+
+        /// <summary>
+        /// Issue #196: ограничивает высоту окна рабочей областью монитора общей политикой
+        /// <see cref="DialogWorkAreaPolicy"/> (как у других диалогов). На экране 768 px с
+        /// масштабированием окно 800 DIP не помещалось и нижние кнопки уходили за край —
+        /// жалоба 7OH «еле нажал на кнопку Создать». Содержимое прокручивается, кнопки видны.
+        /// </summary>
+        private void ApplyWorkAreaLimits()
+        {
+            var workArea = SystemParameters.WorkArea;
+            MaxHeight = DialogWorkAreaPolicy.MaxHeight(workArea.Height);
+            MinHeight = DialogWorkAreaPolicy.ClampMinHeight(MinHeight, workArea.Height);
+            Height = DialogWorkAreaPolicy.ClampHeight(Height, MinHeight, workArea.Height);
         }
 
         /// <summary>
@@ -142,7 +182,7 @@ namespace Workspace1C
         {
             if (e.Key == Key.Escape &&
                 Keyboard.Modifiers == ModifierKeys.None &&
-                ToolTipCloser.CloseAll())
+                ToolTipCloser.CloseAll(suppressReopen: true))
             {
                 e.Handled = true;
             }
@@ -627,6 +667,12 @@ namespace Workspace1C
                 DbServerBox.Text = settings.LastCreateDbServer;
             if (!string.IsNullOrWhiteSpace(settings.LastCreateDbPort))
                 DbPortBox.Text = settings.LastCreateDbPort;
+
+            // Issue #202: «СУБД» предзаполняется из общей настройки «Тип СУБД по умолчанию»
+            // по приоритету «сохранённый ввод → настройка → дефолт диалога». Последнего
+            // сохранённого значения СУБД нет, поэтому настройка перекрывает дефолт диалога
+            // (MSSQLServer), а при «не задан» остаётся прежний дефолт — поведение не меняется.
+            DbmsBox.Text = DbmsDefaults.DropdownDefault(settings.DefaultDbmsKind, RacDbms.MssqlServer);
         }
 
         /// <summary>
@@ -764,6 +810,10 @@ namespace Workspace1C
         {
             var message = string.Format(
                 LocalizationManager.T("CreateInfobase.CreateFailed"), result.ErrorMessage ?? "");
+            // issue #197: для серверной базы платформа могла создать пустую базу и не
+            // загрузить шаблон — предупреждаем проверить/удалить её вручную.
+            if (result.InfobasePossiblyCreated)
+                message += LocalizationManager.T("CreateInfobase.PartiallyCreatedServer");
             return string.IsNullOrWhiteSpace(serverPort)
                 ? message
                 : message + LocalizationManager.T("CreateInfobase.CreateFailedPortHint");
@@ -800,7 +850,60 @@ namespace Workspace1C
                 GroupPath = _selectedGroupPath
             };
 
-            var result = _createService.TryCreate(request, confirmVersionMismatch: false);
+            // issue #197: подтверждения (несовместимая версия платформы, существующая БД
+            // в СУБД) обрабатываются в цикле — каждый «Продолжить» повторяет TryCreate
+            // с соответствующим флагом, не блокируя создание жёстко.
+            var confirmVersionMismatch = false;
+            var confirmDatabaseExists = false;
+            CreateInfobaseResult result;
+            while (true)
+            {
+                result = _createService.TryCreate(request, confirmVersionMismatch, confirmDatabaseExists);
+
+                if (result.Kind == CreateInfobaseResultKind.VersionMismatch)
+                {
+                    // Вариант 2 (#91): заранее предупреждаем, если выбранная версия платформы
+                    // отличается (по major.minor) от версий, которыми уже работают
+                    // клиент-серверные базы на этом же сервере. «Нет» — прерывает создание.
+                    // В предупреждении показываются ОБА адреса (issue #305): адрес из ввода
+                    // пользователя и полный адрес найденной базы из списка (с портом) —
+                    // чтобы было понятно, откуда взялся порт, которого пользователь не вводил.
+                    var mismatchServerAddress = string.IsNullOrWhiteSpace(result.IncompatibleExistingServerAddress)
+                        ? request.Server
+                        : result.IncompatibleExistingServerAddress;
+                    var enteredServerAddress = CreateInfobaseService.Format1CServer(serverName, serverPortFromName);
+                    if (!_dialogs.Confirm(
+                            string.Format(
+                                LocalizationManager.T("CreateInfobase.VersionMismatchMsg"),
+                                request.PlatformVersion, result.IncompatibleExistingVersion,
+                                mismatchServerAddress, enteredServerAddress),
+                            LocalizationManager.T("CreateInfobase.VersionMismatchTitle")))
+                        return;
+                    confirmVersionMismatch = true;
+                    continue;
+                }
+
+                if (result.Kind == CreateInfobaseResultKind.AlreadyExists && result.CanContinue)
+                {
+                    // issue #197: база уже найдена в СУБД (SQL-проба), но создание можно
+                    // продолжить — например, базу нужно добавить в другой кластер.
+                    // «Отмена» прерывает создание.
+                    if (!_dialogs.ConfirmWithButtons(
+                            string.Format(
+                                LocalizationManager.T("CreateInfobase.ConfirmExistingDatabaseFormat"),
+                                (request.DbName ?? string.Empty).Trim(),
+                                (request.DbServer ?? string.Empty).Trim()),
+                            LocalizationManager.T("CreateInfobase.ConfirmExistingDatabaseTitle"),
+                            LocalizationManager.T("Common.Continue"),
+                            LocalizationManager.T("Common.Cancel")))
+                        return;
+                    confirmDatabaseExists = true;
+                    continue;
+                }
+
+                break;
+            }
+
             switch (result.Kind)
             {
                 case CreateInfobaseResultKind.EnterName:
@@ -820,35 +923,14 @@ namespace Workspace1C
                 case CreateInfobaseResultKind.EnterServerAndDb:
                     _dialogs.ShowWarning(LocalizationManager.T("CreateInfobase.EnterServerAndDb"), LocalizationManager.T("CreateInfobase.CreateTitle"));
                     return;
-                case CreateInfobaseResultKind.VersionMismatch:
-                {
-                    // Вариант 2 (#91): заранее предупреждаем, если выбранная версия платформы
-                    // отличается (по major.minor) от версий, которыми уже работают
-                    // клиент-серверные базы на этом же сервере. «Нет» — прерывает создание.
-                    // В предупреждении показываются ОБА адреса (issue #305): адрес из ввода
-                    // пользователя и полный адрес найденной базы из списка (с портом) —
-                    // чтобы было понятно, откуда взялся порт, которого пользователь не вводил.
-                    var mismatchServerAddress = string.IsNullOrWhiteSpace(result.IncompatibleExistingServerAddress)
-                        ? request.Server
-                        : result.IncompatibleExistingServerAddress;
-                    var enteredServerAddress = CreateInfobaseService.Format1CServer(serverName, serverPortFromName);
-                    if (!_dialogs.Confirm(
-                            string.Format(
-                                LocalizationManager.T("CreateInfobase.VersionMismatchMsg"),
-                                request.PlatformVersion, result.IncompatibleExistingVersion,
-                                mismatchServerAddress, enteredServerAddress),
-                            LocalizationManager.T("CreateInfobase.VersionMismatchTitle")))
-                        return;
-                    result = _createService.TryCreate(request, confirmVersionMismatch: true);
-                    if (result.Kind == CreateInfobaseResultKind.CreateFailed)
-                    {
-                        _dialogs.ShowError(
-                            BuildCreateFailedMessage(result, serverPort),
-                            LocalizationManager.T("CreateInfobase.CreateTitle"));
-                        return;
-                    }
-                    break;
-                }
+                case CreateInfobaseResultKind.AlreadyExists:
+                    // issue #197: понятная причина вместо «код 1» — база уже существует.
+                    // Для SQL-пробы подтверждение обработано выше (CanContinue); здесь —
+                    // жёсткие блоки (файловая база в каталоге, дубликат в списке баз на сервере 1С).
+                    _dialogs.ShowWarning(
+                        result.ErrorMessage ?? LocalizationManager.T("CreateInfobase.AlreadyExistsTitle"),
+                        LocalizationManager.T("CreateInfobase.AlreadyExistsTitle"));
+                    return;
                 case CreateInfobaseResultKind.CreateFailed:
                     _dialogs.ShowError(
                         BuildCreateFailedMessage(result, serverPort),

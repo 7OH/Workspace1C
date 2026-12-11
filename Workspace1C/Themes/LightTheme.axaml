@@ -11,21 +11,70 @@
     <Color x:Key="SidebarSelectedColor">#FDBF00</Color>
     <Color x:Key="ContentBackgroundColor">#F1F5F9</Color>
     <Color x:Key="CardBackgroundColor">#FFFFFF</Color>
+    <Color x:Key="InputBackgroundColor">#E8EDF3</Color>
     <Color x:Key="BorderColor">#E2E8F0</Color>
     <Color x:Key="TextPrimaryColor">#000000</Color>
-    <Color x:Key="TextSecondaryColor">#64748B</Color>
+    <!-- Вторичный текст (аудит UI P0-1): #475569 даёт ≥ 6.2:1 на ContentBackground,
+         InputBackground и BorderColor — WCAG AA 4.5:1 для 11–12 px. -->
+    <Color x:Key="TextSecondaryColor">#475569</Color>
     <Color x:Key="TextOnAccentColor">#FFFFFF</Color>
     <Color x:Key="ButtonTextColor">#000000</Color>
     <Color x:Key="FavoriteColor">#F59E0B</Color>
+    <Color x:Key="FavoriteTextColor">#1C1917</Color>
     <Color x:Key="ItemHoverColor">#FFF3CD</Color>
     <Color x:Key="ItemSelectedColor">#FFE69C</Color>
     <Color x:Key="AvatarBackgroundColor">#FFF3CD</Color>
-    <Color x:Key="AvatarTextColor">#8A6D00</Color>
+    <!-- Текст аватара (аудит UI P0-1): #6B5410 на #FFF3CD — ≈ 6.5:1 (WCAG AA). -->
+    <Color x:Key="AvatarTextColor">#6B5410</Color>
     <Color x:Key="SecondaryButtonBackgroundColor">#FFF3CD</Color>
     <Color x:Key="SecondaryButtonHoverColor">#FFE69C</Color>
     <Color x:Key="SecondaryButtonPressedColor">#FFD54D</Color>
+    <!-- Опасная кнопка (issue #26): единый красный и белый текст (WCAG ≥ 4.5). -->
+    <Color x:Key="DangerColor">#DC2626</Color>
+    <Color x:Key="DangerHoverColor">#B91C1C</Color>
+    <!-- Семантические статусы (аудит UI 1.0.1.10, п. 2.1): единые цвета успеха,
+         предупреждения, ошибки и информации вместо 80+ хардкодов в окнах. -->
+    <Color x:Key="SuccessColor">#16A34A</Color>
+    <Color x:Key="WarningColor">#D97706</Color>
+    <Color x:Key="ErrorColor">#DC2626</Color>
+    <Color x:Key="InfoColor">#0EA5E9</Color>
+    <!-- Акцентные декоративные кисти (v100112): сиреневая и розовая — для иконок
+         и служебных меток, раньше задавались хардкодами #7C3AED/#8B5CF6/#EC4899. -->
+    <Color x:Key="PurpleAccentColor">#7C3AED</Color>
+    <Color x:Key="PinkAccentColor">#EC4899</Color>
+    <!-- Мягкая красная плашка (аудит UI, п. 2.4): фон/рамка предупреждения о
+         физическом удалении — вместо фиксированных #FEF2F2/#FECACA, которые
+         ярко светились в тёмной теме. -->
+    <Color x:Key="DangerSoftColor">#FEF2F2</Color>
+    <Color x:Key="DangerSoftBorderColor">#FECACA</Color>
+    <!-- Плашка «Закреплено» (аудит UI, п. 2.5): светло-сиреневый фон с тёмным
+         текстом (по образцу Favorite*, issue #61). -->
+    <Color x:Key="PinnedBadgeColor">#EDE9FE</Color>
+    <Color x:Key="PinnedBadgeTextColor">#5B21B6</Color>
+    <!-- Пикер иконок (аудит UI, п. 2.6): фон плитки и её наведение — вместо
+         фиксированных тёмно-серых #374151/#4B5563. -->
+    <Color x:Key="IconPickerBaseColor">#FFFFFF</Color>
+    <Color x:Key="IconPickerHoverColor">#E2E8F0</Color>
+    <!-- Бейдж «Избранное» (аудит UI P2b): theme-варианты вместо жёсткого #FEF3C7. -->
+    <Color x:Key="FavoriteBadgeColor">#FEF3C7</Color>
+    <Color x:Key="FavoriteBadgeTextColor">#92400E</Color>
+    <!-- Фон блока кода markdown (аудит UI P2b): вместо #22000000. -->
+    <Color x:Key="CodeBlockBackgroundColor">#F1F5F9</Color>
+    <Color x:Key="DangerPressedColor">#991B1B</Color>
+    <Color x:Key="DangerTextColor">#FFFFFF</Color>
+    <!-- Дорожка переключателя в выключенном положении (issue #26): в светлой теме
+         светло-серая #CBD5E1, в тёмной теме — тёмная #475569. -->
+    <Color x:Key="SettingsToggleTrackColor">#CBD5E1</Color>
+    <!-- «Зебра» таблиц (чередование строк, issue #26): в светлой теме едва заметная
+         slate-100 на белых карточках; тёмная тема — #334155. -->
+    <Color x:Key="ZebraRowColor">#F1F5F9</Color>
     <Color x:Key="TreeHoverColor">#FFF9E6</Color>
     <Color x:Key="TreeSelectedColor">#FFD54D</Color>
+    <!-- Выбранный пункт навигации (аудит UI P1-1): акцент темы, подмешанный
+         к фону содержимого (14 %). Не фиксированный янтарь — ThemeManager
+         пересчитывает кисти под акцент активной схемы. -->
+    <Color x:Key="NavSelectedColor">#F3EDD6</Color>
+    <Color x:Key="NavSelectedTextColor">#000000</Color>
     <Color x:Key="ScrollTrackBrush">#E8EDF3</Color>
     <Color x:Key="ScrollThumbBrush">#B6C2D2</Color>
     <Color x:Key="ScrollThumbHoverBrush">#94A3B8</Color>
@@ -39,12 +88,17 @@
     <SolidColorBrush x:Key="SidebarSelectedBrush" Color="{DynamicResource SidebarSelectedColor}"/>
     <SolidColorBrush x:Key="ContentBackgroundBrush" Color="{DynamicResource ContentBackgroundColor}"/>
     <SolidColorBrush x:Key="CardBackgroundBrush" Color="{DynamicResource CardBackgroundColor}"/>
+    <SolidColorBrush x:Key="InputBackgroundBrush" Color="{DynamicResource InputBackgroundColor}"/>
     <SolidColorBrush x:Key="BorderBrushColor" Color="{DynamicResource BorderColor}"/>
     <SolidColorBrush x:Key="TextPrimaryBrush" Color="{DynamicResource TextPrimaryColor}"/>
     <SolidColorBrush x:Key="TextSecondaryBrush" Color="{DynamicResource TextSecondaryColor}"/>
+    <!-- Единая кисть «подпись поля формы» (issue #61): подписи и заголовки полей ввода
+         всегда контрастны в обеих темах, включая стенерированные схемы. -->
+    <SolidColorBrush x:Key="FormLabelBrush" Color="{DynamicResource TextPrimaryColor}"/>
     <SolidColorBrush x:Key="TextOnAccentBrush" Color="{DynamicResource TextOnAccentColor}"/>
     <SolidColorBrush x:Key="ButtonTextBrush" Color="{DynamicResource ButtonTextColor}"/>
     <SolidColorBrush x:Key="FavoriteBrush" Color="{DynamicResource FavoriteColor}"/>
+    <SolidColorBrush x:Key="FavoriteTextBrush" Color="{DynamicResource FavoriteTextColor}"/>
     <SolidColorBrush x:Key="ItemHoverBrush" Color="{DynamicResource ItemHoverColor}"/>
     <SolidColorBrush x:Key="ItemSelectedBrush" Color="{DynamicResource ItemSelectedColor}"/>
     <SolidColorBrush x:Key="AvatarBackgroundBrush" Color="{DynamicResource AvatarBackgroundColor}"/>
@@ -52,6 +106,38 @@
     <SolidColorBrush x:Key="SecondaryButtonBackgroundBrush" Color="{DynamicResource SecondaryButtonBackgroundColor}"/>
     <SolidColorBrush x:Key="SecondaryButtonHoverBrush" Color="{DynamicResource SecondaryButtonHoverColor}"/>
     <SolidColorBrush x:Key="SecondaryButtonPressedBrush" Color="{DynamicResource SecondaryButtonPressedColor}"/>
+    <!-- Кисти опасной кнопки (issue #26): единая красная заливка и белый текст. -->
+    <SolidColorBrush x:Key="DangerBrush" Color="{DynamicResource DangerColor}"/>
+    <SolidColorBrush x:Key="DangerHoverBrush" Color="{DynamicResource DangerHoverColor}"/>
+    <SolidColorBrush x:Key="DangerPressedBrush" Color="{DynamicResource DangerPressedColor}"/>
+    <SolidColorBrush x:Key="DangerTextBrush" Color="{DynamicResource DangerTextColor}"/>
+    <SolidColorBrush x:Key="SettingsToggleTrackBrush" Color="{DynamicResource SettingsToggleTrackColor}"/>
+    <SolidColorBrush x:Key="ZebraRowBrush" Color="{DynamicResource ZebraRowColor}"/>
     <SolidColorBrush x:Key="TreeHoverBrush" Color="{DynamicResource TreeHoverColor}"/>
     <SolidColorBrush x:Key="TreeSelectedBrush" Color="{DynamicResource TreeSelectedColor}"/>
+    <!-- Выбранный пункт навигации/вкладка (аудит UI P1-1): фон из акцента темы
+         и контрастный ему текст. Значения пересчитывает ThemeManager для каждой
+         схемы, поэтому фиксированного янтаря здесь нет. -->
+    <SolidColorBrush x:Key="NavSelectedBrush" Color="{DynamicResource NavSelectedColor}"/>
+    <SolidColorBrush x:Key="NavSelectedTextBrush" Color="{DynamicResource NavSelectedTextColor}"/>
+    <!-- Семантические статусы (аудит UI, п. 2.1). -->
+    <SolidColorBrush x:Key="SuccessBrush" Color="{DynamicResource SuccessColor}"/>
+    <SolidColorBrush x:Key="WarningBrush" Color="{DynamicResource WarningColor}"/>
+    <SolidColorBrush x:Key="ErrorBrush" Color="{DynamicResource ErrorColor}"/>
+    <SolidColorBrush x:Key="InfoBrush" Color="{DynamicResource InfoColor}"/>
+    <!-- Акцентные декоративные кисти (v100112). -->
+    <SolidColorBrush x:Key="PurpleAccentBrush" Color="{DynamicResource PurpleAccentColor}"/>
+    <SolidColorBrush x:Key="PinkAccentBrush" Color="{DynamicResource PinkAccentColor}"/>
+    <!-- Мягкая красная плашка и плашка закрепления (аудит UI, пп. 2.4–2.5). -->
+    <SolidColorBrush x:Key="DangerSoftBrush" Color="{DynamicResource DangerSoftColor}"/>
+    <SolidColorBrush x:Key="DangerSoftBorderBrush" Color="{DynamicResource DangerSoftBorderColor}"/>
+    <SolidColorBrush x:Key="PinnedBadgeBrush" Color="{DynamicResource PinnedBadgeColor}"/>
+    <SolidColorBrush x:Key="PinnedBadgeTextBrush" Color="{DynamicResource PinnedBadgeTextColor}"/>
+    <!-- Пикер иконок (аудит UI, п. 2.6). -->
+    <SolidColorBrush x:Key="IconPickerBaseBrush" Color="{DynamicResource IconPickerBaseColor}"/>
+    <SolidColorBrush x:Key="IconPickerHoverBrush" Color="{DynamicResource IconPickerHoverColor}"/>
+    <!-- Бейдж «Избранное» и фон блока кода (аудит UI P2b). -->
+    <SolidColorBrush x:Key="FavoriteBadgeBrush" Color="{DynamicResource FavoriteBadgeColor}"/>
+    <SolidColorBrush x:Key="FavoriteBadgeTextBrush" Color="{DynamicResource FavoriteBadgeTextColor}"/>
+    <SolidColorBrush x:Key="CodeBlockBackgroundBrush" Color="{DynamicResource CodeBlockBackgroundColor}"/>
 </ResourceDictionary>

@@ -168,45 +168,307 @@ public sealed class InfobaseAdminService : IInfobaseAdminService
     }
 
     /// <inheritdoc />
-    public bool OpenServerAdminConsole(Infobase? infobase)
+    public ServerConsoleResult OpenServerAdminConsole(Infobase? infobase, string? platformVersion = null)
     {
         // Консоль администрирования серверов 1С не связана с конкретной базой (issue #295):
-        // запускаем оснастку/rac всегда, какая бы строка ни была выбрана в списке (или вообще
+        // запускаем оснастку всегда, какая бы строка ни была выбрана в списке (или вообще
         // без выбора). База — только источник настроек платформы; если её нет или она файловая,
-        // используется новейшая установленная платформа нужной разрядности.
+        // используется выбранная (или новейшая) установленная платформа с оснасткой.
         var baseLabel = infobase is null ? string.Empty : $" для базы «{infobase.Name}»";
 
-        var binDir = OneCPlatformLocator.ResolveBinDirectory(infobase);
-        if (binDir is null)
+#if WINDOWS
+        var options = GetServerConsolePlatformOptions();
+        var candidates = ToCandidates(options);
+
+        // Версия из диалога/настроек имеет приоритет; затем — версия базы; затем новейшая.
+        var preferred = platformVersion;
+        if (string.IsNullOrWhiteSpace(preferred))
+            preferred = infobase?.PlatformVersion;
+
+        var candidate = ServerConsolePlanner.ChoosePreferred(candidates, preferred)
+                        ?? ServerConsolePlanner.ChoosePreferred(candidates, null);
+
+        // Диагностика (issue #135): проверенные каталоги, найденные .msc, число платформ
+        // и выбранная стратегия запуска — попадает в отказ и в диалог ошибки.
+        var diagnostics = ServerConsolePlanner.BuildDiagnostics(
+            options,
+            ServerConsoleLaunchStrategies.None,
+            candidate?.Display,
+            candidate?.SnapInPath);
+
+        // Причина отказа по каждой ветке — наружу (issue #135), иначе пункт меню
+        // «молча ничего не делает»: раньше bool терялся за общим текстом.
+        if (candidate is null)
         {
+            // Не тупик (issue #135, п. 3d): отказ с диагностикой и признаками
+            // CanOfferPlatformPicker/CanOfferRegistration для предложения действий в UI.
+            var resolvedBinDir = OneCPlatformLocator.ResolveBinDirectory(infobase);
+            var failure = ServerConsolePlanner.EvaluateAvailability(
+                candidates, resolvedBinDir, anyPlatformFound: options.Count > 0, diagnostics);
             _logger.Warn(
-                $"Консоль администрирования: не найден каталог платформы 1С{baseLabel}.");
-            return false;
+                $"Консоль администрирования серверов 1С{baseLabel}: {ServerConsoleMessages.Format(failure)}");
+            return failure;
         }
+
+        // Каскад стратегий запуска (issue #135), каждая попытка логируется:
+        // a) mmc.exe "основной .msc" (+ /32 для 32-битной платформы);
+        // b) mmc.exe с явным /32 или без него для альтернативного файла оснастки;
+        // c) запуск .msc через оболочку (UseShellExecute=true).
+        var mmc = ServerConsolePlanner.ResolveMmcExecutable(Environment.SystemDirectory, File.Exists);
+        var plan = ServerConsolePlanner.BuildLaunchPlan(candidate, mmc);
+        var errors = new List<string>();
+
+        foreach (var attempt in plan)
+        {
+            var commandLine = $"{attempt.FileName} {attempt.Arguments}".TrimEnd();
+            try
+            {
+                _logger.Info(
+                    $"Консоль администрирования серверов 1С{baseLabel}: попытка запуска " +
+                    $"({attempt.Strategy}) {commandLine}");
+                Process.Start(new ProcessStartInfo
+                {
+                    FileName = attempt.FileName,
+                    Arguments = attempt.Arguments ?? string.Empty,
+                    UseShellExecute = attempt.UseShellExecute
+                });
+                _logger.Info(
+                    $"Консоль администрирования серверов 1С{baseLabel}: запущено " +
+                    $"({attempt.Strategy}) {commandLine} (версия {candidate.Display}).");
+                return ServerConsoleResult.Ok(
+                    attempt.SnapInPath ?? candidate.SnapInPath,
+                    diagnostics.WithStrategy(attempt.Strategy));
+            }
+            catch (Exception ex)
+            {
+                errors.Add($"{commandLine}: {ex.Message}");
+                _logger.Warn(
+                    $"Консоль администрирования серверов 1С{baseLabel}: попытка {attempt.Strategy} " +
+                    $"не удалась: {ex.Message}");
+            }
+        }
+
+        var failedDiagnostics = diagnostics.WithStrategy(ServerConsoleLaunchStrategies.None);
+        var launchFailure = ServerConsoleResult.Fail(
+            ServerConsolePlanner.ErrorLaunchFailed,
+            string.Join(Environment.NewLine, errors),
+            failedDiagnostics);
+        _logger.Error(
+            $"Консоль администрирования серверов 1С{baseLabel}: все стратегии запуска не удались. " +
+            ServerConsoleMessages.Format(launchFailure));
+        return launchFailure;
+#else
+        // На Linux внешней консоли (оснастки MMC) нет: сообщаем причину, а не молчим.
+        _logger.Warn(
+            $"Консоль администрирования серверов 1С{baseLabel}: внешняя оснастка доступна только в Windows.");
+        return ServerConsoleResult.Fail(
+            ServerConsolePlanner.ErrorWindowsOnly,
+            null,
+            new ServerConsoleDiagnostics(
+                Array.Empty<string>(), Array.Empty<string>(), 0, ServerConsoleLaunchStrategies.WindowsOnly));
+#endif
+    }
+
+    /// <inheritdoc />
+    public IReadOnlyList<ServerConsoleCandidate> GetServerConsoleCandidates()
+        => ToCandidates(GetServerConsolePlatformOptions());
+
+    /// <inheritdoc />
+    public IReadOnlyList<ServerConsolePlatformOption> GetServerConsolePlatformOptions()
+    {
+#if WINDOWS
+        var sources = new List<(string Version, string BinDir, string Architecture)>();
+        foreach (var architecture in new[] { "64", "32" })
+        {
+            foreach (var (version, binDir) in PlatformVersionService.FindPlatformVersionDirs(architecture))
+                sources.Add((version, binDir, architecture));
+        }
+
+        // Расширенный поиск оснастки (issue #135): точные имена + маски в bin, .. и ..\common.
+        return ServerConsolePlanner.ListPlatformOptions(sources, File.Exists, EnumerateMscFiles);
+#else
+        return Array.Empty<ServerConsolePlatformOption>();
+#endif
+    }
+
+    /// <summary>Кандидаты запуска из списка установленных платформ (только с оснасткой).</summary>
+    private static IReadOnlyList<ServerConsoleCandidate> ToCandidates(
+        IReadOnlyList<ServerConsolePlatformOption> options)
+    {
+        var result = new List<ServerConsoleCandidate>();
+        foreach (var option in options)
+        {
+            var candidate = option.ToCandidate();
+            if (candidate is not null)
+                result.Add(candidate);
+        }
+        return result;
+    }
 
 #if WINDOWS
-        // На Windows консоль администрирования серверов 1С — оснастка MMC,
-        // поставляемая с платформой рядом с 1cv8.exe (1CV8Servers.msc).
-        var snapIn = Path.Combine(binDir, "1CV8Servers.msc");
-        if (File.Exists(snapIn))
-            return Launch(snapIn, string.Empty,
-                $"Консоль администрирования серверов 1С{baseLabel}",
-                shellExecute: true);
+    /// <summary>
+    /// Перечисление файлов <c>.msc</c> для поиска оснастки по маске (issue #135):
+    /// недоступный каталог не должен срывать поиск.
+    /// </summary>
+    private static IEnumerable<string> EnumerateMscFiles(string directory)
+    {
+        try
+        {
+            if (string.IsNullOrWhiteSpace(directory) || !Directory.Exists(directory))
+                return Array.Empty<string>();
+            return Directory.EnumerateFiles(directory, "*.msc").ToList();
+        }
+        catch
+        {
+            return Array.Empty<string>();
+        }
+    }
 #endif
 
-        // Общий (кросс-платформенный) вариант — командный клиент администрирования rac
-        // (Remote Administration Client), присутствующий в каталоге платформы обеих ОС.
-        var rac = OneCPlatformLocator.FindInBinDir(binDir, "rac");
-        if (rac is null)
+    /// <inheritdoc />
+    public ServerConsoleRegistrationResult RegisterServerConsoleComponents(string? platformVersion)
+    {
+#if WINDOWS
+        // Регистрация компонентов не требует самой оснастки (issue #135): автор issue
+        // просил зарегистрировать radmin.dll и comctrl.dll в каталоге платформы.
+        var (binDir, is64Bit) = ResolveRegistrationTarget(platformVersion);
+        if (string.IsNullOrWhiteSpace(binDir))
         {
             _logger.Warn(
-                $"Консоль администрирования: не найден rac в каталоге платформы {binDir}.");
-            return false;
+                "Регистрация компонентов консоли: не найдена установленная платформа 1С.");
+            return new ServerConsoleRegistrationResult(
+                false, null, ServerConsolePlanner.ErrorRegisterNoPlatform,
+                Array.Empty<ServerConsoleRegistrationItem>());
         }
 
-        return Launch(rac, string.Empty,
-            $"Консоль администрирования серверов 1С{baseLabel}");
+        var dlls = ServerConsolePlanner.ListRegistrationDlls(binDir, File.Exists);
+        var items = new List<ServerConsoleRegistrationItem>();
+
+        foreach (var dll in dlls)
+        {
+            if (!dll.Exists)
+            {
+                // Отсутствующий файл — понятное сообщение в отчёте, а не исключение.
+                items.Add(new ServerConsoleRegistrationItem(dll.DllPath, false, false, null));
+                _logger.Warn($"Регистрация компонентов консоли: файл не найден — {dll.DllPath}");
+                continue;
+            }
+
+            var (success, error) = RegisterConsoleDll(dll.DllPath, is64Bit);
+            items.Add(new ServerConsoleRegistrationItem(dll.DllPath, true, success, error));
+            _logger.Info(
+                $"Регистрация компонента консоли {(success ? "успешна" : "не удалась")}: {dll.DllPath}" +
+                (string.IsNullOrWhiteSpace(error) ? string.Empty : $" — {error}"));
+        }
+
+        if (items.All(item => !item.FileExists))
+        {
+            _logger.Warn(
+                $"Регистрация компонентов консоли: в каталоге {binDir} нет radmin.dll и comctrl.dll.");
+            return new ServerConsoleRegistrationResult(
+                false, binDir, ServerConsolePlanner.ErrorRegisterNoFiles, items);
+        }
+
+        // Успех — только если все НАЙДЕННЫЕ DLL зарегистрированы; отсутствие одной
+        // из них не делает регистрацию второй неудачной, но отчёт покажет пропуск.
+        var allRegistered = items.Where(item => item.FileExists).All(item => item.Success);
+        return new ServerConsoleRegistrationResult(allRegistered, binDir, null, items);
+#else
+        _logger.Warn("Регистрация компонентов консоли: доступна только в Windows.");
+        return new ServerConsoleRegistrationResult(
+            false, null, ServerConsolePlanner.ErrorWindowsOnly,
+            Array.Empty<ServerConsoleRegistrationItem>());
+#endif
     }
+
+#if WINDOWS
+    /// <summary>
+    /// Каталог <c>bin</c> и разрядность для регистрации компонентов консоли (issue #135):
+    /// платформа выбирается по варианту версии, а при его отсутствии — новейшая
+    /// установленная. Оснастка <c>.msc</c> для регистрации не требуется — radmin.dll
+    /// и comctrl.dll лежат в том же каталоге платформы.
+    /// </summary>
+    private (string? BinDir, bool Is64Bit) ResolveRegistrationTarget(string? platformVersion)
+    {
+        var options = GetServerConsolePlatformOptions();
+        var option = ServerConsolePlanner.ChoosePreferredPlatform(options, platformVersion);
+        if (option is not null)
+            return (option.BinDir, string.Equals(option.Architecture, "64", StringComparison.Ordinal));
+
+        // Платформа могла быть не найдена штатным поиском — разрешаем каталог по версии.
+        if (!string.IsNullOrWhiteSpace(platformVersion))
+        {
+            PlatformVersionService.ParseVariantOptionalArch(
+                platformVersion!, out var version, out var architecture);
+            if (!string.IsNullOrWhiteSpace(version))
+            {
+                var architectures = string.IsNullOrWhiteSpace(architecture)
+                    ? new[] { "64", "32" }
+                    : new[] { architecture!, architecture == "64" ? "32" : "64" };
+                foreach (var arch in architectures)
+                {
+                    var binDir = PlatformVersionService.ResolveVersionBinDirectory(version!, arch);
+                    if (!string.IsNullOrWhiteSpace(binDir))
+                        return (binDir, arch == "64");
+                }
+            }
+        }
+
+        return (null, true);
+    }
+
+    /// <summary>
+    /// Регистрирует один компонент консоли через regsvr32 нужной разрядности с
+    /// повышением прав (UAC). Возвращает (успех, текст ошибки).
+    /// </summary>
+    private (bool Success, string? Error) RegisterConsoleDll(string dllPath, bool is64Bit)
+    {
+        try
+        {
+            var windowsDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+            var regSvr32 = ServerConsolePlanner.ResolveRegSvr32Executable(windowsDir, is64Bit, File.Exists);
+
+            var psi = new ProcessStartInfo
+            {
+                FileName = regSvr32,
+                Arguments = ServerConsolePlanner.BuildRegSvr32Arguments(dllPath),
+                UseShellExecute = true,
+                Verb = "runas",          // повышение прав через UAC
+                WindowStyle = ProcessWindowStyle.Hidden,
+                CreateNoWindow = true
+            };
+
+            using var process = Process.Start(psi);
+            if (process is null)
+                return (false, LocalizationManager.T("Admin.ServerConsoleRegisterStartFailed"));
+
+            if (!process.WaitForExit(60_000))
+            {
+                try { process.Kill(); } catch { /* ignore */ }
+                return (false, LocalizationManager.T("Admin.ServerConsoleRegisterTimeout"));
+            }
+
+            var exitCode = process.ExitCode;
+            if (exitCode == 0)
+                return (true, null);
+            if (exitCode == 1223)
+                return (false, LocalizationManager.T("Admin.ServerConsoleRegisterCanceled"));
+            return (false, string.Format(
+                LocalizationManager.T("Admin.ServerConsoleRegisterExitCode"), exitCode));
+        }
+        catch (System.ComponentModel.Win32Exception wex)
+        {
+            // 1223 — пользователь отменил повышение прав UAC.
+            if (wex.NativeErrorCode == 1223)
+                return (false, LocalizationManager.T("Admin.ServerConsoleRegisterCanceled"));
+            return (false, wex.Message);
+        }
+        catch (Exception ex)
+        {
+            return (false, ex.Message);
+        }
+    }
+#endif
 
     /// <summary>
     /// Поиск исполняемых файлов платформы (bin-каталог, rac, chdbfl) вынесен в

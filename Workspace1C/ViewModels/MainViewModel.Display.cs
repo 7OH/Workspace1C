@@ -100,8 +100,15 @@ public partial class MainViewModel : ViewModelBase
     /// <summary>«Дополнить заголовок программы» (issue #28): добавлять строку из шаблона к заголовку окна.</summary>
     public bool TitleSuffixEnabled => _titleSuffixEnabled;
 
-    /// <summary>Шаблон дополнения заголовка окна (issue #28): %computer_name%, %user_name%, %user_domain%, %computer_ip%, %display_server%.</summary>
+    /// <summary>Шаблон дополнения заголовка окна (issue #28): %computer_name%, %user_name%, %user_domain%, %app_user%, %computer_ip%, %display_server%.</summary>
     public string TitleSuffixTemplate => _titleSuffixTemplate;
+
+    /// <summary>
+    /// Имя активной учётной записи для токена %app_user% в дополнении заголовка
+    /// (issue #164). null, если активного профиля нет (повреждённый profiles.json).
+    /// </summary>
+    public string? TitleSuffixAppUser =>
+        AppServices.TryGetService<IProfileService>()?.CurrentProfile?.Name;
 
     /// <summary>
     /// Применяет настройки дополнения заголовка окна (issue #28): «Дополнить заголовок
@@ -144,11 +151,13 @@ public partial class MainViewModel : ViewModelBase
     /// <summary>Разрешить несколько экземпляров приложения.</summary>
     public bool AllowMultipleInstances => _allowMultipleInstances;
 
-    /// <summary>Проверять наличие обновлений приложения при запуске (GitHub Releases).</summary>
-    public bool CheckForUpdatesOnStartup => _checkForUpdatesOnStartup;
+    /// <summary>Режим обновления приложения (issue #116): «обновлять при запуске»,
+    /// «загружать с предложением установки», «только уведомлять» или «вручную».</summary>
+    public AppUpdateMode UpdateMode => _updateMode;
 
-    /// <summary>Автоматически устанавливать новые версии без подтверждения (self-update при запуске).</summary>
-    public bool AutoUpdateEnabled => _autoUpdateEnabled;
+    /// <summary>Периодичность фоновой проверки обновлений в минутах (issue #116 п.2):
+    /// 0 — только при запуске и вручную; 60 — час; 360 — 6 часов; 1440 — сутки.</summary>
+    public int UpdateCheckIntervalMinutes => _updateCheckIntervalMinutes;
 
     /// <summary>Выбранные теги для фильтра (можно несколько одновременно).</summary>
     public ObservableCollection<string> ActiveTagFilters => _activeTagFilters;
@@ -190,6 +199,9 @@ public partial class MainViewModel : ViewModelBase
                 {
                     _listModeSwitchInProgress = false;
                 }
+                // Выбранная вкладка запоминается автоматически (issue #52): сохранение
+                // отложенное, как у остальных настроек главной модели.
+                ScheduleSaveSettings();
             }
         }
     }
@@ -198,11 +210,40 @@ public partial class MainViewModel : ViewModelBase
     /// («Все»/«Избранное»/«Недавние»/«Запущенные», issue #21).</summary>
     public bool IsListModeSwitchInProgress => _listModeSwitchInProgress;
 
-    /// <summary>Пересобирает дерево при изменении состава запущенных баз (issue #339).</summary>
-    partial void RefreshListAfterRunningFlagsChanged() => RebuildGroupTree();
+    /// <summary>
+    /// Отложенная пересборка списка «Запущенные» (issue #190): первый опрос процессов
+    /// может завершиться во время стартовой инициализации, когда дерево ещё не построено
+    /// (или построено до применения флагов). Пересборка в этот момент либо бессмысленна,
+    /// либо будет перекрыта стартовой — запоминаем запрос и применяем его после неё.
+    /// </summary>
+    private bool _runningFlagsRebuildPending;
 
-    /// <summary>Активен ли отбор «Только запущенные» (issue #339).</summary>
-    private partial bool IsRunningOnlyModeActive() => _showRunningOnly;
+    /// <summary>
+    /// Пересобирает дерево при изменении состава запущенных баз (issue #339).
+    /// Во время стартовой инициализации (issue #190) пересборка откладывается:
+    /// дерево всё равно будет построено заново после применения флагов, а запрос
+    /// из гонки первого опроса применяется в конце инициализации.
+    /// </summary>
+    partial void RefreshListAfterRunningFlagsChanged()
+    {
+        if (IsLoading)
+        {
+            _runningFlagsRebuildPending = true;
+            return;
+        }
+
+        RebuildGroupTree();
+    }
+
+    /// <summary>
+    /// Активен ли отбор «Только запущенные» (issue #339, #190). Определяется по
+    /// фактическому режиму списка, а не по устаревшему флагу <c>_showRunningOnly</c>:
+    /// при старте режим восстанавливается из настроек, а флаг совместимости мог
+    /// остаться <c>false</c> — из-за этого первый опрос процессов не пересобирал
+    /// список и вкладка «Запущенные» была пустой до переключения вкладки.
+    /// </summary>
+    private partial bool IsRunningOnlyModeActive()
+        => RunningTabStartupPolicy.IsRunningModeActive(_listViewMode);
 
     /// <summary>Отбор «Только запущенные» включён (issue #339).</summary>
     public bool ShowRunningOnly => _showRunningOnly;
@@ -420,6 +461,14 @@ public partial class MainViewModel : ViewModelBase
         }
     }
 
+    /// <summary>
+    /// Выбрана база, а не группа и не пустота (аудит UI, P1-3, 1.0.1.90).
+    /// Кнопки запуска правой панели доступны только при выбранной базе;
+    /// при <c>false</c> они получают явное disabled-состояние (opacity 0.5,
+    /// обычный курсор, подсказка «Выберите информационную базу»).
+    /// </summary>
+    public bool IsInfobaseSelected => SelectedInfobase is not null;
+
     /// <summary>Показывать подробности в правой панели (иначе — только кнопки).</summary>
     public bool ShowRightPanelDetails
     {
@@ -460,7 +509,8 @@ public partial class MainViewModel : ViewModelBase
                 OnPropertyChanged(nameof(IsSessionClientOrdinary));
                 OnPropertyChanged(nameof(IsSessionClientThick));
                 OnPropertyChanged(nameof(IsSessionClientThin));
-                ScheduleSaveSettings();
+                // Issue #156 (S4): значения «Текущей сессии» не сохраняются —
+                // разовый override живёт только в памяти (ScheduleSaveSettings убран).
             }
         }
     }
@@ -502,7 +552,7 @@ public partial class MainViewModel : ViewModelBase
                 OnPropertyChanged(nameof(IsSessionArch64));
                 // «Текущая сессия» учитывается лаунчером первым шагом приоритета (issue #146).
                 OneCLauncher.SessionArchitecture = value;
-                ScheduleSaveSettings();
+                // Issue #156 (S4): в настройки не пишем — значение runtime-only.
             }
         }
     }
@@ -524,6 +574,29 @@ public partial class MainViewModel : ViewModelBase
         get => _sessionArchitecture == SessionArchitectureMode.X64;
         set { if (value) SessionArchitecture = SessionArchitectureMode.X64; }
     }
+
+    /// <summary>
+    /// Скрепка «Текущей сессии» (issue #156, S2): выбранные значения не сбрасываются
+    /// после успешного запуска «Предприятия». Только runtime-состояние — в настройки
+    /// не пишется и после перезапуска приложения всегда <c>false</c> (S3).
+    /// Кнопка-скрепка в заголовке карточки привязана к этому свойству (A2).
+    /// </summary>
+    public bool IsSessionPinned
+    {
+        get => _sessionPinned;
+        set
+        {
+            if (SetProperty(ref _sessionPinned, value))
+                OnPropertyChanged(nameof(SessionPinTooltip));
+        }
+    }
+
+    /// <summary>
+    /// Локализованная подсказка скрепки «Текущей сессии» (issue #156, A2):
+    /// меняется вместе с состоянием — закрепить или открепить значения.
+    /// </summary>
+    public string SessionPinTooltip =>
+        LocalizationManager.T(IsSessionPinned ? "Main.SessionPinOff" : "Main.SessionPinOn");
 
     /// <summary>Режим «Разрядности по умолчанию» (X86 / X64 / Priority).</summary>
     public string DefaultArchitecture => _defaultArchitecture;
@@ -628,6 +701,25 @@ public partial class MainViewModel : ViewModelBase
 
     /// <summary>Показывать колонку «Действия» (кнопки запуска/конфигуратора/очистки кеша) в списке баз.</summary>
     public bool ShowActionsColumn => _showActionsColumn;
+
+    /// <summary>
+    /// «Действия только при наведении» (issue #128): при включении кнопки колонки
+    /// «Действия» в строке базы видны только под курсором; кнопки запуска остаются
+    /// видимыми, пока база запущена (чипы-индикаторы без наведения).
+    /// </summary>
+    public bool ActionsHoverOnly => _actionsHoverOnly;
+
+    /// <summary>
+    /// «Выводить линии — по горизонтали» (issue #130): тонкие линии между строками
+    /// списка баз. По умолчанию выключено.
+    /// </summary>
+    public bool ShowHorizontalGridLines => _showHorizontalGridLines;
+
+    /// <summary>
+    /// «Выводить линии — по вертикали» (issue #130): тонкие линии между столбцами
+    /// списка баз, включая заголовок. По умолчанию выключено.
+    /// </summary>
+    public bool ShowVerticalGridLines => _showVerticalGridLines;
 
     public double SizeColumnWidth
     {
@@ -748,7 +840,8 @@ public partial class MainViewModel : ViewModelBase
         bool showVersionColumn, bool showLaunchModeColumn, bool showServerColumn, bool showLastLaunchColumn,
         bool groupByGroup, bool showFavoritesOnly, bool showSizeColumn = true, bool showModifiedColumn = true,
         bool showConfigurationColumn = true, bool showConfigurationVersionColumn = true, bool showEmptyGroups = false,
-        List<string>? columnOrder = null, bool showActionsColumn = true, bool showLastBackupColumn = true)
+        List<string>? columnOrder = null, bool showActionsColumn = true, bool showLastBackupColumn = true,
+        bool actionsHoverOnly = false, bool showHorizontalGridLines = false, bool showVerticalGridLines = false)
     {
         _showFavoritesButton = showFavoritesButton;
         _showPinnedButton = showPinnedButton;
@@ -763,6 +856,9 @@ public partial class MainViewModel : ViewModelBase
         _showModifiedColumn = showModifiedColumn;
         _showLastBackupColumn = showLastBackupColumn;
         _showActionsColumn = showActionsColumn;
+        _actionsHoverOnly = actionsHoverOnly;
+        _showHorizontalGridLines = showHorizontalGridLines;
+        _showVerticalGridLines = showVerticalGridLines;
 
         OnPropertyChanged(nameof(ShowFavoritesButton));
         OnPropertyChanged(nameof(ShowPinnedButton));
@@ -777,6 +873,9 @@ public partial class MainViewModel : ViewModelBase
         OnPropertyChanged(nameof(ShowModifiedColumn));
         OnPropertyChanged(nameof(ShowLastBackupColumn));
         OnPropertyChanged(nameof(ShowActionsColumn));
+        OnPropertyChanged(nameof(ActionsHoverOnly));
+        OnPropertyChanged(nameof(ShowHorizontalGridLines));
+        OnPropertyChanged(nameof(ShowVerticalGridLines));
 
         // Применяем поведение списка (уже имеющиеся настройки).
         GroupByGroup = groupByGroup;
@@ -812,7 +911,10 @@ public partial class MainViewModel : ViewModelBase
             showEmptyGroups: _showEmptyGroups,
             columnOrder: _columnOrder,
             showActionsColumn: key == "Actions" ? visible : _showActionsColumn,
-            showLastBackupColumn: key == "LastBackup" ? visible : _showLastBackupColumn);
+            showLastBackupColumn: key == "LastBackup" ? visible : _showLastBackupColumn,
+            actionsHoverOnly: _actionsHoverOnly,
+            showHorizontalGridLines: _showHorizontalGridLines,
+            showVerticalGridLines: _showVerticalGridLines);
     }
 
     /// <summary>Сохранённая ширина окна приложения (0 — по умолчанию).</summary>
@@ -832,6 +934,25 @@ public partial class MainViewModel : ViewModelBase
 
     /// <summary>Запоминать размер, позицию, состояние окна и монитор при закрытии.</summary>
     public bool RememberWindowLayout => _rememberWindowLayout;
+
+    /// <summary>
+    /// Глобальная горячая клавиша «показать главное окно» (issue #82): работает из трея,
+    /// свёрнутого или находящегося на заднем плане окна. Пустое значение — клавиша не
+    /// назначена (регистрация отключается). Применяется без перезапуска: главное окно
+    /// перерегистрирует нативный хук по PropertyChanged.
+    /// </summary>
+    public string GlobalShowWindowHotkey
+    {
+        get => _globalShowWindowHotkey;
+        set
+        {
+            // Пустое значение — глобальная клавиша отключается (регистрация снимается);
+            // значение по умолчанию подставляется только при первом запуске (загрузке).
+            var normalized = Services.GlobalHotkeyLogic.Normalize(value);
+            if (SetProperty(ref _globalShowWindowHotkey, normalized))
+                SaveSettings();
+        }
+    }
 
     /// <summary>Компактный режим интерфейса (уменьшенные иконки, отступы, расстояния).</summary>
     public bool CompactMode
@@ -874,6 +995,8 @@ public partial class MainViewModel : ViewModelBase
     public ICommand SynchronizeWithIbasesCommand { get; }
     public ICommand ToggleRightPanelDetailsCommand { get; }
     public ICommand ToggleSessionLaunchPanelCommand { get; }
+    /// <summary>Скрепка «Текущей сессии»: закрепить/открепить значения (issue #156, A2).</summary>
+    public ICommand ToggleSessionPinCommand { get; }
 
     /// <summary>Команда экспорта списка информационных баз в файл.</summary>
     public ICommand ExportInfobasesCommand { get; }
@@ -901,9 +1024,17 @@ public partial class MainViewModel : ViewModelBase
 
     /// <summary>Команда «Экспорт списка баз (JSON)…»: полное состояние списка → JSON (0.3.9.122).</summary>
     public ICommand ExportBasesJsonCommand { get; }
-
+ 
     /// <summary>Команда «Импорт списка баз (JSON)…»: добавляющий импорт из JSON (0.3.9.122).</summary>
     public ICommand ImportBasesJsonCommand { get; }
+ 
+    /// <summary>Команда «Экспорт в файл *.v8i…» (issue #29): выгрузка списка баз и групп
+    /// в произвольный файл ibases.v8i, выбранный пользователем (диалог сохранения).</summary>
+    public ICommand ExportToIbasesFileCommand { get; }
+ 
+    /// <summary>Команда «Импорт из файла *.v8i…» (issue #29): загрузка списка баз из
+    /// произвольного файла ibases.v8i, выбранного пользователем (диалог открытия).</summary>
+    public ICommand ImportFromIbasesFileCommand { get; }
 
     /// <summary>Команда очистки локального кеша 1С выбранной базы.</summary>
     public ICommand ClearCacheCommand { get; }
@@ -916,6 +1047,15 @@ public partial class MainViewModel : ViewModelBase
 
     /// <summary>Команда одновременной очистки программного и пользовательского кеша 1С.</summary>
     public ICommand ClearCacheBothCommand { get; }
+
+    /// <summary>Команда открытия папки программного кеша 1С (issue #110).</summary>
+    public ICommand OpenProgramCacheFolderCommand { get; }
+
+    /// <summary>Команда открытия папки пользовательского кеша 1С (issue #110).</summary>
+    public ICommand OpenUserCacheFolderCommand { get; }
+
+    /// <summary>Команда копирования ИД выделенной базы в буфер обмена (issue #110, строка состояния).</summary>
+    public ICommand CopyInfobaseIdCommand { get; }
 
     /// <summary>Открыть каталог файловой базы в проводнике.</summary>
     public ICommand OpenInfobaseFolderCommand { get; }
@@ -1088,7 +1228,26 @@ public partial class MainViewModel : ViewModelBase
     public ICommand LaunchEnterpriseWithParamsCommand { get; }
     public ICommand LaunchEnterpriseWithAuthCommand { get; }
     public ICommand LaunchConfiguratorWithParamsCommand { get; }
+    public ICommand LaunchConfiguratorWithAuthCommand { get; }
     public ICommand LaunchNativeStarterCommand { get; }
+
+    /// <summary>
+    /// Подсказка кнопки «Конфигуратор» (issue #180): для базы на веб-сервере
+    /// сообщает, что Конфигуратор недоступен; иначе — название запуска и хоткей.
+    /// </summary>
+    public string ConfiguratorLaunchToolTip
+    {
+        get
+        {
+            if (SelectedInfobase is not { } infobase)
+                return LocalizationManager.T("Main.SelectInfobaseHint");
+            if (!ConfiguratorAvailability.IsConfiguratorAvailable(infobase))
+                return LocalizationManager.T("Main.ConfiguratorUnavailableWeb");
+
+            var launch = LocalizationManager.T("Main.LaunchConfiguratorShort");
+            return string.IsNullOrWhiteSpace(HotkeyConfigurator) ? launch : $"{launch} ({HotkeyConfigurator})";
+        }
+    }
 
 }
 #endif

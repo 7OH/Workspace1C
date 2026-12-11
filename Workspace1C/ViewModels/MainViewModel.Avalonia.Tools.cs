@@ -49,10 +49,43 @@ public partial class MainViewModel : ViewModelBase
 
     /// <summary>Диалог выбора файла для окна настроек.</summary>
     public string? PickFile(string title, string filter) => _dialog.OpenFileDialog(title, filter);
-
+ 
     /// <summary>Диалог сохранения файла для окна настроек.</summary>
     public string? PickSaveFile(string title, string defaultFileName) =>
         _dialog.SaveFileDialog(title, defaultFileName);
+ 
+    /// <summary>
+    /// «Экспорт в файл *.v8i…» (issue #29): показывает диалог сохранения и выгружает список
+    /// баз и групп приложения в произвольный файл ibases.v8i. Единая точка входа для
+    /// настроек (вкладка «Базы» → «Список баз») и меню «Утилиты» — оба места используют
+    /// один и тот же диалог, сервис и сообщения о результате.
+    /// </summary>
+    public void ExportToIbasesFileInteractive()
+    {
+        var path = _dialog.SaveFileDialog(
+            LocalizationManager.T("Settings.Bases.ExportV8iFileDialogTitle"),
+            "ibases.v8i",
+            $"{LocalizationManager.T("Settings.Ibases.FileFilter")}|*.v8i|{LocalizationManager.T("Common.AllFiles")}|*.*");
+        if (string.IsNullOrWhiteSpace(path))
+            return;
+        ExportToIbasesFile(path);
+    }
+ 
+    /// <summary>
+    /// «Импорт из файла *.v8i…» (issue #29): показывает диалог открытия и загружает список
+    /// баз из произвольного файла ibases.v8i. Единая точка входа для настроек (вкладка
+    /// «Базы» → «Список баз») и меню «Утилиты» — оба места используют один и тот же
+    /// диалог, сервис и сообщения о результате.
+    /// </summary>
+    public void ImportFromIbasesFileInteractive()
+    {
+        var path = _dialog.OpenFileDialog(
+            LocalizationManager.T("Settings.Bases.ImportV8iFileDialogTitle"),
+            $"{LocalizationManager.T("Settings.Ibases.FileFilter")}|*.v8i|{LocalizationManager.T("Common.AllFiles")}|*.*");
+        if (string.IsNullOrWhiteSpace(path))
+            return;
+        ImportFromIbasesFile(path);
+    }
 
     /// <summary>Диалог выбора каталога для окна настроек.</summary>
     public string? PickFolder(string title, string? initialDirectory = null)
@@ -132,6 +165,8 @@ public partial class MainViewModel : ViewModelBase
         var remaining = _allInfobases.Where(ib => !removing.Contains(ib)).ToList();
         if (!SaveList(remaining))
         {
+            foreach (var infobase in missing)
+                Workspace1C.Services.Audit.AuditHub.Write(Workspace1C.Services.Audit.AuditActions.InfobaseRemove, infobase.Name, false);
             _dialog.ShowError(LocalizationManager.T("Main.SaveFailedHint"),
                 LocalizationManager.T("Main.RemoveMissingTitle"));
             return;
@@ -139,6 +174,8 @@ public partial class MainViewModel : ViewModelBase
 
         _allInfobases.Clear();
         _allInfobases.AddRange(remaining);
+        foreach (var infobase in missing)
+            Workspace1C.Services.Audit.AuditHub.Write(Workspace1C.Services.Audit.AuditActions.InfobaseRemove, infobase.Name, true);
         // Состав списка изменился: слоты избранного пересчитываются, иначе
         // номер остаётся у удалённой базы, а её слот занят навсегда.
         SyncFavoriteHotkeys();
@@ -442,7 +479,9 @@ public partial class MainViewModel : ViewModelBase
 
         try
         {
-            var snapshot = InfobaseJsonTransfer.BuildSnapshot(exportable, _groups);
+            // Заметки баз (п.8, 1.0.0.90): в снимок входят markdown-карточки и имена
+            // секретов (значения зашифрованы ключом текущей машины и не переносятся).
+            var snapshot = InfobaseJsonTransfer.BuildSnapshot(exportable, _groups, GetOrCreateNotesStore().GetAll());
             var json = InfobaseJsonTransfer.Serialize(snapshot);
             File.WriteAllText(path, json);
 
@@ -528,6 +567,18 @@ public partial class MainViewModel : ViewModelBase
         if (mergedGroups.Count > 0)
             _groups.AddRange(mergedGroups);
 
+        // Заметки баз (п.8, 1.0.0.90): переносятся markdown-карточки (значения секретов
+        // зашифрованы на исходной машине и не переносятся). Локальная заметка с тем же
+        // ключом базы остаётся нетронутой.
+        try
+        {
+            GetOrCreateNotesStore().ImportTransferred(snapshot.Notes);
+        }
+        catch (Exception ex)
+        {
+            _logger.Error("Ошибка импорта заметок баз (JSON)", ex);
+        }
+
         SelectedInfobase = null;
         var saved = SaveSilently();
         saved &= SaveGroupsSilently();
@@ -552,44 +603,14 @@ public partial class MainViewModel : ViewModelBase
                      $"пропущено дубликатов {plan.DuplicatesSkipped}");
     }
 
-    /// <summary>Строки CSV-документа: локализованный заголовок + по строке на видимую базу.</summary>
-    private static List<string[]> BuildCsvRows(IEnumerable<Infobase> bases)
-    {
-        var rows = new List<string[]>
-        {
-            new[]
-            {
-                LocalizationManager.T("ExportCsv.ColName"),
-                LocalizationManager.T("ExportCsv.ColGroup"),
-                LocalizationManager.T("ExportCsv.ColType"),
-                LocalizationManager.T("ExportCsv.ColConnection"),
-                LocalizationManager.T("ExportCsv.ColTags"),
-                LocalizationManager.T("ExportCsv.ColFavorite"),
-                LocalizationManager.T("ExportCsv.ColPinned"),
-                LocalizationManager.T("ExportCsv.ColModified"),
-                LocalizationManager.T("ExportCsv.ColSize")
-            }
-        };
-
-        foreach (var ib in bases)
-        {
-            rows.Add(new[]
-            {
-                ib.Name,
-                ib.Group ?? string.Empty,
-                ib.ConnectionTypeDisplay,
-                ib.ConnectionStringDisplay,
-                string.Join(", ", ib.Tags),
-                ib.FavoriteHotkeyNumber >= 1 && ib.FavoriteHotkeyNumber <= 9
-                    ? ib.FavoriteHotkeyNumber.ToString()
-                    : string.Empty,
-                ib.IsPinned ? LocalizationManager.T("ExportCsv.Yes") : LocalizationManager.T("ExportCsv.No"),
-                FormatCsvModified(ib),
-                FormatCsvSize(ib)
-            });
-        }
-        return rows;
-    }
+    /// <summary>
+    /// Строки CSV-документа: локализованный заголовок + по строке на видимую базу.
+    /// Сборка вынесена в <see cref="Services.InfobaseCsvExportService"/> (v100113) —
+    /// единая для WPF/Avalonia и юнит-тестируемая; добавлены колонки «Версия платформы»
+    /// и «Дата последней копии».
+    /// </summary>
+    private static List<IReadOnlyList<string?>> BuildCsvRows(IEnumerable<Infobase> bases)
+        => new(Services.InfobaseCsvExportService.BuildRows(bases));
 
     /// <summary>Дата изменений файла ИБ в формате ГГГГ-ММ-ДД ЧЧ:ММ (локальное время) или пусто.</summary>
     private static string FormatCsvModified(Infobase ib) =>
@@ -944,6 +965,24 @@ public partial class MainViewModel : ViewModelBase
     private void ApplyTemplateCatalogPaths() =>
         OneCTemplateService.SetUserTemplatePaths(_settings.TemplateCatalogPaths);
 
+    /// <summary>Дополнительные корни кеша 1С (issue #109) — как задал пользователь.</summary>
+    public IReadOnlyList<string> AdditionalCacheRoots => _settings.AdditionalCacheRoots;
+
+    /// <summary>
+    /// Сохраняет дополнительные каталоги кеша 1С (issue #109) и применяет их к
+    /// статическому <see cref="Services.OneCCacheCleaner"/> без перезапуска.
+    /// </summary>
+    public void SetAdditionalCacheRoots(IEnumerable<string?>? paths)
+    {
+        _settings.AdditionalCacheRoots = (paths ?? Enumerable.Empty<string?>())
+            .Where(p => !string.IsNullOrWhiteSpace(p))
+            .Select(p => p!.Trim())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        Services.OneCCacheCleaner.SetAdditionalRoots(_settings.AdditionalCacheRoots);
+        SaveSettingsSilently();
+    }
+
     /// <summary>
     /// Каталоги шаблонов, известные самой платформе: из её настроек и
     /// стандартный tmplts. Кнопка «Из 1С» на вкладке «Базы» заполняет
@@ -1002,7 +1041,7 @@ public partial class MainViewModel : ViewModelBase
             return;
 
         SelectedInfobase = infobase;
-        var dialog = new PlatformVersionPickerWindow(InstalledPlatformVersions(), infobase.PlatformVersion);
+        var dialog = new PlatformVersionPickerWindow(FindInstalledPlatformVersions(), infobase.PlatformVersion);
         if (!dialog.ShowDialogSync(OwnerWindow()))
             return;
 
@@ -1030,7 +1069,15 @@ public partial class MainViewModel : ViewModelBase
         }
     }
 
-    private List<string> InstalledPlatformVersions()
+    /// <summary>
+    /// Список установленных версий платформы 1С (issue #54): публичное свойство для окон
+    /// (в WPF-сборке аналогичное свойство в MainViewModel.cs). Linux: живой запрос к
+    /// сервису поиска <see cref="FindInstalledPlatformVersions"/>, как было до переименования
+    /// метода (все прежние вызовы метода сохранены).
+    /// </summary>
+    public IReadOnlyList<string> InstalledPlatformVersions => FindInstalledPlatformVersions();
+
+    private List<string> FindInstalledPlatformVersions()
     {
         try { return _platformService.FindInstalledVersions(_settings.AdditionalPlatformSearchPaths); }
         catch (Exception ex)
@@ -1057,6 +1104,15 @@ public partial class MainViewModel : ViewModelBase
         if (!dialog.ShowDialogSync(OwnerWindow()) || !dialog.Confirmed)
             return;
 
+        // Единая точка проверки опасных операций (G1/G2): права роли и согласование.
+        var gate = Workspace1C.Services.Governance.DangerousOperationGate.Check(
+            Workspace1C.Services.Governance.DangerousOperationKind.DeleteInfobase, ib.Name, "delete");
+        if (gate.IsBlocked)
+        {
+            _dialog.ShowInfo(gate.Message);
+            return;
+        }
+
         if (dialog.DeletePhysically)
         {
             var error = InfobaseMaintenanceService.TryDeleteFileBasePhysically(ib);
@@ -1069,7 +1125,17 @@ public partial class MainViewModel : ViewModelBase
             }
         }
 
+        // Issue #119: очистка локального кэша базы при удалении из списка (по флагу
+        // диалога, включён по умолчанию). Junction-safe: ссылки не удаляются —
+        // очищается только содержимое цели. Ошибки кэша не блокируют удаление базы.
+        if (dialog.DeleteCache)
+        {
+            var cacheRemoved = OneCCacheCleaner.Clear(ib, OneCCacheKind.All);
+            _logger.Info($"Кэш базы «{ib.Name}» очищен при удалении: каталогов={cacheRemoved}");
+        }
+
         _allInfobases.Remove(ib);
+        Workspace1C.Services.Audit.AuditHub.Write(Workspace1C.Services.Audit.AuditActions.InfobaseRemove, ib.Name, true);
         // Состав списка изменился: слоты избранного пересчитываются, иначе
         // номер остаётся у удалённой базы, а её слот занят навсегда.
         SyncFavoriteHotkeys();
@@ -1131,7 +1197,13 @@ public partial class MainViewModel : ViewModelBase
         // После «ОК» окно настроек могло изменить «Дополнение заголовка программы»
         // (issue #28) — пересобираем заголовок главного окна.
         if (OwnerWindow() is Workspace1C.MainWindow main)
+        {
             main.RefreshWindowTitle();
+            // Правка структуры меню трея (issue #62): настройка TrayMenuEditingEnabled
+            // и файл компоновки могли измениться — меню трея пересобирается сразу
+            // (по отпечатку компоновки RefreshTrayMenu отсеет пустые пересборки).
+            main.RefreshTrayMenuAfterSettings();
+        }
     }
 
     /// <summary>
@@ -1176,6 +1248,13 @@ public partial class MainViewModel : ViewModelBase
     /// <summary>Ограничение параллельных проверок доступности баз.</summary>
     private const int AvailabilityParallelism = 4;
 
+    /// <summary>
+    /// Размер батча результатов проверки доступности для ОДНОГО маршалинга в UI-поток
+    /// (P4, v100112): вместо Dispatcher.UIThread.Post на каждую завершённую базу
+    /// результаты публикуются пачками; хвост батча сбрасывается по завершении проверки.
+    /// </summary>
+    private const int AvailabilityBatchSize = 4;
+
     private bool _availabilityCheckRunning;
 
     private async Task RunAvailabilityCheckAsync(List<Infobase> targets)
@@ -1185,25 +1264,49 @@ public partial class MainViewModel : ViewModelBase
             var results = new List<(Infobase Base, bool Available)>(targets.Count);
             var processed = 0;
 
+            // Батч ещё не опубликованных результатов (P4, v100112): накапливается
+            // воркерами, публикуется одним маршалингом на батч.
+            var pendingBatch = new List<(Infobase Base, bool Available)>();
+            var batchLock = new object();
+
+            void FlushBatch(bool force)
+            {
+                List<(Infobase Base, bool Available)> toApply;
+                lock (batchLock)
+                {
+                    if (pendingBatch.Count == 0)
+                        return;
+                    if (!force && pendingBatch.Count < AvailabilityBatchSize)
+                        return;
+                    toApply = new List<(Infobase Base, bool Available)>(pendingBatch);
+                    pendingBatch.Clear();
+                }
+
+                var done = Volatile.Read(ref processed);
+                Dispatcher.UIThread.Post(() =>
+                {
+                    foreach (var (ib, available) in toApply)
+                        ib.SetCheckedAvailability(available);
+                    StatusBarInfo = string.Format(
+                        LocalizationManager.T("Main.AvailabilityProgress"), done, targets.Count);
+                });
+            }
+
             await Task.Run(() => Parallel.ForEach(targets,
                 new ParallelOptions { MaxDegreeOfParallelism = AvailabilityParallelism },
                 ib =>
                 {
                     var available = IsBaseAvailable(ib);
-                    var done = Interlocked.Increment(ref processed);
+                    Interlocked.Increment(ref processed);
                     lock (results)
                         results.Add((ib, available));
+                    lock (batchLock)
+                        pendingBatch.Add((ib, available));
+                    FlushBatch(force: false);
+                })).ConfigureAwait(false);
 
-                    // Каждая завершённая база сразу публикуется в UI-потоке: иконка
-                    // строки меняется с серой на фактический статус (по PropertyChanged),
-                    // в строке состояния обновляется прогресс «i из N».
-                    Dispatcher.UIThread.Post(() =>
-                    {
-                        ib.SetCheckedAvailability(available);
-                        StatusBarInfo = string.Format(
-                            LocalizationManager.T("Main.AvailabilityProgress"), done, targets.Count);
-                    });
-                }));
+            // Хвост батча: результаты, не дотянувшие до полного батча.
+            FlushBatch(force: true);
 
             Dispatcher.UIThread.Post(() =>
             {
@@ -1399,7 +1502,13 @@ public partial class MainViewModel : ViewModelBase
         // Список отдаётся копией и окно открывается модально: иначе пока оно
         // открыто, список баз можно очистить из главного окна, и очистка
         // остатков посчитает остатками уже весь кеш.
-        var dialog = new CacheCleanWindow(Infobases.ToList(), kind, defaultInfobase ?? SelectedInfobase);
+        // Issue #105 (запрос 7OH): «Очистить кэш» для выбранной группы — базы группы
+        // предвыбраны в окне (меньше кликов и список не «на глаз»).
+        var preselectedGroupBases = defaultInfobase is null && SelectedInfobase is null &&
+            SelectedGroupNode?.Group is not null
+                ? GetGroupInfobases(SelectedGroupNode)
+                : null;
+        var dialog = new CacheCleanWindow(Infobases.ToList(), kind, defaultInfobase ?? SelectedInfobase, preselectedGroupBases);
         if (!dialog.ShowSync(OwnerWindow()))
             return;
 
@@ -1476,6 +1585,73 @@ public partial class MainViewModel : ViewModelBase
         };
     }
 
+    /// <summary>
+    /// Открывает все найденные каталоги кеша базы в файловом менеджере (issue #110):
+    /// каталогов может быть несколько (программный и пользовательский корни,
+    /// дополнительные корни из настроек, легаси 1Cv82). Ничего не найдено —
+    /// информационное сообщение.
+    /// </summary>
+    /// <param name="kind">Тип кеша (программный/пользовательский).</param>
+    /// <param name="target">База из строки меню (если указана), иначе выделенная.</param>
+    private void OpenCacheFolder(OneCCacheKind kind, Infobase? target = null)
+    {
+        var ib = target ?? SelectedInfobase;
+        if (ib is null)
+            return;
+
+        try
+        {
+            var dirs = OneCCacheCleaner.GetCacheDirectories(ib, kind);
+            if (dirs.Count == 0)
+            {
+                _dialog.ShowInfo(
+                    string.Format(LocalizationManager.T("Main.CacheFolderNotFound"), ib.Name),
+                    LocalizationManager.T("Main.OpenCatalogTitle"));
+                return;
+            }
+
+            var opened = 0;
+            foreach (var dir in dirs)
+            {
+                if (CacheFolderOpener.TryOpenDirectory(dir))
+                    opened++;
+            }
+
+            _logger.Info($"Открытие папок кеша «{ib.Name}» (kind={kind}): найдено={dirs.Count}, открыто={opened}");
+        }
+        catch (Exception ex)
+        {
+            _dialog.ShowError(
+                string.Format(LocalizationManager.T("Main.ErrCacheClear"), ex.Message),
+                LocalizationManager.T("Main.CacheErrorTitle"));
+        }
+    }
+
+    /// <summary>Копирует ИД базы в буфер обмена (issue #110, строка состояния).</summary>
+    private void CopyInfobaseId()
+    {
+        if (SelectedInfobase is not Infobase ib || string.IsNullOrWhiteSpace(ib.Id))
+            return;
+
+        try
+        {
+            var lifetime = Avalonia.Application.Current?.ApplicationLifetime
+                as Avalonia.Controls.ApplicationLifetimes.IClassicDesktopStyleApplicationLifetime;
+            var clipboard = lifetime?.MainWindow?.Clipboard;
+            if (clipboard is null)
+            {
+                _logger.Warn("Буфер обмена недоступен (нет активного окна).");
+                return;
+            }
+            _ = clipboard.SetTextAsync(ib.Id);
+            _logger.Info($"ИД базы «{ib.Name}» скопирован в буфер обмена ({ib.Id})");
+        }
+        catch (Exception ex)
+        {
+            _logger.Warn($"Не удалось скопировать ИД базы: {ex.Message}");
+        }
+    }
+
     private void RaiseCommandCanExecuteChanged()
     {
         (LaunchEnterpriseCommand as RelayCommand)?.RaiseCanExecuteChanged();
@@ -1491,6 +1667,9 @@ public partial class MainViewModel : ViewModelBase
         (ClearProgramCacheCommand as RelayCommand)?.RaiseCanExecuteChanged();
         (ClearUserCacheCommand as RelayCommand)?.RaiseCanExecuteChanged();
         (ClearCacheBothCommand as RelayCommand)?.RaiseCanExecuteChanged();
+        (OpenProgramCacheFolderCommand as RelayCommand)?.RaiseCanExecuteChanged();
+        (OpenUserCacheFolderCommand as RelayCommand)?.RaiseCanExecuteChanged();
+        (CopyInfobaseIdCommand as RelayCommand)?.RaiseCanExecuteChanged();
         (RepositoryBatchUpdateCommand as RelayCommand)?.RaiseCanExecuteChanged();
         (RepositoryBrowserCommand as RelayCommand)?.RaiseCanExecuteChanged();
     }
@@ -1526,6 +1705,304 @@ public partial class MainViewModel : ViewModelBase
 
         var window = new Workspace1C.RepositoryBatchUpdateWindow(withRepo);
         window.ShowDialogSync(OwnerWindow());
+    }
+
+    // ======================= Массовые операции по списку баз (issue #91) =======================
+
+    private System.Windows.Input.ICommand? _batchDumpDtCommand;
+
+    /// <summary>
+    /// Команда «Массовая выгрузка в .dt…» (issue #91): окно-чеклист баз и
+    /// последовательная выгрузка каждой выбранной базы в файл .dt через ibcmd.
+    /// </summary>
+    public System.Windows.Input.ICommand BatchDumpDtCommand =>
+        _batchDumpDtCommand ??= new RelayCommand(_ => ExecuteBatchOperations(BatchOperationKind.DumpDt),
+            _ => _allInfobases.Any());
+
+    private System.Windows.Input.ICommand? _batchLoadCfCommand;
+
+    /// <summary>
+    /// Команда «Загрузить конфигурацию из .cf по списку баз…» (issue #91): окно-чеклист
+    /// баз и последовательная загрузка .cf в каждую выбранную базу через ibcmd.
+    /// </summary>
+    public System.Windows.Input.ICommand BatchLoadCfCommand =>
+        _batchLoadCfCommand ??= new RelayCommand(_ => ExecuteBatchOperations(BatchOperationKind.LoadConfig),
+            _ => _allInfobases.Any());
+
+    private void ExecuteBatchOperations(BatchOperationKind kind)
+        => ExecuteBatchDumpCore(_allInfobases.ToList(), kind);
+
+    /// <summary>
+    /// Массовая выгрузка выделенных баз/группы в DT/CF с шаблоном имени файла (issue #92;
+    /// группа — issue #85, v1.0.1.32): пункт «Выгрузить в DT\CF…» блока «Для выделенных
+    /// (N)…»/«Для группы (N)…». Вид операции, каталог и шаблон читаются из настроек
+    /// и сохраняются обратно после окна.
+    /// </summary>
+    public void ExecuteBatchDumpForSelected()
+        => ExecuteBatchDumpCore(BatchOperationTargetsIncludingGroup.ToList(), kind: null);
+
+    /// <summary>
+    /// Массовая загрузка конфигурации из .cf по списку ВЫДЕЛЕННЫХ баз/группы (issue #92,
+    /// v1.0.1.24; группа — issue #85): пункт «Загрузить из CF…». Вид операции фиксирован
+    /// (LoadConfig), чтобы сохранённый вид выгрузки не подставлялся.
+    /// </summary>
+    public void ExecuteBatchLoadCfForSelected()
+        => ExecuteBatchDumpCore(BatchOperationTargetsIncludingGroup.ToList(), kind: BatchOperationKind.LoadConfig);
+
+    /// <summary>
+    /// Пакетная Блокировка сеансов выделенных баз/группы (issue #85, v1.0.1.32):
+    /// пункт «Блокировать сеансы…» блока «Для выделенных (N)…»/«Для группы (N)…».
+    /// </summary>
+    public void ExecuteBatchLockSessionsForSelected()
+        => ExecuteBatchDumpCore(BatchOperationTargetsIncludingGroup.ToList(), kind: BatchOperationKind.LockSessions);
+
+    /// <summary>
+    /// Пакетная Разблокировка сеансов выделенных баз/группы (issue #85, v1.0.1.32):
+    /// пункт «Разблокировать сеансы…» блока «Для выделенных (N)…»/«Для группы (N)…».
+    /// </summary>
+    public void ExecuteBatchUnlockSessionsForSelected()
+        => ExecuteBatchDumpCore(BatchOperationTargetsIncludingGroup.ToList(), kind: BatchOperationKind.UnlockSessions);
+
+    // ================== Групповой запуск Предприятие/Конфигуратор (issue #85, v1.0.1.43) ==================
+
+    /// <summary>
+    /// Пауза между последовательными запусками (мс): платформа должна успеть
+    /// стартовать на «старых» машинах; ошибки одной базы не прерывают остальные.
+    /// </summary>
+    private const int BatchLaunchDelayMs = 300;
+
+    /// <summary>Подмена запуска для юнит-тестов (без реальной 1С): база и режим →
+    /// результат запуска. null — реальный <see cref="OneCLauncher.Launch"/>.</summary>
+    internal Func<Infobase, OneCLaunchMode, bool>? BatchLaunchOverride { get; set; }
+
+    /// <summary>
+    /// Групповой запуск «Предприятие» для выделенных баз/группы (issue #85, v1.0.1.43):
+    /// пункт «Запустить Предприятие» блока «Для выделенных (N)…»/«Для группы (N)…».
+    /// </summary>
+    public void ExecuteBatchLaunchEnterpriseForSelected()
+        => ExecuteBatchLaunchCore(BatchOperationTargetsIncludingGroup.ToList(), OneCLaunchMode.Enterprise);
+
+    /// <summary>
+    /// Групповой запуск «Конфигуратор» для выделенных баз/группы (issue #85, v1.0.1.43):
+    /// пункт «Запустить Конфигуратор» блока «Для выделенных (N)…»/«Для группы (N)…».
+    /// </summary>
+    public void ExecuteBatchLaunchConfiguratorForSelected()
+        => ExecuteBatchLaunchCore(BatchOperationTargetsIncludingGroup.ToList(), OneCLaunchMode.Configurator);
+
+    /// <summary>
+    /// Общий алгоритм группового запуска (issue #85, v1.0.1.43): подтверждение →
+    /// последовательный запуск каждой цели (<see cref="OneCLauncher.Launch"/> — клиент,
+    /// разрядность и режим форм резолвятся индивидуально по настройкам базы) → сводка
+    /// в строке состояния; при сбоях — диалог с перечнем баз. Ошибка одной базы не
+    /// прерывает остальные; запуск НЕ ждёт закрытия процессов (интерактивный запуск,
+    /// а не пакетная операция).
+    /// </summary>
+    private void ExecuteBatchLaunchCore(IReadOnlyList<Infobase> bases, OneCLaunchMode mode)
+    {
+        if (bases.Count == 0)
+        {
+            _dialog.ShowInfo(LocalizationManager.T("BatchOps.NoBases"),
+                LocalizationManager.T("BatchLaunch.Title"));
+            return;
+        }
+
+        // Безопасность: подтверждение перед запуском по нескольким базам.
+        var confirmKey = mode == OneCLaunchMode.Enterprise
+            ? "BatchLaunch.ConfirmEnterprise"
+            : "BatchLaunch.ConfirmConfigurator";
+        if (!_dialog.Confirm(
+                string.Format(LocalizationManager.T(confirmKey), bases.Count),
+                LocalizationManager.T("BatchLaunch.Title")))
+            return;
+
+        var launch = BatchLaunchOverride ?? ((ib, m) => OneCLauncher.Launch(ib, m));
+        var failures = new List<string>();
+        var ok = 0;
+        for (var i = 0; i < bases.Count; i++)
+        {
+            if (i > 0 && BatchLaunchDelayMs > 0)
+                System.Threading.Thread.Sleep(BatchLaunchDelayMs);
+            var ib = bases[i];
+            if (launch(ib, mode))
+                ok++;
+            else
+                failures.Add(ib.Name);
+        }
+
+        ShowTemporaryStatusMessage(string.Format(
+            LocalizationManager.T("BatchLaunch.SummaryFormat"), ok, bases.Count));
+        if (failures.Count > 0)
+            _dialog.ShowInfo(string.Format(
+                LocalizationManager.T("BatchLaunch.PartialErrorsFormat"),
+                ok, bases.Count, string.Join(", ", failures)),
+                LocalizationManager.T("BatchLaunch.Title"));
+    }
+
+    // ================== Массовая загрузка cf через Конфигуратор (issue #106) ==================
+
+    private System.Windows.Input.ICommand? _massLoadCfCommand;
+
+    /// <summary>
+    /// Команда «Массовая загрузка cf через Конфигуратор…» (issue #106, автор aepkugesi):
+    /// окно-чеклист баз (группа/мультивыделение — как в пакетных операциях), файл .cf
+    /// и опции перед загрузкой (выгрузка .dt, завершение сеансов, блокировка начала
+    /// сеансов, блокировка регламентных заданий). Загрузка — Конфигуратор
+    /// (/LoadCfg + /UpdateDBCfg) через <see cref="MassLoadCfService"/>.
+    /// </summary>
+    public System.Windows.Input.ICommand MassLoadCfCommand =>
+        _massLoadCfCommand ??= new RelayCommand(_ => ExecuteMassLoadCfForSelected(), _ => _allInfobases.Any());
+
+    /// <summary>
+    /// Массовая загрузка cf для выделенных баз/группы (issue #106): пункт блока
+    /// «Для выделенных (N)…»/«Для группы (N)…».
+    /// </summary>
+    public void ExecuteMassLoadCfForSelected()
+        => ExecuteMassLoadCfCore(BatchOperationTargetsIncludingGroup.ToList());
+
+    /// <summary>
+    /// Точка открытия окна «Массовая загрузка cf через Конфигуратор» (issue #106):
+    /// подтверждение, подстановка сохранённых значений и сохранение их после окна
+    /// (как в массовых операциях, issue #92).
+    /// </summary>
+    private void ExecuteMassLoadCfCore(IReadOnlyList<Infobase> bases)
+    {
+        // Функция редакции ПРО (docs/pro/PRO-EDITION.md): без лицензии — окно «Лицензия».
+        if (!Workspace1C.Services.Licensing.ProGate.Ensure(Workspace1C.Services.Licensing.ProFeature.MassLoadCf))
+            return;
+        if (bases.Count == 0)
+        {
+            _dialog.ShowInfo(LocalizationManager.T("BatchOps.NoBases"),
+                LocalizationManager.T("MassLoadCf.Title"));
+            return;
+        }
+
+        // Безопасность: подтверждение перед массовой операцией по нескольким базам.
+        if (!_dialog.Confirm(
+                string.Format(LocalizationManager.T("MassLoadCf.ConfirmFormat"), bases.Count),
+                LocalizationManager.T("MassLoadCf.Title")))
+            return;
+
+        var window = new Workspace1C.MassLoadCfWindow(bases,
+            _settings.BatchLoadCfPath,
+            // Каталог и шаблон .dt-выгрузки — общие с массовой выгрузкой (issue #106:
+            // «выгрузку базы в файл *.dt как в массовой выгрузке в dt»).
+            _settings.BatchDumpDirectory,
+            BatchOperationsService.NormalizeSavedTemplate(_settings.BatchDumpTemplate),
+            _settings.ExportTimestampFormat);
+        // Восстановление состояния чекбоксов; код разрешения не сохраняется
+        // (секретоподобное значение — только в памяти сессии).
+        window.ViewModel.Source = MassLoadCfPlanner.ParseSource(_settings.BatchLoadCfSource);
+        window.ViewModel.LaunchEnterpriseMonopol = _settings.BatchLoadCfMonopol;
+        window.ViewModel.DumpDtBefore = _settings.BatchLoadCfDumpDt;
+        window.ViewModel.TerminateSessions = _settings.BatchOpsTerminateSessions;
+        window.ViewModel.DenyNewSessions = _settings.BatchOpsDenyNewSessions;
+        window.ViewModel.DenyScheduledJobs = _settings.BatchOpsDenyScheduledJobs;
+        window.ShowDialogSync(OwnerWindow());
+
+        // Сохраняем настройки (файл .cf, каталог/шаблон .dt, опции).
+        var vm = window.ViewModel;
+        _settings.BatchLoadCfPath = vm.CfFilePath?.Trim() ?? string.Empty;
+        _settings.BatchLoadCfSource = MassLoadCfPlanner.SourceToString(vm.Source);
+        _settings.BatchLoadCfMonopol = vm.LaunchEnterpriseMonopol;
+        _settings.BatchLoadCfDumpDt = vm.DumpDtBefore;
+        _settings.BatchDumpTemplate = string.IsNullOrWhiteSpace(vm.DumpTemplate)
+            ? BatchOperationsService.DefaultDumpTemplate : vm.DumpTemplate.Trim();
+        if (vm.DumpDtBefore)
+            _settings.BatchDumpDirectory = vm.DumpDirectory?.Trim() ?? string.Empty;
+        _settings.BatchOpsTerminateSessions = vm.TerminateSessions;
+        _settings.BatchOpsDenyNewSessions = vm.DenyNewSessions;
+        _settings.BatchOpsDenyScheduledJobs = vm.DenyScheduledJobs;
+        SaveSettingsSilently();
+    }
+
+    /// <summary>
+    /// Общая точка открытия окна массовых операций: подтверждение, подстановка
+    /// сохранённых каталога/шаблона/вида выгрузки (issue #92) и сохранение их
+    /// после закрытия окна.
+    /// </summary>
+    private void ExecuteBatchDumpCore(IReadOnlyList<Infobase> bases, BatchOperationKind? kind)
+    {
+        // Функция редакции ПРО (docs/pro/PRO-EDITION.md): пакетная ЗАГРУЗКА конфигурации
+        // из .cf (kind == LoadConfig) — как одиночная «Массовая загрузка cf через
+        // Конфигуратор» (issue #106), требует лицензию ProFeature.MassLoadCf. Гейт здесь
+        // покрывает оба вызывающих пути: команду «Загрузить конфигурацию из .cf по списку
+        // баз» (BatchLoadCfCommand) и пункт «Загрузить из CF…» блока «Для выделенных»
+        // (ExecuteBatchLoadCfForSelected). Пакетная выгрузка (DumpDt/DumpCf) и
+        // блокировка/разблокировка сеансов НЕ гейтятся.
+        if (kind == BatchOperationKind.LoadConfig
+            && !Workspace1C.Services.Licensing.ProGate.Ensure(Workspace1C.Services.Licensing.ProFeature.MassLoadCf))
+            return;
+        if (bases.Count == 0)
+        {
+            _dialog.ShowInfo(LocalizationManager.T("BatchOps.NoBases"),
+                LocalizationManager.T("BatchOps.Title"));
+            return;
+        }
+
+        var effectiveKind = kind ?? BatchOperationsService.ParseDumpKind(_settings.BatchDumpKind);
+        // Движок выгрузки (issue #92, v1.0.1.28): ibcmd по умолчанию или Конфигуратор.
+        var effectiveEngine = BatchOperationsService.ParseDumpEngine(_settings.BatchDumpEngine);
+
+        // Безопасность: подтверждение перед массовой операцией по нескольким базам.
+        if (!_dialog.Confirm(
+                string.Format(LocalizationManager.T("BatchOps.ConfirmFormat"),
+                    effectiveKind switch
+                    {
+                        BatchOperationKind.DumpDt => LocalizationManager.T("BatchOps.KindDumpDt"),
+                        BatchOperationKind.DumpCf => LocalizationManager.T("BatchOps.KindDumpCf"),
+                        BatchOperationKind.LockSessions => LocalizationManager.T("BatchOps.KindLockSessions"),
+                        BatchOperationKind.UnlockSessions => LocalizationManager.T("BatchOps.KindUnlockSessions"),
+                        _ => LocalizationManager.T("BatchOps.KindLoadCf")
+                    }),
+                LocalizationManager.T("BatchOps.Title")))
+            return;
+
+        var window = new Workspace1C.BatchOperationsWindow(bases, effectiveKind,
+            _settings.BatchDumpDirectory,
+            // Миграция старого сохранённого шаблона (issue #92, v100115):
+            // прежний дефолт {Имя}_{Дата} заменяется на шаблон с форматом даты.
+            BatchOperationsService.NormalizeSavedTemplate(_settings.BatchDumpTemplate),
+            // Формат метки времени токена {Дата} — общая настройка выгрузок (issue #92).
+            _settings.ExportTimestampFormat,
+            // Автоподстановка данных СУБД из кластера (rac) для серверных баз без
+            // профиля (issue #92, v100114); null при недоступном rac — старое поведение.
+            BuildDbmsProfileResolver());
+        // Опции «Перед операцией» (issue #92, v1.0.1.21): состояние чекбоксов
+        // восстанавливается из настроек; код разрешения не сохраняется.
+        window.ViewModel.PrepareTerminateSessions = _settings.BatchOpsTerminateSessions;
+        window.ViewModel.PrepareDenyNewSessions = _settings.BatchOpsDenyNewSessions;
+        window.ViewModel.PrepareDenyScheduledJobs = _settings.BatchOpsDenyScheduledJobs;
+        window.ViewModel.DumpEngine = effectiveEngine;
+        window.ShowDialogSync(OwnerWindow());
+
+        // Сохраняем настройки массовой выгрузки (шаблон, каталог, вид DT/CF, опции подготовки).
+        var vm = window.ViewModel;
+        _settings.BatchDumpTemplate = string.IsNullOrWhiteSpace(vm.Template)
+            ? BatchOperationsService.DefaultDumpTemplate : vm.Template.Trim();
+        if (vm.IsDumpKind)
+        {
+            _settings.BatchDumpDirectory = vm.PathText?.Trim() ?? string.Empty;
+            _settings.BatchDumpKind = BatchOperationsService.DumpKindToString(vm.Kind);
+            _settings.BatchDumpEngine = BatchOperationsService.DumpEngineToString(vm.DumpEngine);
+        }
+        _settings.BatchOpsTerminateSessions = vm.PrepareTerminateSessions;
+        _settings.BatchOpsDenyNewSessions = vm.PrepareDenyNewSessions;
+        _settings.BatchOpsDenyScheduledJobs = vm.PrepareDenyScheduledJobs;
+        SaveSettingsSilently();
+    }
+
+    /// <summary>
+    /// Резолвер данных СУБД из кластера (rac) для массовых операций (issue #92, v100114):
+    /// сообщения — в журнал приложения; при недоступности rac-клиента — null
+    /// (автоподстановка выключена, старое поведение).
+    /// </summary>
+    private Func<Infobase, CancellationToken, Task<DbmsBackupProfile?>>? BuildDbmsProfileResolver()
+    {
+        var resolver = ClusterInfobaseCredentialsResolver.CreateDefault(
+            message => _logger.Warn($"Автоподстановка данных СУБД (rac): {message}"));
+        if (resolver is null)
+            return null;
+        return (infobase, ct) => resolver.ResolveAsync(infobase, ct);
     }
 
     // ======================= Обозреватель хранилища конфигурации (0.3.9.128) =======================
@@ -1644,10 +2121,12 @@ public partial class MainViewModel : ViewModelBase
             return;
         }
 
-        // Кнопка «Импорт» под списком баз (issue #27) открывает «Импорт из кластера 1С»
-        // с сервером, текущим на момент нажатия, и автоподключением.
+        // Кнопки «Импорт»/«Миграция» под списком баз (issue #27, #41) открывают
+        // «Импорт из кластера 1С» / «Миграцию между кластерами 1С» с сервером, текущим
+        // на момент нажатия.
         var window = new Workspace1C.ServerMonitorWindow(
-            (server, clusterId) => ExecuteImportClusterInfobases(server, clusterId, autoConnect: true));
+            (server, clusterId) => ExecuteImportClusterInfobases(server, clusterId, autoConnect: true),
+            (server, clusterId) => ExecuteMigrateClusterInfobases(server, clusterId));
         window.Closed += (_, _) =>
         {
             if (ReferenceEquals(_serverMonitorWindow, window))
@@ -1804,6 +2283,48 @@ public partial class MainViewModel : ViewModelBase
         ApplyClusterImportResult(window.SelectedBases);
     }
 
+    // ======================= Миграция между кластерами 1С (issue #41) =======================
+
+    private System.Windows.Input.ICommand? _migrateClusterInfobasesCommand;
+
+    /// <summary>
+    /// Команда «Миграция между кластерами 1С…»: перенос информационных баз между
+    /// кластерами серверов 1С (issue #41, переработка по комментарию 7OH) — отдельное
+    /// окно с двухпанельной раскладкой «Источник»/«Приёмник», статусами источника и
+    /// приёмника, опциями «Создавать группу по имени кластера» и «Не удалять в старом
+    /// кластере». Активна всегда — кластер не привязан к конкретной базе списка.
+    /// </summary>
+    public System.Windows.Input.ICommand MigrateClusterInfobasesCommand =>
+        _migrateClusterInfobasesCommand ??= new RelayCommand(_ => ExecuteMigrateClusterInfobases());
+
+    /// <summary>
+    /// Открывает окно «Миграция между кластерами 1С». Команда меню вызывает без параметров;
+    /// из окна «Серверы 1С» передаётся <paramref name="initialSourceServer"/> и выбранный
+    /// кластер <paramref name="initialSourceClusterId"/> (issue #41) — окно подставляет
+    /// сервер-источник и сразу подключается. Логика применения результата — в общем
+    /// <see cref="ApplyClusterMigrationResult"/> (единая для WPF и Avalonia).
+    /// </summary>
+    private void ExecuteMigrateClusterInfobases(
+        ManagementServer? initialSourceServer = null, Guid? initialSourceClusterId = null)
+    {
+        // Функция редакции ПРО (docs/pro/PRO-EDITION.md): без лицензии — окно «Лицензия».
+        if (!Workspace1C.Services.Licensing.ProGate.Ensure(Workspace1C.Services.Licensing.ProFeature.ClusterMigration))
+            return;
+        var window = new Workspace1C.ClusterMigrationWindow(
+            AppServices.GetRequiredService<IRacClient>(),
+            _allInfobases.ToList(),
+            AppServices.GetRequiredService<IServerListStore>().Load(),
+            initialSourceServer,
+            initialSourceClusterId);
+        // Окно НЕ закрывается автоматически по завершении миграции (issue #41, комментарий
+        // 7OH от 2026-10-26 «закрывать окно не надо») — чтобы увидеть ошибки и при
+        // необходимости повторить перенос на другой сервер. Результат применяется после
+        // ручного закрытия окна (кнопка «Отмена»/крестик); без переноса Result == null —
+        // ApplyClusterMigrationResult выходит рано.
+        window.ShowDialogSync(OwnerWindow());
+        ApplyClusterMigrationResult(window.Result);
+    }
+
     /// <summary>
     /// Применяет результат импорта (общий для WPF и Avalonia, issue #27): добавляет
     /// новые базы в список, недостающие группы по именам импортируемых баз (имя
@@ -1856,6 +2377,76 @@ public partial class MainViewModel : ViewModelBase
                      $"пропущено дубликатов {selected.Count - added.Count}");
     }
 
+    /// <summary>
+    /// Применяет результат миграции баз между кластерами (issue #41): добавляет перенесённые
+    /// базы в список приложения (в новой группе — имя кластера приёмника, как в импорте),
+    /// а при подтверждении пользователем «Хотите заменить строку подключения?» заменяет
+    /// сервер/порт в базах списка, имена которых совпадают с перенесёнными (по Ref, без
+    /// учёта регистра; только клиент-серверные базы). Сохраняет список и показывает сводку
+    /// в статус-строке.
+    /// </summary>
+    private void ApplyClusterMigrationResult(ClusterMigrationResult? result)
+    {
+        if (result is null || result.MigratedBaseNames.Count == 0)
+            return;
+
+        var changed = false;
+
+        // 1) Перенесённые базы добавляются в новую группу (имя кластера — приёмник).
+        var added = (result.AddedInfobases ?? Array.Empty<Infobase>())
+            .Where(b => !RacInfobaseMapper.IsDuplicate(_allInfobases, b))
+            .ToList();
+        if (added.Count > 0)
+        {
+            _allInfobases.AddRange(added);
+            SyncFavoriteHotkeys();
+
+            var existingGroupNames = new HashSet<string>(
+                _groups.Select(g => (g.Name ?? "").Trim()), StringComparer.OrdinalIgnoreCase);
+            var groupsToAdd = added
+                .Select(b => (b.Group ?? "").Trim())
+                .Where(n => n.Length > 0)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .Where(existingGroupNames.Add)
+                .Select(name => new Group { Name = name })
+                .ToList();
+            if (groupsToAdd.Count > 0)
+                _groups.AddRange(groupsToAdd);
+            changed = true;
+        }
+
+        // 2) При подтверждении — замена сервера/порта в существующих базах с теми же именами.
+        var replaced = 0;
+        if (result.ReplaceConnectionStrings)
+        {
+            replaced = ClusterMigrationService.ReplaceServerAndPort(
+                _allInfobases, result.MigratedBaseNames, result.NewServer, result.NewPort);
+            changed |= replaced > 0;
+        }
+
+        if (!changed)
+            return;
+
+        SelectedInfobase = null;
+        var saved = SaveSilently();
+        saved &= SaveGroupsSilently();
+        RebuildTree();
+
+        if (!saved)
+        {
+            _dialog.ShowError(
+                string.Format(LocalizationManager.T("Main.ErrLoadFailed"),
+                    LocalizationManager.T("Main.SaveFailedHint")),
+                LocalizationManager.T("Main.LoadErrorTitle"));
+            return;
+        }
+
+        if (replaced > 0)
+            StatusBarInfo = string.Format(LocalizationManager.T("ClusterMigration.ReplacedCountFormat"), replaced);
+        _logger.Info($"Миграция баз между кластерами: добавлено {added.Count} баз, " +
+                     $"заменено строк подключения у {replaced} (новый сервер: {result.NewServer}:{result.NewPort}, issue #41)");
+    }
+
     // ======================= Статистика использования баз (0.3.9.95) =======================
 
     private System.Windows.Input.ICommand? _usageStatisticsCommand;
@@ -1895,7 +2486,7 @@ public partial class MainViewModel : ViewModelBase
         var window = new Workspace1C.ConfigDiffSetupWindow(
             _allInfobases.ToList(),
             SelectedInfobase,
-            InstalledPlatformVersions(),
+            FindInstalledPlatformVersions(),
             _settings.LastFileCreatePlatformVersion ?? string.Empty);
         window.ShowDialogSync(OwnerWindow());
     }

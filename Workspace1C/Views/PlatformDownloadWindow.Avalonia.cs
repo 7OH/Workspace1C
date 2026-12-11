@@ -1,4 +1,4 @@
-#if LINUX
+﻿#if LINUX
 using System;
 using System.Diagnostics;
 using System.IO;
@@ -49,8 +49,9 @@ namespace Workspace1C
         public PlatformDownloadWindow()
         {
             Title = T("PlatformDownload.WindowTitle");
+            // Issue #119 (T3): целевой стартовый размер из таблицы 1.4 (паритет с WPF).
             Width = 980;
-            Height = 700;
+            Height = 680;
             MinWidth = 760;
             MinHeight = 560;
             FontSize = 13;
@@ -86,6 +87,20 @@ namespace Workspace1C
             // платформы (AppSettings.PlatformIncludeTestVersions, по умолчанию выключена).
             _viewModel.IncludeTestVersions = _settings.PlatformIncludeTestVersions;
 
+            // Issue #167 (1.0.1.128): восстанавливаем последний выбор — галочки фильтров,
+            // разрядность, раздел и тип дистрибутива. Значения галочек/разрядности/типа
+            // применяются сразу, а раздел — после загрузки каталога и определения разделов
+            // (паритет с WPF, см. PlatformDownloadViewModel.RestoreSelection/RefreshSections).
+            _viewModel.RestoreSelection(
+                _settings.PlatformDownloadFilterByArchitecture,
+                _settings.PlatformDownloadFilterBySection,
+                _settings.PlatformDownloadSelectedSection,
+                Enum.TryParse<Services.PlatformDownloadType>(
+                    _settings.PlatformDownloadType, ignoreCase: true, out var savedType)
+                    ? savedType
+                    : Services.PlatformDownloadType.Auto,
+                _settings.PlatformDownloadIs64Bit ?? Environment.Is64BitOperatingSystem);
+
             Content = BuildRoot();
             _viewModel.PropertyChanged += OnViewModelPropertyChanged;
 
@@ -99,8 +114,17 @@ namespace Workspace1C
 
         private async void OnOpened(object? sender, EventArgs e)
         {
-            if (_viewModel.VersionTree.Count == 0)
-                await _viewModel.LoadCatalogAsync();
+            // v100120: async void — исключение не должно уходить в глобальный обработчик
+            // без контекста операции (аудит async void, шаблон RelayCommand.Execute).
+            try
+            {
+                if (_viewModel.VersionTree.Count == 0)
+                    await _viewModel.LoadCatalogAsync();
+            }
+            catch (Exception ex)
+            {
+                try { AppServices.TryGetService<Services.IAppLogger>()?.Error("Ошибка первичной загрузки каталога версий платформ", ex); } catch { /* лог не роняет обработчик */ }
+            }
         }
 
         private void OnViewModelPropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
@@ -116,6 +140,34 @@ namespace Workspace1C
                 catch
                 {
                     // Несохранение флажка не критично.
+                }
+
+                return;
+            }
+
+            // Issue #167 (1.0.1.127/1.0.1.128): последний выбор фильтров, разрядности,
+            // раздела и типа дистрибутива запоминается между сессиями (паритет с WPF).
+            if (e.PropertyName is nameof(PlatformDownloadViewModel.FilterByArchitecture)
+                or nameof(PlatformDownloadViewModel.FilterBySection)
+                or nameof(PlatformDownloadViewModel.SelectedSection)
+                or nameof(PlatformDownloadViewModel.DownloadType)
+                or nameof(PlatformDownloadViewModel.Is64Bit))
+            {
+                try
+                {
+                    _settings.PlatformDownloadFilterByArchitecture = _viewModel.FilterByArchitecture;
+                    _settings.PlatformDownloadFilterBySection = _viewModel.FilterBySection;
+                    // Раздел не теряем в настройках, пока каталог не загружен / на странице
+                    // нет разделов (issue #167, 1.0.1.128): пишем только при наличии разделов.
+                    if (_viewModel.HasSections)
+                        _settings.PlatformDownloadSelectedSection = _viewModel.SelectedSection ?? string.Empty;
+                    _settings.PlatformDownloadType = _viewModel.DownloadType.ToString();
+                    _settings.PlatformDownloadIs64Bit = _viewModel.Is64Bit;
+                    _repository.SaveSettings(_settings);
+                }
+                catch
+                {
+                    // Несохранение выбора не критично.
                 }
 
                 return;
@@ -205,7 +257,7 @@ namespace Workspace1C
             var listBorder = new Border
             {
                 BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(6)
+                CornerRadius = new CornerRadius(8)
             };
             ThemeBrushes.Bind(listBorder, Border.BackgroundProperty, "CardBackgroundColorBrush");
             ThemeBrushes.Bind(listBorder, Border.BorderBrushProperty, "BorderColorBrush");
@@ -289,21 +341,114 @@ namespace Workspace1C
                 });
             rightPanel.Children.Add(includeTest);
 
-            // Разрядность.
-            var archPanel = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-            archPanel.Children.Add(MakeLabel(T("PlatformDownload.Architecture")));
-            var archBox = new ComboBox { Width = 160, Height = 30 };
+            // Issue #167 (1.0.1.124): фильтры разрядности и раздела — в ОДНОЙ строке.
+            // Галочка разрядности — слева от надписи «Разрядность», галочка раздела —
+            // слева от надписи «Раздел». У поля «Файл» галочки нет.
+            var filterRow = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                Spacing = 8,
+                Margin = new Thickness(0, 0, 0, 4)
+            };
+
+            // Разрядность: галочка + надпись + выбор x64/x86.
+            var archFilter = new CheckBox
+            {
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 0, 2, 0)
+            };
+            archFilter.Bind(ToggleButton.IsCheckedProperty,
+                new Avalonia.Data.Binding(nameof(PlatformDownloadViewModel.FilterByArchitecture))
+                {
+                    Source = _viewModel,
+                    Mode = Avalonia.Data.BindingMode.TwoWay
+                });
+            ToolTip.SetTip(archFilter, T("PlatformDownload.FilterArchitectureTooltip"));
+            filterRow.Children.Add(archFilter);
+
+            var archLabel = MakeLabel(T("PlatformDownload.Architecture"));
+            filterRow.Children.Add(archLabel);
+
+            var archBox = new ComboBox { Width = 110, Height = 30 };
             archBox.Items.Add("x64");
             archBox.Items.Add("x86");
             archBox.SelectedIndex = _viewModel.Is64Bit ? 0 : 1;
             archBox.SelectionChanged += (_, _) => _viewModel.Is64Bit = archBox.SelectedIndex == 0;
-            archPanel.Children.Add(archBox);
-            rightPanel.Children.Add(archPanel);
+            filterRow.Children.Add(archBox);
+
+            // Раздел страницы загрузок: подстрока видима только при HasSections;
+            // галочка слева от надписи «Раздел»; список файлов фильтруется по разделу.
+            var sectionPanel = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                Spacing = 8,
+                Margin = new Thickness(16, 0, 0, 0),
+                IsVisible = _viewModel.HasSections
+            };
+
+            var sectionFilter = new CheckBox
+            {
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 0, 2, 0)
+            };
+            sectionFilter.Bind(ToggleButton.IsCheckedProperty,
+                new Avalonia.Data.Binding(nameof(PlatformDownloadViewModel.FilterBySection))
+                {
+                    Source = _viewModel,
+                    Mode = Avalonia.Data.BindingMode.TwoWay
+                });
+            ToolTip.SetTip(sectionFilter, T("PlatformDownload.FilterSectionTooltip"));
+            sectionPanel.Children.Add(sectionFilter);
+
+            var sectionLabel = MakeLabel(T("PlatformDownload.Section"));
+            sectionPanel.Children.Add(sectionLabel);
+
+            // Issue #167 (1.0.1.126): в списке выбора раздела показываются исходные
+            // названия разделов без пометки « (раздел)».
+            var sectionBox = new ComboBox
+            {
+                MinWidth = 150,
+                Height = 30,
+                HorizontalAlignment = HorizontalAlignment.Left,
+                ItemsSource = _viewModel.AvailableSections,
+                SelectedItem = _viewModel.SelectedSection
+            };
+            sectionBox.Bind(ComboBox.IsEnabledProperty,
+                new Avalonia.Data.Binding(nameof(PlatformDownloadViewModel.FilterBySection)) { Source = _viewModel });
+            sectionBox.SelectionChanged += (_, _) =>
+            {
+                if (sectionBox.SelectedItem is string section)
+                    _viewModel.SelectedSection = section;
+            };
+            sectionPanel.Children.Add(sectionBox);
+
+            _viewModel.PropertyChanged += (_, e) =>
+            {
+                if (e.PropertyName == nameof(PlatformDownloadViewModel.HasSections))
+                    sectionPanel.IsVisible = _viewModel.HasSections;
+                if (e.PropertyName == nameof(PlatformDownloadViewModel.AvailableSections))
+                {
+                    sectionBox.ItemsSource = _viewModel.AvailableSections;
+                    sectionBox.SelectedItem = _viewModel.SelectedSection;
+                }
+                if (e.PropertyName == nameof(PlatformDownloadViewModel.SelectedSection) &&
+                    !ReferenceEquals(sectionBox.SelectedItem, _viewModel.SelectedSection))
+                    sectionBox.SelectedItem = _viewModel.SelectedSection;
+            };
+            filterRow.Children.Add(sectionPanel);
+            rightPanel.Children.Add(filterRow);
 
             // Файл дистрибутива: варианты для текущей ОС, сгруппированные по заголовкам
-            // групп страницы релиза (issue #330 п.2/#334 п.2).
+            // групп страницы релиза (issue #330 п.2/#334 п.2). Issue #167 (1.0.1.124):
+            // галочка разрядности переехала к надписи «Разрядность» — здесь только заголовок.
             var fileLabel = MakeLabel(T("PlatformDownload.File"), secondary: true);
-            rightPanel.Children.Add(fileLabel);
+            var fileHeader = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                Margin = new Thickness(0, 6, 0, 0)
+            };
+            fileHeader.Children.Add(fileLabel);
+            rightPanel.Children.Add(fileHeader);
             var fileBox = new ComboBox { Height = 30, ItemsSource = _viewModel.DistributionOptionsGrouped };
             fileBox.DataTemplates.Add(new FuncDataTemplate<PlatformFileGroupHeaderItem>((header, _) =>
             {
@@ -351,11 +496,13 @@ namespace Workspace1C
             };
             rightPanel.Children.Add(pickedFileLine);
 
-            // Учётная запись.
+            // Учётная запись. Issue #162: значение — в рамке и на первичной кисти текста,
+            // иначе в тёмной теме оно сливалось с фоном и не читалось.
             var accountLine = MakeLabel(
                 _viewModel.HasAccount
                     ? string.Format(T("PlatformDownload.AccountValue"), _viewModel.AccountName)
-                    : T("PlatformDownload.NoAccount"), secondary: true);
+                    : T("PlatformDownload.NoAccount"));
+            ThemeBrushes.Bind(accountLine, TextBlock.ForegroundProperty, "TextPrimaryBrush");
             _viewModel.PropertyChanged += (_, e) =>
             {
                 if (e.PropertyName == nameof(PlatformDownloadViewModel.AccountName) ||
@@ -366,7 +513,16 @@ namespace Workspace1C
                         : T("PlatformDownload.NoAccount");
                 }
             };
-            rightPanel.Children.Add(accountLine);
+            var accountFrame = new Border
+            {
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(4),
+                Padding = new Thickness(6, 4),
+                Child = accountLine
+            };
+            ThemeBrushes.Bind(accountFrame, Border.BackgroundProperty, "ContentBackgroundColorBrush");
+            ThemeBrushes.Bind(accountFrame, Border.BorderBrushProperty, "BorderColorBrush");
+            rightPanel.Children.Add(accountFrame);
 
             // Папка загрузки + кнопка выбора.
             var dirPanel = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
@@ -376,8 +532,15 @@ namespace Workspace1C
                 Width = 420,
                 Height = 30,
                 Text = _viewModel.TargetDirectory,
-                VerticalContentAlignment = VerticalAlignment.Center
+                VerticalContentAlignment = VerticalAlignment.Center,
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(6, 0)
             };
+            // Issue #162: в тёмной теме текст поля был тёмным на тёмном фоне, рамки не было.
+            ThemeBrushes.Bind(dirBox, TextBox.BackgroundProperty, "ContentBackgroundColorBrush");
+            ThemeBrushes.Bind(dirBox, TextBox.ForegroundProperty, "TextPrimaryBrush");
+            ThemeBrushes.Bind(dirBox, TextBox.CaretBrushProperty, "TextPrimaryBrush");
+            ThemeBrushes.Bind(dirBox, TextBox.BorderBrushProperty, "BorderColorBrush");
             dirBox.TextChanged += (_, _) => _viewModel.TargetDirectory = dirBox.Text ?? string.Empty;
             dirPanel.Children.Add(dirBox);
             var chooseDir = MakeButton(T("PlatformDownload.ChooseDirectory"), () => _viewModel.ChooseDirectory(), secondary: true);
@@ -438,7 +601,7 @@ namespace Workspace1C
             {
                 Margin = new Thickness(0, 12, 0, 0),
                 BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(6)
+                CornerRadius = new CornerRadius(8)
             };
             ThemeBrushes.Bind(bottom, Border.BackgroundProperty, "CardBackgroundColorBrush");
             ThemeBrushes.Bind(bottom, Border.BorderBrushProperty, "BorderColorBrush");
@@ -462,8 +625,8 @@ namespace Workspace1C
             _logBox = new TextBox
             {
                 Height = 100,
-                FontFamily = new FontFamily("Consolas, Courier New, monospace"),
-                FontSize = 11,
+                FontFamily = new FontFamily(ThemeManager.DefaultMonospaceFontFamily),
+                FontSize = ThemeManager.FontSizeCaption,
                 IsReadOnly = true,
                 AcceptsReturn = true,
                 TextWrapping = TextWrapping.Wrap
@@ -543,10 +706,12 @@ namespace Workspace1C
             {
                 Text = text,
                 VerticalAlignment = VerticalAlignment.Center,
-                FontSize = 12.5
+                FontSize = ThemeManager.FontSizeBody
             };
-            if (secondary)
-                ThemeBrushes.Bind(block, TextBlock.ForegroundProperty, "TextSecondaryBrush");
+            // Issue #61: подписи полей формы — единая кисть FormLabelBrush; вторичные
+            // пояснения остаются на вторичной кисти (намеренно приглушённый текст).
+            ThemeBrushes.Bind(block, TextBlock.ForegroundProperty,
+                secondary ? "TextSecondaryBrush" : "FormLabelBrush");
             return block;
         }
 

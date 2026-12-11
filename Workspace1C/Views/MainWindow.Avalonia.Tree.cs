@@ -5,6 +5,7 @@ using System.ComponentModel;
 using System.Linq;
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Controls.Presenters;
 using Avalonia.Controls.Primitives;
 using Avalonia.Controls.Shapes;
 using Avalonia.Controls.Templates;
@@ -42,6 +43,15 @@ namespace Workspace1C
         /// <summary>Разделитель перед подменю действий: управляется вместе с ним.</summary>
         private Separator? _customActionsSeparator;
 
+        /// <summary>Блок «Для выделенных (N)…» контекстного меню дерева (0.3.9.90):
+        /// заголовок и видимость обновляет Opening (issue #56).</summary>
+        private MenuItem? _batchMenu;
+
+        /// <summary>Меню построено для выбранной группы (issue #105): при смене контекста
+        /// (группа ↔ база) содержимое меню перестраивается в Opening с фильтрацией
+        /// неприменимых к группе пунктов.</summary>
+        private bool? _rowContextMenuBuiltForGroup;
+
         /// <summary>Строит строку дерева: заголовок группы или карточку базы.</summary>
         private Control BuildTreeRow(object? item)
         {
@@ -68,8 +78,12 @@ namespace Workspace1C
             // (MainWindow.xaml:872-882). Рамки у нас не было вовсе.
             var header = new Border
             {
-                CornerRadius = new CornerRadius(6),
-                Padding = new Thickness(UiMetrics.Compact ? 6 : 8, UiMetrics.GroupHeaderPadV),
+                CornerRadius = new CornerRadius(UiMetrics.RadiusLg),
+                // Issue #145: слева — общий зазор GroupRowStripeLayout.Gap до цветной
+                // полосы (раньше было 8/6 и полоса прилипала к иконке свёртки),
+                // справа — прежние 8/6.
+                Padding = new Thickness(GroupRowStripeLayout.Gap, UiMetrics.GroupHeaderPadV,
+                    UiMetrics.Compact ? 6 : 8, UiMetrics.GroupHeaderPadV),
                 Margin = new Thickness(0, UiMetrics.GroupHeaderMarginV, 0, UiMetrics.GroupHeaderMarginV),
                 BorderThickness = new Thickness(2),
                 BorderBrush = Brushes.Transparent
@@ -92,10 +106,21 @@ namespace Workspace1C
                 };
             }
 
-            header.Bind(Border.BackgroundProperty, new Binding("HeaderBrush") { Source = group });
+            // Аудит UI P1-2 / issue #145: фон строки группы — пастель (цвет группы,
+            // смешанный с ContentBackground темы в доле из настройки «Доля цвета
+            // папки», по умолчанию 30 %), при наведении — доля из настройки «Доля
+            // цвета папки при наведении» (по умолчанию 45 %). Кисти считает
+            // ThemeManager из цвета группы и темы; узел уведомляет о смене темы и
+            // долей (HeaderBrush), поэтому строка перекрашивается сразу, без
+            // перезапуска. Насыщенная заливка не используется.
+            void ApplyGroupBackground()
+                => header.Background = header.IsPointerOver ? group.HeaderHoverBrush : group.HeaderBrush;
+            ApplyGroupBackground();
+            header.PointerEntered += (_, _) => ApplyGroupBackground();
+            header.PointerExited += (_, _) => ApplyGroupBackground();
 
             // Кисть берётся наблюдателем темы, а подписка на узел живёт ровно
-            // столько, сколько строка находится в дереве: строки пересобираются
+            // столько времени, сколько строка находится в дереве: строки пересобираются
             // часто, а узел группы переживает их все.
             IBrush accent = Brushes.Transparent;
             void ApplyGroupSelection()
@@ -106,8 +131,10 @@ namespace Workspace1C
             {
                 if (e.PropertyName == nameof(GroupNodeViewModel.IsSelected))
                     ApplyGroupSelection();
+                else if (e.PropertyName == nameof(GroupNodeViewModel.HeaderBrush))
+                    ApplyGroupBackground();
             }
-            header.AttachedToVisualTree += (_, _) => { group.PropertyChanged += OnGroupChanged; ApplyGroupSelection(); };
+            header.AttachedToVisualTree += (_, _) => { group.PropertyChanged += OnGroupChanged; ApplyGroupSelection(); ApplyGroupBackground(); };
             header.DetachedFromVisualTree += (_, _) => group.PropertyChanged -= OnGroupChanged;
             ApplyGroupSelection();
 
@@ -118,7 +145,13 @@ namespace Workspace1C
             {
                 Orientation = Orientation.Horizontal,
                 Spacing = 6,
-                VerticalAlignment = VerticalAlignment.Center
+                VerticalAlignment = VerticalAlignment.Center,
+                // Issue #145: содержимое сдвигается на ContentOffset от края строки,
+                // полоса стоит внутри с одинаковыми зазорами Gap слева и справа.
+                // Внутри header уже есть левый Padding = Gap, поэтому добавляем
+                // только оставшуюся часть ContentOffset − Gap.
+                Margin = new Thickness(
+                    GroupRowStripeLayout.ContentOffset - GroupRowStripeLayout.Gap, 0, 0, 0)
             };
 
             // Имя группы наследует применяемый к интерфейсу шрифт; в компактном режиме
@@ -167,14 +200,36 @@ namespace Workspace1C
             if (_vm?.ShowActionsColumn != false)
             {
                 var actions = new ActionsPanel();
-                actions.Children.Add(GroupRowActionButton(group, "IconEdit", "EditGroupCommand",
-                    LocalizationManager.T("Main.EditGroupTooltip"), "TextSecondaryBrush"));
+                // Issue #128 (v1.0.1.60, 7OH «для папок подвиг повторить»): при
+                // включённой настройке «Действия только при наведении» кнопки
+                // строки группы («править»/«удалить») видны только когда курсор
+                // над строкой группы — 7OH дважды жаловался, что «у папок кнопки
+                // видимы до сих пор без наведения». Правило — тот же чистый
+                // планировщик ActionsHoverPlanner, что и у строк баз, только без
+                // чипов запуска: у групп нет Предприятия/Конфигуратора, поэтому
+                // «видимой без наведения» кнопки у папки не бывает вовсе.
+                // Настройка выключена — прежнее поведение, кнопки видны всегда.
+                var editBtn = GroupRowActionButton(group, "IconEdit", "EditGroupCommand",
+                    LocalizationManager.T("Main.EditGroupTooltip"), "TextSecondaryBrush");
+                BindGroupActionsHoverVisibility(editBtn, header);
+                // Issue #128 (v1.0.1.59, 7OH «каждую иконку на своём месте»):
+                // кнопка живёт в фиксированном слоте постоянной ширины — скрытая
+                // (Collapsed) кнопка не освобождает слот, и появление/исчезновение
+                // кнопки «удалить» не сдвигает иконку «править»: у папок «править»
+                // всегда первый слот, «удалить» — второй, как Предприятие/Конфигуратор
+                // у строк баз.
+                actions.Children.Add(FixedLaunchSlot(editBtn));
                 // «Удалить» у служебных узлов скрыта: у них нет модели группы.
+                // Проверка маркера (Pinned/NoGroup) живёт на СЛОТЕ, а видимость по
+                // наведению — на самой кнопке: привязка IsVisible кнопки перекрыла
+                // бы локальное значение, если бы оба правила жили на одном элементе.
                 var deleteBtn = GroupRowActionButton(group, "IconDelete", "DeleteGroupCommand",
-                    LocalizationManager.T("Main.DeleteGroupTooltip"), colorHex: "#DC2626");
-                deleteBtn.IsVisible = group.Marker != GroupNodeViewModel.PinnedMarker
-                                      && group.Marker != GroupNodeViewModel.NoGroupMarker;
-                actions.Children.Add(deleteBtn);
+                    LocalizationManager.T("Main.DeleteGroupTooltip"), colorHex: "@ErrorBrush");
+                BindGroupActionsHoverVisibility(deleteBtn, header);
+                var deleteSlot = FixedLaunchSlot(deleteBtn);
+                deleteSlot.IsVisible = group.Marker != GroupNodeViewModel.PinnedMarker
+                                       && group.Marker != GroupNodeViewModel.NoGroupMarker;
+                actions.Children.Add(deleteSlot);
                 Grid.SetColumn(actions, actionsIndex);
                 row.Children.Add(actions);
             }
@@ -183,7 +238,37 @@ namespace Workspace1C
             Grid.SetColumnSpan(caption, actionsIndex);
             row.Children.Add(caption);
 
-            header.Child = row;
+            // Аудит UI P1-2 / issue #145: вертикальная полоса исходным цветом группы —
+            // сохраняет идентичность цвета, пока фон строки остаётся пастельным.
+            // Привязка к HeaderStripeBrush обновляет её при смене темы.
+            // Левый край полосы = край содержимого header (Padding = Gap), поэтому
+            // Margin слева 0, а одинаковый зазор справа даёт Margin у caption.
+            // Вертикальный отступ не даёт торцам полосы выходить за скруглённые
+            // углы рамки (issue #145).
+            var stripe = new Border
+            {
+                Width = GroupRowStripeLayout.StripeWidth,
+                CornerRadius = new CornerRadius(GroupRowStripeLayout.StripeWidth / 2),
+                HorizontalAlignment = HorizontalAlignment.Left,
+                VerticalAlignment = VerticalAlignment.Stretch,
+                IsHitTestVisible = false,
+                Margin = new Thickness(0, GroupRowStripeLayout.VerticalInset, 0,
+                    GroupRowStripeLayout.VerticalInset)
+            };
+            stripe.Bind(Border.BackgroundProperty, new Binding("HeaderStripeBrush") { Source = group });
+
+            var rowRoot = new Grid();
+            rowRoot.Children.Add(row);
+            rowRoot.Children.Add(stripe);
+
+            header.Child = rowRoot;
+
+            // Issue #130: горизонтальная линия строки группы — та же толщина/цвет,
+            // что у строк баз; вертикальные линии ведёт единый оверлей. Отрицательный
+            // отступ компенсирует левый Padding = Gap и рамку 2 контейнера строки
+            // группы (issue #145).
+            ApplyHorizontalGridLine(row, 2 + GroupRowStripeLayout.Gap);
+
             return header;
         }
 
@@ -194,15 +279,35 @@ namespace Workspace1C
         private Button GroupRowActionButton(GroupNodeViewModel group, string iconKey, string commandPath, string tooltip,
             string? brushKey = null, string? colorHex = null)
         {
+            // Issue #121 (v1.0.1.55): команды группы — в тех же круглых чипах 18/16,
+            // что и кнопки строк баз. Раньше у группы были «голые» значки без кружка:
+            // значки в строках баз начинались с другого отступа («отступ скачет»,
+            // 7OH), и стиль колонки не совпадал. Кисти чипа — как у строк: фон
+            // карточки с тонкой обводкой.
+            Control glyph = colorHex is not null
+                ? IconHelper.MakeIcon(iconKey, UiMetrics.Scaled(16), SpecBrush(colorHex))
+                : IconHelper.MakeIcon(iconKey, UiMetrics.Scaled(16), brushKey ?? "TextSecondaryBrush");
+            glyph.HorizontalAlignment = HorizontalAlignment.Center;
+            glyph.VerticalAlignment = VerticalAlignment.Center;
+
+            var chip = new Border
+            {
+                Width = UiMetrics.Scaled(18),
+                Height = UiMetrics.Scaled(18),
+                CornerRadius = new CornerRadius(UiMetrics.Scaled(9)),
+                BorderThickness = new Thickness(1),
+                Child = glyph
+            };
+            Themes.ThemeBrushes.Bind(chip, Border.BackgroundProperty, "CardBackgroundBrush");
+            Themes.ThemeBrushes.Bind(chip, Border.BorderBrushProperty, "BorderColorBrush");
+
             var button = new Button
             {
-                Content = colorHex is not null
-                    ? IconHelper.MakeIcon(iconKey, UiMetrics.Scaled(15), new SolidColorBrush(Color.Parse(colorHex)))
-                    : IconHelper.MakeIcon(iconKey, UiMetrics.Scaled(15), brushKey ?? "TextSecondaryBrush"),
-                Margin = new Thickness(1, 0),
+                Content = chip,
+                Margin = new Thickness(2, 0),
                 MinWidth = 0,
                 MinHeight = 0,
-                HorizontalAlignment = HorizontalAlignment.Center,
+                HorizontalAlignment = HorizontalAlignment.Left,
                 VerticalAlignment = VerticalAlignment.Center,
                 CommandParameter = group
             };
@@ -338,7 +443,7 @@ namespace Workspace1C
             // с отступом 6 справа (MainWindow.xaml:1234). Коробка вокруг него была
             // нашей отсебятиной.
             var iconBox = IconHelper.MakeIcon(connectionIconKey, UiMetrics.RowIcon, out var statusPath);
-            statusPath.Fill = new SolidColorBrush(Color.Parse(ib.StatusColorHex));
+            statusPath.Fill = SpecBrush(ib.StatusColorHex);
             iconBox.HorizontalAlignment = HorizontalAlignment.Center;
             iconBox.VerticalAlignment = VerticalAlignment.Center;
             iconBox.Margin = new Thickness(0, 0, 6, 0);
@@ -355,7 +460,7 @@ namespace Workspace1C
                     if (e.PropertyName == nameof(Infobase.StatusIconKey))
                         IconHelper.SetIcon(statusPath, ib.StatusIconKey);
                     if (e.PropertyName == nameof(Infobase.StatusColorHex))
-                        statusPath.Fill = new SolidColorBrush(Color.Parse(ib.StatusColorHex));
+                        statusPath.Fill = SpecBrush(ib.StatusColorHex);
                     if (e.PropertyName == nameof(Infobase.StatusDisplay))
                         ToolTip.SetTip(iconBox, ib.StatusDisplay);
                 }
@@ -385,33 +490,147 @@ namespace Workspace1C
             };
             ThemeBrushes.Bind(name, TextBlock.ForegroundProperty, "TextPrimaryBrush");
 
-            // Индикатор «база сейчас запущена»: точка после имени
-            // (монитор процессов 1С, MainViewModel.Running). Видимость привязана
-            // к флагу IsRunning, цвет — к статусу отклика процесса (issue #310):
-            // зелёный — отвечает, оранжевый — завис, красный — не отвечает
-            // несколько опросов подряд. Обновляется без пересборки строки.
+            // Индикатор «база сейчас запущена»: значки режимов после имени
+            // (монитор процессов 1С, MainViewModel.Running). Play — запущено
+            // 1С:Предприятие (синий), ключ — запущен Конфигуратор (янтарный);
+            // показываются независимо. Цвет по статусу отклика процесса (issue #310):
+            // оранжевый — завис, красный — не отвечает несколько опросов подряд,
+            // пока отвечает — собственный цвет значка. Обновляется без пересборки строки.
             var nameRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-            var runningDot = new Border
+            var runningIcons = new StackPanel
             {
-                Width = UiMetrics.Scaled(7),
-                Height = UiMetrics.Scaled(7),
-                CornerRadius = new CornerRadius(UiMetrics.Scaled(3.5)),
+                Orientation = Orientation.Horizontal,
                 Margin = new Thickness(UiMetrics.Scaled(6), 0, 0, 0),
                 VerticalAlignment = VerticalAlignment.Center,
                 IsVisible = false
             };
-            ToolTip.SetTip(runningDot, ib.IsRunningTooltip);
-            runningDot.Bind(Visual.IsVisibleProperty,
-                new Avalonia.Data.Binding(nameof(Infobase.IsRunning)) { Source = ib });
-            runningDot.Bind(Border.BackgroundProperty,
-                new Avalonia.Data.Binding(nameof(Infobase.RunningStatus))
+            ToolTip.SetTip(runningIcons, ib.RunningModesTooltip);
+            // Issue #121 (v1.0.1.56, предложение 7OH): при включённой колонке
+            // «Действия» индикаторы запуска в наименовании не показываются —
+            // чипы занятости видны на кнопках запуска этой колонки; при
+            // выключенной колонке индикаторы работают как раньше. Реакция на
+            // смену настройки — через PropertyChanged ShowActionsColumn у VM.
+            if (_vm is not null)
+            {
+                runningIcons.Bind(Visual.IsVisibleProperty, new MultiBinding
+                {
+                    Converter = new RunningNameIndicatorConverter(),
+                    Bindings =
+                    {
+                        new Avalonia.Data.Binding(nameof(Infobase.IsRunning)) { Source = ib },
+                        new Avalonia.Data.Binding(nameof(MainViewModel.ShowActionsColumn)) { Source = _vm }
+                    }
+                });
+            }
+            else
+            {
+                runningIcons.Bind(Visual.IsVisibleProperty,
+                    new Avalonia.Data.Binding(nameof(Infobase.IsRunning)) { Source = ib });
+            }
+
+            // Подложка-бейдж под значком (issue #101): v1.0.1.24 — Вариант 1 (круглый чип
+            // цвета карточки с тонкой обводкой — контраст значку на ЛЮБОМ акценте
+            // выделения строки); v1.0.1.25 — Вариант 4 по выбору 7OH: та же подложка,
+            // но при зависании процесса чип перекрашивается в красный, значок — в белый
+            // (RunningChipBrushConverter). Значок «Предприятие» увеличен и отцентрован:
+            // прежде Padding 3 при чипе 16 оставлял значку 8 px из 10 и сдвигал его;
+            // теперь чип 18 без внутренних полей, значок — треугольник Play по центру
+            // (с оптической поправкой: центр масс треугольника левее центра его рамки).
+            // issue #101: чипы биндятся к ПЕР-РЕЖИМНЫМ статусам (EnterpriseRunningStatus /
+            // ConfiguratorRunningStatus), а не к общему RunningStatus: зависший
+            // Конфигуратор красит только свой чип, Предприятие остаётся в своём цвете.
+            var enterpriseChip = BuildRunningChip(ib, nameof(Infobase.IsEnterpriseRunning), nameof(Infobase.EnterpriseRunningStatus), leftMargin: 0);
+            // Issue #125 (v1.0.1.58): значок Предприятия у наборов Fluent и Material Design
+            // в кружке выглядит мелко (глиф Play в родной сетке 24×24 занимает меньше
+            // места, чем у Windows XP — эталон из обсуждения issue), поэтому рисуется
+            // крупнее. Кружок 18 px не меняется — растёт только отрисовка значка.
+            var enterpriseScale = Themes.ChipGlyphScale.Factor(Themes.IconSetState.Instance.Current, Themes.ChipGlyphKind.Enterprise);
+            var enterpriseIcon = new Avalonia.Controls.Shapes.Path
+            {
+                Data = Avalonia.Media.Geometry.Parse(RunningEnterpriseGlyph),
+                Stretch = Stretch.Uniform,
+                Width = UiMetrics.Scaled(9) * enterpriseScale,
+                Height = UiMetrics.Scaled(11) * enterpriseScale,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(UiMetrics.Scaled(2), 0, 0, 0)
+            };
+            // Issue #103 (v1.0.1.54): цвет значка кодирует отладку — оранжевый
+            // (WarningBrush) при обычном запуске, синий (InfoBrush) при запуске
+            // с /DEBUG (EnterpriseGlyphBrushConverter по статусу отклика И флагу
+            // отладки); при зависании — белый на красном чипе (подсветка занятости,
+            // как у Конфигуратора). Отдельный янтарный маркер отладки удалён.
+            enterpriseIcon.Bind(Avalonia.Controls.Shapes.Path.FillProperty, new MultiBinding
+            {
+                Bindings =
+                {
+                    new Avalonia.Data.Binding(nameof(Infobase.EnterpriseRunningStatus)) { Source = ib },
+                    new Avalonia.Data.Binding(nameof(Infobase.IsEnterpriseDebugRunning)) { Source = ib }
+                },
+                Converter = new EnterpriseGlyphBrushConverter(),
+                ConverterParameter = EnterpriseGlyphBrushConverter.DefaultParameter
+            });
+            enterpriseChip.Child = enterpriseIcon;
+            runningIcons.Children.Add(enterpriseChip);
+
+            var configuratorChip = BuildRunningChip(ib, nameof(Infobase.IsConfiguratorRunning), nameof(Infobase.ConfiguratorRunningStatus), leftMargin: 3);
+            // Issue #125: только у набора Material Design значок Конфигуратора крупнее;
+            // у Fluent и остальных наборов — как раньше (Windows XP — эталон без изменений).
+            var configuratorScale = Themes.ChipGlyphScale.Factor(Themes.IconSetState.Instance.Current, Themes.ChipGlyphKind.Configurator);
+            var configuratorIcon = new Avalonia.Controls.Shapes.Path
+            {
+                Data = IconHelper.Geometry("IconWrench"),
+                Stretch = Stretch.Uniform,
+                Width = UiMetrics.Scaled(10) * configuratorScale,
+                Height = UiMetrics.Scaled(10) * configuratorScale,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            configuratorIcon.Bind(Avalonia.Controls.Shapes.Path.FillProperty,
+                new Avalonia.Data.Binding(nameof(Infobase.ConfiguratorRunningStatus))
                 {
                     Source = ib,
-                    Converter = new RunningDotColorConverter()
+                    Converter = new RunningChipBrushConverter(),
+                    ConverterParameter = "glyph:@WarningBrush"
                 });
+            configuratorChip.Child = configuratorIcon;
+            runningIcons.Children.Add(configuratorChip);
+
+            // Issue #120 (v1.0.1.54): чипы «Предприятие»/«Конфигуратор» — только
+            // индикаторы занятости, НЕ нажимные (обсуждение issue: «нажимные значки
+            // вносят сумятицу»). Переход к открытому окну Предприятия — двойной
+            // щелчок по строке (LeveledTreeView.ActivateRunningEnterpriseOrLaunch);
+            // повторный запуск Конфигуратора активирует открытое окно
+            // (MainViewModel.Avalonia.Launch → TryActivateConfiguratorWindow).
             nameRow.Children.Add(name);
-            nameRow.Children.Add(runningDot);
+            nameRow.Children.Add(runningIcons);
             content.Children.Add(nameRow);
+
+            // Подсказка индикатора режимов меняется вместе с составом запущенных
+            // процессов (Предприятие/Конфигуратор/оба + «процесс не отвечает»):
+            // строка подписана на изменения, пересборка дерева не нужна.
+            // Issue #103 (v1.0.1.54): у чипа Предприятия собственная подсказка
+            // «запущено с отладкой» (переехала с удалённого янтарного маркера),
+            // перекрывающая общую RunningModesTooltip, пока процесс запущен с /DEBUG.
+            void UpdateEnterpriseDebugTooltip()
+                => ToolTip.SetTip(enterpriseChip, ib.IsEnterpriseDebugRunning
+                    ? LocalizationManager.T("Infobase.DebugRunningTooltip")
+                    : null);
+
+            UpdateEnterpriseDebugTooltip();
+            card.AddSubscription(() =>
+            {
+                void OnRunningModesChanged(object? _, PropertyChangedEventArgs e)
+                {
+                    if (e.PropertyName == nameof(Infobase.RunningModesTooltip))
+                        ToolTip.SetTip(runningIcons, ib.RunningModesTooltip);
+                    else if (e.PropertyName == nameof(Infobase.IsEnterpriseDebugRunning))
+                        UpdateEnterpriseDebugTooltip();
+                }
+
+                ib.PropertyChanged += OnRunningModesChanged;
+                return new ActionDisposable(() => ib.PropertyChanged -= OnRunningModesChanged);
+            });
 
             // Второй подписи под именем в разметке нет: первая строка это значок
             // статуса и имя, а вторая отдана тегам (MainWindow.xaml:1230-1247).
@@ -449,7 +668,13 @@ namespace Workspace1C
                     cell.DoubleTapped += (_, e) =>
                     {
                         e.Handled = true;
-                        _vm?.PickPlatformVersionFor(ib);
+                        // Issue #97: база берётся из DataContext в момент события,
+                        // а не из замыкания: Avalonia переиспользует контейнеры
+                        // дерева, и захлопнутая ib после пересборки списка могла
+                        // уже не соответствовать этой строке.
+                        if (ResolveRowBase(cell) is not { } versionIb)
+                            return;
+                        _vm?.PickPlatformVersionFor(versionIb);
                     };
                 }
                 else if (InfobasePropertiesTabs.IsConfigurationColumnKey(columns[i].Key))
@@ -461,7 +686,10 @@ namespace Workspace1C
                     cell.DoubleTapped += (_, e) =>
                     {
                         e.Handled = true;
-                        _vm?.OpenPropertiesOnPlatformTab(ib);
+                        // Issue #97: база из DataContext события — см. ResolveRowBase.
+                        if (ResolveRowBase(cell) is not { } propsIb)
+                            return;
+                        _vm?.OpenPropertiesOnPlatformTab(propsIb);
                     };
                 }
                 grid.Children.Add(cell);
@@ -484,9 +712,26 @@ namespace Workspace1C
                 // запуск, конфигуратор, очистка кеша. Правка настроек и удаление
                 // в строке не показываются, они остаются в контекстном меню.
                 actions = new ActionsPanel { Spacing = 1 };
-                actions.Children.Add(RowActionButton(ib, "IconPlay", "LaunchEnterpriseCommand", LocalizationManager.T("Main.LaunchEnterpriseTooltip")));
-                actions.Children.Add(RowActionButton(ib, "IconWrench", "LaunchConfiguratorCommand", LocalizationManager.T("Main.LaunchConfiguratorSectionTooltip")));
-                actions.Children.Add(RowActionButton(ib, "IconBroom", "ClearCacheCommand", LocalizationManager.T("Main.ClearCacheTooltip")));
+                // Issue #121: кнопка запуска Предприятия несёт индикатор занятости
+                // (issue #120/#103), остальные — обычные чипы без подсветки статуса.
+                var launchBtn = RowActionButton(ib, "IconPlay", "LaunchEnterpriseCommand", LocalizationManager.T("Main.LaunchEnterpriseTooltip"), enterpriseLaunch: true);
+                // Issue #128: при настройке «Действия только при наведении» кнопка
+                // видна, пока курсор над карточкой строки или запущено Предприятие
+                // (чип-индикатор остаётся видимым без наведения).
+                BindActionsHoverVisibility(launchBtn, card, ib, nameof(Infobase.IsEnterpriseRunning));
+                // Issue #128 (v1.0.1.59, 7OH): кнопки запуска живут в фиксированных
+                // слотах — каждая иконка стоит на своём месте, скрытая кнопка
+                // (Collapsed) не сдвигает соседей.
+                actions.Children.Add(FixedLaunchSlot(launchBtn));
+                // Issue #120 (v1.0.1.55): чип Конфигуратора — индикатор запуска, как у Предприятия.
+                var configuratorBtn = RowActionButton(ib, "IconWrench", "LaunchConfiguratorCommand", LocalizationManager.T("Main.LaunchConfiguratorSectionTooltip"), configuratorLaunch: true);
+                BindActionsHoverVisibility(configuratorBtn, card, ib, nameof(Infobase.IsConfiguratorRunning));
+                actions.Children.Add(FixedLaunchSlot(configuratorBtn));
+                // Служебная кнопка (очистка кеша) индикатора запуска не имеет —
+                // при настройке видна только под курсором.
+                var clearCacheBtn = RowActionButton(ib, "IconBroom", "ClearCacheCommand", LocalizationManager.T("Main.ClearCacheTooltip"));
+                BindActionsHoverVisibility(clearCacheBtn, card, ib, runningPath: null);
+                actions.Children.Add(clearCacheBtn);
                 // Кнопки живут внутри панели, обрезанной по своей колонке: в узкой
                 // колонке «Действия» лишние значки у автора пропадают, а у нас
                 // рисовались поверх колонки «Сервер/База».
@@ -519,23 +764,66 @@ namespace Workspace1C
 
             card.Child = grid;
 
+            // Issue #130: горизонтальная линия строки базы (вертикальные — в оверлее).
+            // Обе настройки выключены — линия не создаётся, разметка остаётся прежней.
+            ApplyHorizontalGridLine(grid);
+
             // Двойной клик по строке базы запускает её в режиме по умолчанию
             // (issue #201): «1С:Предприятие» или «Конфигуратор» согласно DefaultLaunchMode.
             card.DoubleTapped += (_, _) =>
             {
                 if (_vm is not { } vm)
                     return;
-                vm.SelectedInfobase = ib;
+                // issue #96: двойной клик — запуск базы; сбой (например, утилизированный
+                // контейнер) не должен уходить в Dispatcher как «Ошибка интерфейса».
+                UiExceptionGuard.Guard(
+                    "MainWindow.Avalonia.RowCard.DoubleTapped",
+                    () =>
+                    {
+                // Issue #97: база из DataContext карточки в момент события, а не из
+                // замыкания: контейнер строки переиспользуется при пересборке
+                // плоского списка поиска, и клик по второй базе срабатывал по
+                // данным первой.
+                if (ResolveRowBase(card) is not { } tappedIb)
+                    return;
+                vm.SelectedInfobase = tappedIb;
                 // Действие по двойному щелчку (функция №28 StartManager): «1С:Предприятие»,
                 // «Конфигуратор» или «Ничего». Индивидуальное значение ИБ переопределяет
                 // глобальную настройку (см. MainViewModel.ResolveDoubleClickAction).
-                var dblAction = vm.ResolveDoubleClickAction(ib);
+                var dblAction = vm.ResolveDoubleClickAction(tappedIb);
+                // Issue #120 (v1.0.1.55, 7OH): при действии «Ничего», если база сейчас
+                // запущена (Предприятие и/или Конфигуратор), двойной щелчок предлагает
+                // выбор окна. Issue #120 (v1.0.1.58, RafaIS): меню выбора — только при
+                // отключённой колонке «Действия»; при включённой двойной клик с
+                // «Ничего» ничего не делает (не путает — запуск кнопками).
                 if (dblAction == Workspace1C.Models.DoubleClickAction.None)
+                {
+                    if (tappedIb.IsRunning)
+                        ActivateAllWindowsOrNothing(vm, tappedIb, card, nothingAction: true);
                     return;
+                }
+                // Issue #120 (v1.0.1.55): действие «Активировать окно» — переход к
+                // открытому окну Предприятия/Конфигуратора (одно — напрямую, несколько —
+                // выбор окна; окон нет — ничего). Меню выбора — только при отключённой
+                // колонке «Действия» (issue #120 v1.0.1.58, RafaIS).
+                if (dblAction == Workspace1C.Models.DoubleClickAction.ActivateWindow)
+                {
+                    ActivateAllWindowsOrNothing(vm, tappedIb, card, nothingAction: false);
+                    return;
+                }
+                // Issue #180: для базы на веб-сервере Конфигуратор недоступен —
+                // двойной щелчок не должен запускать обычный экземпляр вместо него.
                 if (dblAction == Workspace1C.Models.DoubleClickAction.Configurator)
-                    vm.LaunchConfiguratorCommand.Execute(null);
+                {
+                    if (vm.LaunchConfiguratorCommand.CanExecute(null))
+                        vm.LaunchConfiguratorCommand.Execute(null);
+                }
                 else
+                {
                     vm.LaunchEnterpriseCommand.Execute(null);
+                }
+                    },
+                    () => $"tapped={(ResolveRowBase(card)?.Id ?? "null")}");
             };
 
             // Ctrl+щелчок по телу строки — поставить/снять закладку (номер). Клики
@@ -547,12 +835,104 @@ namespace Workspace1C
                     return;
                 if ((e.KeyModifiers & KeyModifiers.Control) == 0)
                     return;
-                vm.ToggleBookmark(ib);
+                // issue #96: Ctrl+клик — закладка; guard, как у DoubleTapped выше.
+                UiExceptionGuard.Guard(
+                    "MainWindow.Avalonia.RowCard.PointerPressed",
+                    () =>
+                    {
+                // Issue #97: база из DataContext события — см. ResolveRowBase.
+                if (ResolveRowBase(card) is not { } pressedIb)
+                    return;
+                vm.ToggleBookmark(pressedIb);
                 e.Handled = true;
+                    },
+                    () => $"pressed={(ResolveRowBase(card)?.Id ?? "null")}");
             };
 
             return card;
         }
+
+        /// <summary>
+        /// Issue #120 (v1.0.1.55): перечисляет ВСЕ открытые окна базы (Предприятие и
+        /// Конфигуратор) и активирует: одно окно — напрямую, несколько — меню выбора
+        /// у курсора, окон нет — ничего. Используется действием «Активировать окно»,
+        /// двойным щелчком «Ничего» при запущенной базе и вкладкой «Запущенные».
+        /// Перечисление — вне UI-потока, решение — через Dispatcher.
+        /// </summary>
+        internal static void ActivateAllWindowsOrNothing(
+            ViewModels.MainViewModel vm, Infobase ib, Control placement, bool nothingAction)
+        {
+            // Issue #120 (v1.0.1.58, RafaIS): правило показа меню выбора окна —
+            // только при отключённой колонке «Действия» (см. PlanAllWindowsDoubleClick);
+            // «Ничего» при включённой колонке — ничего, «Активировать окно»/вкладка
+            // «Запущенные» — первое окно. На Linux перечисление окон не поддержано
+            // (список пуст) — правило не срабатывает, graceful fallback сохранён.
+            var showActionsColumn = vm.ShowActionsColumn;
+            System.Threading.Tasks.Task.Run(() => vm.GetRunningWindowsSafeAll(ib))
+                .ContinueWith(t =>
+                {
+                    var windows = t.Result;
+                    Avalonia.Threading.Dispatcher.UIThread.Post(() =>
+                    {
+                        switch (Services.RunningWindowPlanner.PlanAllWindowsDoubleClick(
+                                    windows.Count, showActionsColumn, nothingAction))
+                        {
+                            case Services.RunningWindowAction.ActivateSingle:
+                                vm.ActivateWindowByHandle(windows[0].Handle);
+                                break;
+                            case Services.RunningWindowAction.ShowPicker:
+                                ShowRunningWindowPicker(vm, windows, placement);
+                                break;
+                        }
+                    });
+                });
+        }
+
+        /// <summary>
+        /// Issue #120: меню выбора открытого окна при нескольких запущенных
+        /// экземплярах Предприятия. Окна уже перечислены вызывающим кодом (вне
+        /// UI-потока); выбор пункта активирует соответствующее окно. Вызывается
+        /// из двойного щелчка строки (LeveledTreeView.ActivateRunningEnterpriseOrLaunch)
+        /// в UI-потоке.
+        /// </summary>
+        internal static void ShowRunningWindowPicker(ViewModels.MainViewModel vm,
+            System.Collections.Generic.IReadOnlyList<Services.RunningWindowInfo> windows, Control placement)
+        {
+            var menu = new Avalonia.Controls.ContextMenu();
+            // Issue #120 (v1.0.1.55, 7OH): меню выбора — в стиле текущей темы
+            // (ModernContextMenu, как у всех контекстных меню программы) и У МЕСТА
+            // указателя (PlacementMode.Pointer), а не у края целевого элемента.
+            menu.Styled(Themes.ControlThemes.ModernContextMenu);
+            menu.PlacementMode = Avalonia.Controls.PlacementMode.Pointer;
+            foreach (var window in windows)
+            {
+                var captured = window;
+                var item = new Avalonia.Controls.MenuItem
+                {
+                    Header = Services.RunningWindowPlanner.FormatWindowTitle(captured)
+                };
+                item.Click += (_, _) => vm.ActivateWindowByHandle(captured.Handle);
+                menu.Items.Add(item);
+            }
+            menu.Open(placement);
+        }
+
+        /// <summary>
+        /// База строки дерева на момент события (issue #97): берётся из DataContext
+        /// элемента, отправившего событие, а не из замыкания на момент построения
+        /// строки. Avalonia переиспользует контейнеры дерева, и захлопнутая в
+        /// замыкание база после пересборки плоского списка (поиск перестраивает
+        /// список на каждый ввод символа) переставала соответствовать строке —
+        /// клик по второй найденной базе открывал данные первой. Для строки узла
+        /// «Закреплённые» DataContext — обёртка PinnedInfobaseItem (issue #301),
+        /// поэтому она разворачивается в реальную базу.
+        /// </summary>
+        private Infobase? ResolveRowBase(object? sender) => (sender as StyledElement)?.DataContext switch
+        {
+            Infobase rowBase => rowBase,
+            ViewModels.PinnedInfobaseItem pinned => pinned.Base,
+            _ => null
+        };
 
         /// <summary>
         /// Номер слота Alt+N у избранной базы. Пусто, если слот не назначен:
@@ -564,12 +944,14 @@ namespace Workspace1C
             {
                 FontSize = UiMetrics.ScaledRowFont(10),
                 FontWeight = FontWeight.Bold,
-                // Цвет подписи в разметке задан числом и одинаков в обеих темах.
-                Foreground = new SolidColorBrush(Color.Parse("#1C1917")),
+                // Issue #61: тёмный текст на плашке избранного — кисть FavoriteTextBrush
+                // (контраст к FavoriteColor по WCAG; раньше фиксированная константа #1C1917,
+                // нечитаемая при тёмных пользовательских схемах).
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Center,
                 IsHitTestVisible = false
             };
+            ThemeBrushes.Bind(text, TextBlock.ForegroundProperty, "FavoriteTextBrush");
 
             // Отступы и минимум плашки ужаты против разметки: там колонка звезды
             // шириной 28 и содержимое кнопки выходит за её край, а WPF ничего
@@ -578,7 +960,7 @@ namespace Workspace1C
             var host = new Border
             {
                 Child = text,
-                CornerRadius = new CornerRadius(3),
+                CornerRadius = new CornerRadius(UiMetrics.RadiusSm),
                 Padding = new Thickness(3, 0, 3, 1),
                 Margin = new Thickness(2, 0, 0, 0),
                 MinWidth = UiMetrics.Scaled(13),
@@ -618,7 +1000,7 @@ namespace Workspace1C
             string activeBrushKey, string stateProperty, Func<bool> isActive,
             string tooltip, string commandPath, Control? trailing = null)
         {
-            var iconHost = IconHelper.MakeIcon(iconKey, UiMetrics.Scaled(14), out var icon);
+            var iconHost = IconHelper.MakeIcon(iconKey, UiMetrics.Scaled(UiMetrics.IconControl), out var icon);
             Control content = iconHost;
             if (trailing is not null)
             {
@@ -674,6 +1056,7 @@ namespace Workspace1C
                 CommandParameter = infobase
             };
             ToolTip.SetTip(button, tooltip);
+            UiAutomation.SetNameFromTip(button);
             // Команда живёт во вьюмодели, а контекстом строки служит сама база,
             // поэтому источник привязки указывается явно.
             button.Bind(Button.CommandProperty, new Binding(commandPath) { Source = _vm });
@@ -681,26 +1064,206 @@ namespace Workspace1C
         }
 
         /// <summary>
-        /// Кнопка действия в колонке «Действия» строки базы: иконка, команда из вьюмодели,
-        /// параметром служит сама информационная база строки.
+        /// Кнопка действия в колонке «Действия» строки базы: значок в круглой
+        /// подложке-кружке (issue #121, v1.0.1.54: единый стиль с индикаторами запуска —
+        /// кружок + подсветка при выделении строки), команда из вьюмодели, параметром
+        /// служит сама информационная база строки. Кнопка выровнена по левому краю колонки.
         /// </summary>
         /// <param name="colorHex">
         /// Явный цвет значка. У автора кнопки строки вторичного цвета, кроме
         /// удаления: оно красное.
         /// </param>
-        private Control RowActionButton(Infobase ib, string iconKey, string commandPath, string tooltip,
-            string? colorHex = null)
+        /// <param name="enterpriseLaunch">
+        /// Кнопка запуска Предприятия (issue #120/#103): подложка и значок показывают
+        /// индикатор занятости — оранжевый (обычный запуск) / синий (/DEBUG) значок,
+        /// зависший процесс — белый значок на красном чипе.
+        /// <summary>
+        /// «Действия только при наведении» (issue #128): привязывает видимость кнопки
+        /// колонки «Действия» к решению чистого <see cref="ActionsHoverPlanner"/>
+        /// (обёртка — <see cref="RowActionHoverVisibilityConverter"/>): кнопка видна,
+        /// когда настройка выключена, курсор над карточкой строки или запущен
+        /// соответствующий режим (для служебной кнопки — только hover).
+        /// </summary>
+        /// <param name="button">Кнопка колонки «Действия» строки базы.</param>
+        /// <param name="card">Карточка строки: её IsPointerOver — курсор над строкой.</param>
+        /// <param name="ib">База строки: источник признака запущенного режима.</param>
+        /// <param name="runningPath">Имя свойства запущенного режима (IsEnterpriseRunning/
+        /// IsConfiguratorRunning) или null для служебной кнопки без индикатора.</param>
+        /// <summary>
+        /// Фиксированный слот кнопки в колонке «Действия» (issue #128,
+        /// v1.0.1.59, 7OH): панель постоянной ширины (кружок 18 px + поля кнопки
+        /// 1,0 с двух сторон). В режиме «Действия только при наведении» скрытая
+        /// (Collapsed) кнопка не освобождает слот — соседние иконки не сдвигаются:
+        /// у строк баз Предприятие всегда первый слот, Конфигуратор — второй.
+        /// Issue #128 (v1.0.1.60, 7OH «для папок подвиг повторить»): тот же слот
+        /// используется и у строк групп — «править» всегда первый слот,
+        /// «удалить» второй; появление/исчезновение кнопок папки не дёргает
+        /// раскладку.
+        /// </summary>
+        /// <param name="button">Кнопка колонки «Действия» (запуск у строк баз,
+        /// править/удалить у строк групп).</param>
+        private static Panel FixedLaunchSlot(Control button)
         {
-            Control glyph;
-            if (colorHex is null)
+            var slot = new Panel
             {
-                glyph = IconHelper.MakeIcon(iconKey, UiMetrics.Scaled(15), "TextSecondaryBrush");
+                Width = UiMetrics.Scaled(20),
+                Height = UiMetrics.Scaled(18)
+            };
+            // Кнопка уже выровнена по левому краю и центру вертикали (RowActionButton).
+            slot.Children.Add(button);
+            return slot;
+        }
+
+        private void BindActionsHoverVisibility(Control button, InfobaseRowCard card, Infobase ib, string? runningPath)
+        {
+            if (_vm is null)
+                return;
+            button.Bind(Visual.IsVisibleProperty, new MultiBinding
+            {
+                Converter = new RowActionHoverVisibilityConverter(),
+                Bindings =
+                {
+                    new Binding(nameof(MainViewModel.ActionsHoverOnly)) { Source = _vm },
+                    new Binding(nameof(InputElement.IsPointerOver)) { Source = card },
+                    runningPath is null
+                        ? new Binding { Source = false }
+                        : new Binding(runningPath) { Source = ib }
+                }
+            });
+        }
+
+        /// <summary>
+        /// «Действия только при наведении» для строки ГРУППЫ (issue #128, v1.0.1.60,
+        /// 7OH «для папок подвиг повторить»): привязывает видимость кнопки («править»/
+        /// «удалить») к решению чистого <see cref="ActionsHoverPlanner"/> (обёртка —
+        /// <see cref="RowActionHoverVisibilityConverter"/>): кнопка видна, когда
+        /// настройка выключена или курсор над строкой группы. У групп нет кнопок
+        /// запуска и чипов-индикаторов запущенных режимов, поэтому третий вход
+        /// конвертера — константа false, как у служебной кнопки очистки кеша в
+        /// строке базы: «видимой без наведения» кнопки у папки не бывает вовсе.
+        /// </summary>
+        /// <param name="button">Кнопка колонки «Действия» строки группы.</param>
+        /// <param name="rowRoot">Корень строки группы (Border-заголовок из
+        /// <see cref="BuildGroupRow"/>): его IsPointerOver — курсор над строкой.</param>
+        private void BindGroupActionsHoverVisibility(Control button, Control rowRoot)
+        {
+            if (_vm is null)
+                return;
+            button.Bind(Visual.IsVisibleProperty, new MultiBinding
+            {
+                Converter = new RowActionHoverVisibilityConverter(),
+                Bindings =
+                {
+                    new Binding(nameof(MainViewModel.ActionsHoverOnly)) { Source = _vm },
+                    new Binding(nameof(InputElement.IsPointerOver)) { Source = rowRoot },
+                    // У групп нет запущенных режимов — чипов-индикаторов без наведения не бывает.
+                    new Binding { Source = false }
+                }
+            });
+        }
+
+        /// </param>
+        private Control RowActionButton(Infobase ib, string iconKey, string commandPath, string tooltip,
+            string? colorHex = null, bool enterpriseLaunch = false, bool configuratorLaunch = false)
+        {
+            // Issue #125 (v1.0.1.58): масштаб значка внутри кружка по набору иконок —
+            // Предприятие (IconPlay) крупнее у Fluent и Material, Конфигуратор
+            // (IconWrench) — только у Material; прочие значки чипов и остальные
+            // наборы — без изменений (кружок 18 px не меняется).
+            var glyphKind = iconKey switch
+            {
+                "IconPlay" => Themes.ChipGlyphKind.Enterprise,
+                "IconWrench" => Themes.ChipGlyphKind.Configurator,
+                _ => Themes.ChipGlyphKind.None
+            };
+            var glyphSize = Themes.ChipGlyphScale.Scale(UiMetrics.Scaled(16), Themes.IconSetState.Instance.Current, glyphKind);
+            Control glyph;
+            if (enterpriseLaunch || configuratorLaunch)
+            {
+                // Issue #120/#103: цвет значка — индикатор запуска: мульти-конвертер
+                // (запущено / статус отклика / отладка). Ручная привязка Fill —
+                // авто-обновление IconHelper по набору иконок отключается.
+                // Issue #120 (v1.0.1.55, 7OH): чип Конфигуратора красится так же, как
+                // чип Предприятия («красит только у предприятия» — исправлено):
+                // запущен — оранжевый значок, зависший процесс — белый на красном чипе.
+                // Issue #107 (v1.0.1.55): значок укрупнён 15 → 16 px — пропорция
+                // кружка 22 px, как у одобренных чипов-индикаторов 18/16.
+                glyph = IconHelper.MakeIcon(iconKey, glyphSize, out var glyphPath);
+                IconHelper.Untrack(glyphPath);
+                glyphPath.Bind(Avalonia.Controls.Shapes.Path.FillProperty, new MultiBinding
+                {
+                    Bindings =
+                    {
+                        configuratorLaunch
+                            ? new Binding(nameof(Infobase.IsConfiguratorRunning)) { Source = ib }
+                            : new Binding(nameof(Infobase.IsEnterpriseRunning)) { Source = ib },
+                        configuratorLaunch
+                            ? new Binding(nameof(Infobase.ConfiguratorRunningStatus)) { Source = ib }
+                            : new Binding(nameof(Infobase.EnterpriseRunningStatus)) { Source = ib },
+                        // У Конфигуратора нет «отладки» — константа false (триггер отладки не сработает).
+                        configuratorLaunch
+                            ? new Binding { Source = false }
+                            : new Binding(nameof(Infobase.IsEnterpriseDebugRunning)) { Source = ib }
+                    },
+                    Converter = new RowActionGlyphBrushConverter()
+                });
             }
             else
             {
-                glyph = IconHelper.MakeIcon(iconKey, UiMetrics.Scaled(15),
-                    new SolidColorBrush(Color.Parse(colorHex)));
+                // Issue #107 (v1.0.1.55): значок укрупнён 15 → 16 px (кружок 22 px),
+                // центрирование задано ниже явно (HorizontalAlignment/VerticalAlignment).
+                glyph = IconHelper.MakeIcon(iconKey, glyphSize,
+                    colorHex is null ? "TextSecondaryBrush" : colorHex);
             }
+
+            glyph.HorizontalAlignment = HorizontalAlignment.Center;
+            glyph.VerticalAlignment = VerticalAlignment.Center;
+
+            // Круглая подложка-кружок (issue #121): единый стиль с чипами индикаторов
+            // запуска (BuildRunningChip, issue #101/#103). Кисти — по выделению строки
+            // и (у кнопки Предприятия) по статусу зависшего процесса.
+            // Issue #121 (v1.0.1.55): кружок уменьшен 22 → 18 px с значком 16 px —
+            // пропорция как у одобренных чипов-индикаторов 18/16 (7OH: «кружки явно
+            // больше, чем надо»); чип перестаёт распирать низкие строки групп.
+            var chip = new Border
+            {
+                Width = UiMetrics.Scaled(18),
+                Height = UiMetrics.Scaled(18),
+                CornerRadius = new CornerRadius(UiMetrics.Scaled(9)),
+                BorderThickness = new Thickness(1),
+                Child = glyph
+            };
+            // Выделение строки: у контейнера TreeViewItem, не у самой базы
+            // (совпадает с выделением фона строки, InfobaseRowCard).
+            var selectedBinding = new Binding("IsSelected")
+            {
+                RelativeSource = new RelativeSource
+                {
+                    Mode = RelativeSourceMode.FindAncestor,
+                    AncestorType = typeof(TreeViewItem)
+                }
+            };
+            // Issue #120 (v1.0.1.55): чип Конфигуратора смотрит на свой статус
+            // (ConfiguratorRunningStatus), чип Предприятия — на свой.
+            var statusBinding = configuratorLaunch
+                ? new Binding(nameof(Infobase.ConfiguratorRunningStatus)) { Source = ib }
+                : new Binding(nameof(Infobase.EnterpriseRunningStatus)) { Source = ib };
+            chip.Bind(Border.BackgroundProperty, new MultiBinding
+            {
+                Bindings = { statusBinding, selectedBinding },
+                Converter = new RowActionChipBrushConverter(),
+                ConverterParameter = enterpriseLaunch
+                    ? RowActionChipBrushConverter.BackgroundParameter
+                    : RowActionChipBrushConverter.BackgroundPlainParameter
+            });
+            chip.Bind(Border.BorderBrushProperty, new MultiBinding
+            {
+                Bindings = { statusBinding, selectedBinding },
+                Converter = new RowActionChipBrushConverter(),
+                ConverterParameter = enterpriseLaunch
+                    ? RowActionChipBrushConverter.BorderParameter
+                    : RowActionChipBrushConverter.BorderPlainParameter
+            });
 
             // Оформление берёт тема IconButton разметки: у автора все пять команд
             // строки идут этим стилем с полем 1,0 (MainWindow.xaml:1282).
@@ -709,22 +1272,68 @@ namespace Workspace1C
             // прозрачный фон её не перебивал.
             var button = new Button
             {
-                Content = glyph,
+                Content = chip,
                 Margin = new Thickness(1, 0),
                 MinWidth = 0,
                 MinHeight = 0,
-                HorizontalAlignment = HorizontalAlignment.Center,
+                // Issue #121: кнопки выровнены по левому краю колонки «Действия».
+                HorizontalAlignment = HorizontalAlignment.Left,
                 VerticalAlignment = VerticalAlignment.Center,
                 CommandParameter = ib
             };
             button.Styled(Themes.ControlThemes.IconButton);
             ToolTip.SetTip(button, tooltip);
+            UiAutomation.SetNameFromTip(button);
             // Команда живёт во вьюмодели, а контекстом строки служит сама база.
             button.Bind(Button.CommandProperty, new Binding(commandPath) { Source = _vm });
             return button;
         }
 
         /// <summary>Объединяет непустые фрагменты в одну строку с разделителем «•».</summary>
+        /// <summary>
+        /// Значок «запущено 1С:Предприятие» — сплошной треугольник Play (Material Design
+        /// «Play»). Прежний IconRunning был кружком с вырезанным треугольником: внутри
+        /// круглого чипа он превращался в «кружок в кружке» и читался мелко (issue #101).
+        /// </summary>
+        internal const string RunningEnterpriseGlyph = "M8,5.14V19.14L19,12.14L8,5.14Z";
+
+        /// <summary>
+        /// Круглый чип-подложка значка режима запуска (issue #101, Вариант 4): 18 px,
+        /// без внутренних полей (значок центруется сам), фон и обводка — по статусу
+        /// отклика процесса через <see cref="RunningChipBrushConverter"/>.
+        /// </summary>
+        private static Border BuildRunningChip(Infobase ib, string visibilityPath, string statusPath, double leftMargin)
+        {
+            var chip = new Border
+            {
+                Width = UiMetrics.Scaled(18),
+                Height = UiMetrics.Scaled(18),
+                CornerRadius = new CornerRadius(UiMetrics.Scaled(9)),
+                VerticalAlignment = VerticalAlignment.Center,
+                BorderThickness = new Thickness(1),
+                Margin = new Thickness(UiMetrics.Scaled(leftMargin), 0, 0, 0)
+            };
+            // issue #101: фон/обводка чипа — по пер-режимному статусу (statusPath),
+            // а не по общему RunningStatus.
+            chip.Bind(Border.BackgroundProperty,
+                new Avalonia.Data.Binding(statusPath)
+                {
+                    Source = ib,
+                    Converter = new RunningChipBrushConverter(),
+                    ConverterParameter = "bg"
+                });
+            chip.Bind(Border.BorderBrushProperty,
+                new Avalonia.Data.Binding(statusPath)
+                {
+                    Source = ib,
+                    Converter = new RunningChipBrushConverter(),
+                    ConverterParameter = "border"
+                });
+            chip.Bind(Visual.IsVisibleProperty,
+                new Avalonia.Data.Binding(visibilityPath) { Source = ib });
+            return chip;
+        }
+
         private static string JoinSegments(params string?[] parts)
         {
             var nonEmpty = parts
@@ -798,7 +1407,7 @@ namespace Workspace1C
             // Значок 28 акцентной кистью и правым полем 10, как в разметке
             // (MainWindow.xaml:1709). Контур привязывается к самому Path внутри
             // холста: у Viewbox такого свойства нет, и привязка молча не работала.
-            var headerIcon = IconHelper.MakeIcon("IconDatabase", UiMetrics.Scaled(28), out var headerIconPath);
+            var headerIcon = IconHelper.MakeIcon("IconDatabase", UiMetrics.Scaled(UiMetrics.IconHeader), out var headerIconPath);
             // Контур задан привязкой — авто-обновление IconHelper отключается, а смену набора
             // иконок привязка ловит сама через IconSetState.Current (0.3.12.60).
             IconHelper.Untrack(headerIconPath);
@@ -851,10 +1460,10 @@ namespace Workspace1C
                 "LaunchEnterpriseCommand",
                 LocalizationManager.T("Main.LaunchEnterpriseTooltip"),
                 primary: true,
-                new (string, string, string?, string?)[]
+                new (string, string, string?, string?, string?)[]
                 {
-                    (LocalizationManager.T("Main.LaunchWithParams"), "LaunchEnterpriseWithParamsCommand", "IconTune", "#0EA5E9"),
-                    (LocalizationManager.T("Main.LaunchWithAuth"), "LaunchEnterpriseWithAuthCommand", "IconAccountKey", "#8B5CF6")
+                    (LocalizationManager.T("Main.LaunchWithParams"), "LaunchEnterpriseWithParamsCommand", "IconTune", "@InfoBrush", _vm?.HotkeyEnterpriseWithParams),
+                    (LocalizationManager.T("Main.LaunchWithAuth"), "LaunchEnterpriseWithAuthCommand", "IconAccountKey", "@PurpleAccentBrush", _vm?.HotkeyEnterpriseWithAuth)
                 });
 
             // Конфигуратор — secondary full-width (без отдельной тяжёлой карточки).
@@ -864,34 +1473,38 @@ namespace Workspace1C
                 "LaunchConfiguratorCommand",
                 LocalizationManager.T("Main.LaunchConfiguratorSectionTooltip"),
                 primary: false,
-                new (string, string, string?, string?)[]
+                new (string, string, string?, string?, string?)[]
                 {
-                    (LocalizationManager.T("Main.LaunchWithParams"), "LaunchConfiguratorWithParamsCommand", "IconTune", "#0EA5E9")
-                });
+                    (LocalizationManager.T("Main.LaunchWithParams"), "LaunchConfiguratorWithParamsCommand", "IconTune", "@InfoBrush", _vm?.HotkeyConfiguratorWithParams),
+                    (LocalizationManager.T("Main.LaunchWithAuth"), "LaunchConfiguratorWithAuthCommand", "IconAccountKey", "@PurpleAccentBrush", _vm?.HotkeyConfiguratorWithAuth)
+                },
+                configuratorButton: true);
 
             // Остальные действия («Очистить кеш», «Изменить настройки», «Удалить»,
             // «Добавить») перенесены в колонку «Действия» строк базы и верхнюю панель
             // команд. Здесь остаются вторичные действия списком.
-            // Под «Действиями» у автора ровно три кнопки: Предприятие, Конфигуратор
-            // и штатный стартер. «Открыть каталог» и «Ярлык на рабочем столе»
-            // у него живут в контекстном меню строки, там они есть и у нас.
-            var starterBlock = BuildActionList(
-                CompactActionButton("IconApplication", LocalizationManager.T("Main.NativeStarter"), "OpenNativeStarterCommand", LocalizationManager.T("Main.NativeStarterTooltipLinux"), "#F59E0B", colorTextToo: false,
-                    iconSize: UiMetrics.Scaled(15), widePadding: new Thickness(8, 6), narrowPadding: new Thickness(6, 8))
-            );
+            // Отдельной кнопки родного стартера 1С больше нет (issue #91): при первом
+            // запуске «1С:Стартер» автоматически переносится в группу «Мои программы»,
+            // где его можно переименовать, скрыть или удалить.
 
             // Переход по ссылке идёт после карточки сессии, как в разметке.
-            var byLinkBlock = BuildActionList(
-                CompactActionButtonBound("IconLink", "OpenByLinkCaption", "OpenInfobaseByLinkCommand", LocalizationManager.T("Main.OpenLinkTooltip"), "#0EA5E9", "IconArrowRight", colorTextToo: false,
-                    iconSize: UiMetrics.Scaled(16), widePadding: new Thickness(14, 11), narrowPadding: new Thickness(6, 8))
-            );
+            // «Перейти по ссылке» открывает диалог ввода ссылки и не требует выбранной
+            // базы, поэтому кнопка активна всегда (подсказку задаёт CompactActionButtonBound).
+            var byLinkButton = CompactActionButtonBound("IconLink", "OpenByLinkCaption", "OpenInfobaseByLinkCommand",
+                LocalizationManager.T("Main.OpenLinkTooltip"), "@InfoBrush", "IconArrowRight", colorTextToo: false,
+                iconSize: UiMetrics.Scaled(16), widePadding: new Thickness(14, 0), narrowPadding: new Thickness(6, 0));
+            var byLinkBlock = BuildActionList(byLinkButton);
 
             // Бейджи «Избранное» и «Закреплено», как в разметке WPF: цвета там
             // заданы явно и одинаковы в обеих темах, поэтому берутся числом.
             var badges = new WrapPanel { Margin = new Thickness(0, 0, 0, 12) };
 
-            var favoriteBadge = Badge("#FEF3C7");
-            favoriteBadge.Child = BadgeContent("IconStar", "#F59E0B", textBinding:
+            // Аудит UI P2b: фон и текст бейджа «Избранное» — theme-кисти
+            // FavoriteBadgeBrush/FavoriteBadgeTextBrush с вариантами Light/Dark,
+            // а не жёсткий #FEF3C7, который «светился» в тёмной теме.
+            var favoriteBadge = Badge(null);
+            ThemeBrushes.Bind(favoriteBadge, Border.BackgroundProperty, "FavoriteBadgeBrush");
+            favoriteBadge.Child = BadgeContent("IconStar", "@WarningBrush", textBinding:
                 new MultiBinding
                 {
                     StringFormat = "{0} {1}",
@@ -900,13 +1513,16 @@ namespace Workspace1C
                         new Binding { Source = LocalizationManager.T("Main.Favorites") },
                         new Binding("SelectedInfobase.FavoriteHotkeyDisplay")
                     }
-                }, themeBrushKey: "FavoriteBrush");
+                }, themeBrushKey: "FavoriteBadgeTextBrush");
             favoriteBadge.Bind(Control.IsVisibleProperty, new Binding("SelectedInfobase.IsFavorite"));
             badges.Children.Add(favoriteBadge);
 
+            // Плашка закрепления (аудит UI, п. 2.5): фон и текст берутся из темы
+            // (PinnedBadgeBrush/PinnedBadgeTextBrush), а не из фиксированных светлых цветов.
             var pinnedBadge = Badge("#EDE9FE");
-            pinnedBadge.Child = BadgeContent("IconPin", "#8B5CF6", "#5B21B6",
-                new Binding { Source = LocalizationManager.T("Main.PinnedLabel") });
+            ThemeBrushes.Bind(pinnedBadge, Border.BackgroundProperty, "PinnedBadgeBrush");
+            pinnedBadge.Child = BadgeContent("IconPin", "@PurpleAccentBrush", null,
+                new Binding { Source = LocalizationManager.T("Main.PinnedLabel") }, "PinnedBadgeTextBrush");
             pinnedBadge.Bind(Control.IsVisibleProperty, new Binding("SelectedInfobase.IsPinned"));
             badges.Children.Add(pinnedBadge);
 
@@ -936,23 +1552,38 @@ namespace Workspace1C
             tagsBlock.Children.Add(tagsHeader);
             tagsBlock.Children.Add(tagsList);
 
-            // Информация о подключении.
+            // Информация о подключении (issue #138, 1.0.1.84): строки строятся по виду
+            // базы (ConnectionInfoPresenter), поэтому у файловых и веб-баз нет
+            // дублирования пути, а заголовки соответствуют типу подключения.
             // Блок сведений подчинён переключателю подробностей правой панели,
             // как в WPF: там по нему прячется та же таблица.
             var connectionLabel = SectionLabel(LocalizationManager.T("Main.SectionConnInfo"));
-            var connectionCard = PlainCard(
-                DetailRow(LocalizationManager.T("Main.Type"), new Binding("SelectedInfobase.ConnectionTypeDisplay")),
-                DetailRow(LocalizationManager.T("Main.ServerPath"), new Binding("SelectedInfobase.ConnectionPathDisplay")),
-                DetailRow(LocalizationManager.T("Column.ServerBase"), new Binding("SelectedInfobase.ServerDatabaseDisplay")),
-                DetailRow(LocalizationManager.T("Main.ConnectionString"), new Binding("SelectedInfobase.ConnectionStringDisplay")),
-                DetailRow(LocalizationManager.T("Main.Platform"), new Binding("SelectedInfobase.PlatformVersion")),
-                DetailRow(LocalizationManager.T("Main.LaunchMode"), new Binding("SelectedInfobase.ParsedLaunchMode")),
-                DetailRow(LocalizationManager.T("Main.Client"), new Binding("SelectedInfobase.ClientTypeDisplay")),
-                DetailRow(LocalizationManager.T("Main.Bitness"), new Binding("SelectedInfobase.ArchitectureDisplay")),
-                DetailRow(LocalizationManager.T("Main.Parameters"), new Binding("SelectedInfobase.LaunchParameters")),
-                DetailRow(LocalizationManager.T("Main.LastLaunch"), new Binding("SelectedInfobase.LastLaunchDisplay")),
-                DetailRow(LocalizationManager.T("Main.CacheSize"), new Binding("SelectedInfobase.CacheSizeDisplay")),
-                DetailRow(LocalizationManager.T("Column.Configuration"), new Binding("SelectedInfobase.ConfigurationDisplay")));
+
+            // Кнопка «Открыть каталог» рядом с заголовком — только для файловой базы
+            // (issue #138, 1.0.1.84); видимостью управляет ShowOpenFolderLink.
+            var openFolderButton = new Button
+            {
+                Content = LocalizationManager.T("Main.ConnectionInfo.OpenFolder"),
+                Padding = new Thickness(10, 3),
+                FontSize = UiMetrics.ScaledFont(11)
+            };
+            openFolderButton.Styled(ControlThemes.SecondaryButton);
+            openFolderButton.Bind(Control.IsVisibleProperty, new Binding("ShowOpenFolderLink"));
+            openFolderButton.Bind(Button.CommandProperty, new Binding("OpenInfobaseFolderCommand"));
+
+            var connectionHeader = new Grid();
+            connectionHeader.ColumnDefinitions.Add(new ColumnDefinition(new GridLength(1, GridUnitType.Star)));
+            connectionHeader.ColumnDefinitions.Add(new ColumnDefinition(GridLength.Auto));
+            Grid.SetColumn(connectionLabel, 0);
+            Grid.SetColumn(openFolderButton, 1);
+            connectionHeader.Children.Add(connectionLabel);
+            connectionHeader.Children.Add(openFolderButton);
+
+            var connectionCard = PlainCard(new ItemsControl
+            {
+                ItemsSource = _vm?.ConnectionInfoFields,
+                ItemTemplate = new FuncDataTemplate<ConnectionInfoFieldInfo>((row, _) => BuildConnectionInfoRow(row))
+            });
             connectionCard.Bind(Control.IsVisibleProperty, new Binding("ShowConnectionInfo"));
 
             // Блок «Текущая сессия»: значения действуют только на следующий запуск.
@@ -978,13 +1609,13 @@ namespace Workspace1C
             // в WPF они лежат внутри сворачиваемого блока подробностей, а здесь висели
             // над кнопками запуска в узкой панели, где их принимали за артефакты.
             badges.Bind(Control.IsVisibleProperty, new Binding("ShowConnectionInfo"));
-            connectionLabel.Bind(Control.IsVisibleProperty, new Binding("ShowConnectionInfo"));
+            connectionHeader.Bind(Control.IsVisibleProperty, new Binding("ShowConnectionInfo"));
             descriptionLabel.Bind(Control.IsVisibleProperty, new Binding("ShowConnectionInfo"));
             desc.Bind(Control.IsVisibleProperty, new Binding("ShowConnectionInfo"));
             tagsBlock.Bind(Control.IsVisibleProperty, new Binding("ShowConnectionInfo"));
 
             panel.Children.Add(badges);
-            panel.Children.Add(connectionLabel);
+            panel.Children.Add(connectionHeader);
             panel.Children.Add(connectionCard);
             panel.Children.Add(descriptionLabel);
             panel.Children.Add(desc);
@@ -1014,7 +1645,9 @@ namespace Workspace1C
 
             panel.Children.Add(launchEnterpriseBlock);
             panel.Children.Add(launchConfiguratorBlock);
-            panel.Children.Add(starterBlock);
+            // Группа «Мои программы» (issue #91): свои программы под кнопками запуска
+            // конфигуратора; скрыта, если программ нет.
+            panel.Children.Add(BuildCustomProgramsBlock());
 
             // Линия между запуском и остальными действиями (MainWindow.xaml:2097).
             var afterStarterSeparator = new Border
@@ -1043,16 +1676,325 @@ namespace Workspace1C
             panel.Children.Add(exitSeparator);
 
             // Выход — компактная кнопка внизу, без лишней «карточки».
-            // «Выход» у автора красный, #DC2626 в обеих темах.
+            // Аудит UI, P1-3 (1.0.1.90): «Выход» нейтральный — красный в продукте
+            // означает удаление/ошибку, поэтому цвет берётся из темы, без #DC2626.
             var exitBtn = CompactActionButton("IconExitToApp", LocalizationManager.T("Main.Exit"), "ExitCommand",
-                LocalizationManager.T("Main.ExitTooltip"), "#DC2626", "IconClose",
-                iconSize: UiMetrics.Scaled(16), widePadding: new Thickness(14, 11), narrowPadding: new Thickness(6, 8));
+                LocalizationManager.T("Main.ExitTooltip"), colorHex: null, trailingIconKey: "IconClose",
+                iconSize: UiMetrics.Scaled(16), widePadding: new Thickness(14, 0), narrowPadding: new Thickness(6, 0));
             // Нижний отступ обязателен: без него последний элемент не попадает
             // в прокручиваемую высоту целиком и снизу остаётся видна только рамка.
             exitBtn.Margin = new Thickness(0, UiMetrics.ActionGridGap, 0, UiMetrics.ActionGridGap);
             panel.Children.Add(exitBtn);
 
             return panel;
+        }
+
+        /// <summary>
+        /// Переключатель «Уведомлять о длительных операциях» (issue #131): колокольчик
+        /// в подвале главного окна рядом с кнопкой «Текущая сессия». Уведомления
+        /// включены — акцентный колокольчик, выключены — перечёркнутый колокольчик
+        /// цвета текста подвала. Клик переключает и сохраняет настройку; подсказка
+        /// отражает состояние.
+        /// </summary>
+        private static Control BuildLongOperationAlarmToggle()
+        {
+            // Две копии одной геометрии: цвет зависит от состояния, а кисть каждой
+            // копии остаётся привязкой к ресурсу темы и меняется вместе со схемой.
+            var bellOn = IconHelper.MakeIcon("Pack.BellOutline", UiMetrics.Scaled(UiMetrics.IconToolbar), "AccentBrush");
+            var bellOff = IconHelper.MakeIcon("Pack.BellOutline", UiMetrics.Scaled(UiMetrics.IconToolbar), "SidebarTextBrush");
+            var cross = new Avalonia.Controls.Shapes.Line
+            {
+                StartPoint = new Point(2, 16),
+                EndPoint = new Point(16, 2),
+                StrokeThickness = 1.6,
+                StrokeLineCap = PenLineCap.Round
+            };
+            // Аудит UI P0-5: цвет перечёркивания — ErrorBrush темы, не жёсткий #DC2626.
+            ThemeBrushes.Bind(cross, Avalonia.Controls.Shapes.Shape.StrokeProperty, "ErrorBrush");
+
+            var content = new Grid
+            {
+                Width = 18,
+                Height = 18,
+                Children = { bellOn, bellOff, cross }
+            };
+
+            var toggle = new ToggleButton
+            {
+                Content = content,
+                Width = 28,
+                Height = 28,
+                Padding = new Thickness(0),
+                Background = Brushes.Transparent,
+                BorderThickness = new Thickness(0),
+                VerticalAlignment = VerticalAlignment.Center,
+                Cursor = new Cursor(StandardCursorType.Hand)
+            };
+
+            // В подвале не нужна «залитая» кнопка темы Fluent при включении: как у
+            // соседних значковых кнопок, только подсветка при наведении.
+            Border? surface = null;
+            IBrush hoverBrush = Brushes.Transparent;
+            var hovered = false;
+
+            void ApplySurface()
+                => surface?.SetValue(Border.BackgroundProperty, hovered ? hoverBrush : (IBrush)Brushes.Transparent);
+
+            toggle.Theme = new ControlTheme(typeof(ToggleButton))
+            {
+                Setters =
+                {
+                    new Setter(TemplatedControl.TemplateProperty, new FuncControlTemplate<ToggleButton>((_, _) =>
+                    {
+                        surface = new Border
+                        {
+                            Background = Brushes.Transparent,
+                            BorderThickness = new Thickness(0),
+                            CornerRadius = new CornerRadius(UiMetrics.RadiusLg),
+                            Padding = new Thickness(4)
+                        };
+                        var presenter = new ContentPresenter
+                        {
+                            HorizontalAlignment = HorizontalAlignment.Center,
+                            VerticalAlignment = VerticalAlignment.Center
+                        };
+                        presenter[!ContentPresenter.ContentProperty] = new TemplateBinding(ContentControl.ContentProperty);
+                        surface.Child = presenter;
+                        return surface;
+                    }))
+                }
+            };
+
+            ThemeBrushes.Observe(toggle, "SidebarHoverBrush", brush =>
+            {
+                hoverBrush = brush;
+                ApplySurface();
+            });
+            toggle.PointerEntered += (_, _) => { hovered = true; ApplySurface(); };
+            toggle.PointerExited += (_, _) => { hovered = false; ApplySurface(); };
+
+            toggle.Bind(ToggleButton.IsCheckedProperty,
+                new Binding("LongOperationNotificationsEnabled") { Mode = BindingMode.TwoWay });
+            // Подсказка — вычисляемое свойство VM (issue #131): конвертер по
+            // IsChecked/настройке не пересчитывался при смене языка и расходился
+            // с поведением WPF-версии.
+            toggle.Bind(ToolTip.TipProperty, new Binding("LongOperationAlarmTooltip"));
+
+            var isOn = new Avalonia.Data.Converters.FuncValueConverter<bool?, bool>(value => value == true);
+            var isOff = new Avalonia.Data.Converters.FuncValueConverter<bool?, bool>(value => value != true);
+            bellOn.Bind(Visual.IsVisibleProperty, new Binding("IsChecked") { Source = toggle, Converter = isOn });
+            bellOff.Bind(Visual.IsVisibleProperty, new Binding("IsChecked") { Source = toggle, Converter = isOff });
+            cross.Bind(Visual.IsVisibleProperty, new Binding("IsChecked") { Source = toggle, Converter = isOff });
+            return toggle;
+        }
+
+        /// <summary>
+        /// Группа «Мои программы» (issue #91): под кнопками запуска конфигуратора —
+        /// заголовок с шестерёнкой (открывает редактор группы) и две формы отображения,
+        /// переключаемые настройкой: «Списком» — полноширинные кнопки «иконка + подпись»
+        /// (как родной стартер 1С), «Иконками» — квадратные кнопки в строку с переносом.
+        /// Issue #158: группа видна всегда — даже когда программ нет; в этом случае
+        /// показывается подсказка «Добавьте программу» и кнопка настройки.
+        /// </summary>
+        private Control BuildCustomProgramsBlock()
+        {
+            var root = new StackPanel { Spacing = 0 };
+
+            // Заголовок группы + быстрый переход в настройки (шестерёнка).
+            var header = new Grid { Margin = new Thickness(0, 4, 0, 2) };
+            header.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var label = new TextBlock
+            {
+                Text = LocalizationManager.T("Launch.CustomPrograms.Header"),
+                FontSize = UiMetrics.ScaledFont(11),
+                FontWeight = FontWeight.SemiBold,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            ThemeBrushes.Bind(label, TextBlock.ForegroundProperty, "TextSecondaryColorBrush");
+            header.Children.Add(label);
+
+            var gear = new Button
+            {
+                // Issue #158: в наборах иконок нет ключа IconCog, резолвер откатывался
+                // на «папку». Шестерёнка настроек — существующий ключ IconSettings.
+                Content = IconHelper.MakeIcon("IconSettings", UiMetrics.IconControl, "TextSecondaryBrush"),
+                Width = 24,
+                MinWidth = 24,
+                Padding = new Thickness(0),
+                Background = Brushes.Transparent,
+                BorderThickness = new Thickness(0),
+                HorizontalAlignment = HorizontalAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Center,
+                Cursor = new Cursor(StandardCursorType.Hand)
+            };
+            gear.Bind(Button.CommandProperty, new Binding("ShowCustomProgramsSettingsCommand"));
+            ToolTip.SetTip(gear, LocalizationManager.T("Launch.CustomPrograms.SettingsTooltip"));
+            Grid.SetColumn(gear, 1);
+            header.Children.Add(gear);
+            root.Children.Add(header);
+
+            // Режим «Списком»: полноширинные кнопки «иконка + подпись».
+            var listView = new ItemsControl();
+            listView.Bind(ItemsControl.ItemsSourceProperty, new Binding("CustomPrograms"));
+            // Issue #158: список виден только при наличии программ (пустая группа
+            // показывает подсказку и кнопку настройки вместо пустого ItemsControl).
+            listView.Bind(Control.IsVisibleProperty, new Binding("CustomProgramsListView"));
+            listView.ItemTemplate = new FuncDataTemplate<CustomProgram>(
+                (program, _) => CreateCustomProgramListButton(program));
+            root.Children.Add(listView);
+
+            // Режим «Иконками»: квадратные кнопки в строку с переносом, подсказка — имя.
+            var iconsView = new ItemsControl
+            {
+                Margin = new Thickness(0, 0, 0, 4),
+                ItemsPanel = new FuncTemplate<Panel?>(() => new WrapPanel())
+            };
+            iconsView.Bind(ItemsControl.ItemsSourceProperty, new Binding("CustomPrograms"));
+            iconsView.Bind(Control.IsVisibleProperty, new Binding("CustomProgramsIconsView"));
+            iconsView.ItemTemplate = new FuncDataTemplate<CustomProgram>(
+                (program, _) => CreateCustomProgramIconButton(program));
+            root.Children.Add(iconsView);
+
+            // Issue #158: пустая группа — подсказка «Добавьте программу» и кнопка
+            // настройки, чтобы группа была полезной и без установленной 1С/стартера.
+            var empty = new StackPanel
+            {
+                Spacing = 4,
+                Margin = new Thickness(0, 2, 0, 6)
+            };
+            empty.Bind(Control.IsVisibleProperty, new Binding("ShowCustomProgramsEmptyHint"));
+
+            var emptyHint = new TextBlock
+            {
+                Text = LocalizationManager.T("Launch.CustomPrograms.EmptyHint"),
+                FontSize = UiMetrics.ScaledFont(12),
+                TextWrapping = TextWrapping.Wrap
+            };
+            ThemeBrushes.Bind(emptyHint, TextBlock.ForegroundProperty, "TextSecondaryColorBrush");
+            empty.Children.Add(emptyHint);
+
+            var emptySettings = new Button
+            {
+                Content = LocalizationManager.T("Launch.CustomPrograms.SettingsButton"),
+                Padding = new Thickness(10, 5),
+                HorizontalAlignment = HorizontalAlignment.Left,
+                Cursor = new Cursor(StandardCursorType.Hand)
+            };
+            emptySettings.Styled(ControlThemes.ModernButton);
+            emptySettings.Bind(Button.CommandProperty, new Binding("ShowCustomProgramsSettingsCommand"));
+            ToolTip.SetTip(emptySettings, LocalizationManager.T("Launch.CustomPrograms.SettingsTooltip"));
+            empty.Children.Add(emptySettings);
+            root.Children.Add(empty);
+
+            return root;
+        }
+
+        /// <summary>Кнопка программы в режиме «Списком»: иконка + имя, клик — запуск.</summary>
+        private Control CreateCustomProgramListButton(CustomProgram program)
+        {
+            var content = new Grid
+            {
+                ColumnSpacing = 6,
+                VerticalAlignment = VerticalAlignment.Center,
+                HorizontalAlignment = HorizontalAlignment.Stretch
+            };
+            content.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            content.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            content.Children.Add(CreateCustomProgramIcon(program, UiMetrics.ActionIconSize));
+
+            var name = new TextBlock
+            {
+                Text = program.Name,
+                FontSize = UiMetrics.ActionFontSize,
+                FontWeight = FontWeight.Medium,
+                VerticalAlignment = VerticalAlignment.Center,
+                TextTrimming = TextTrimming.CharacterEllipsis
+            };
+            ThemeBrushes.Bind(name, TextBlock.ForegroundProperty, "TextPrimaryColorBrush");
+            Grid.SetColumn(name, 1);
+            content.Children.Add(name);
+
+            var button = new PanelButton(
+                "CardBackgroundBrush",
+                "ItemHoverBrush",
+                "ItemHoverBrush",
+                "BorderColorBrush",
+                new CornerRadius(UiMetrics.RadiusMd))
+            {
+                Content = content,
+                HorizontalContentAlignment = HorizontalAlignment.Stretch,
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                // Карточка «1С:Стартер»/«Мои программы» выровнена с кнопками панели
+                // и остаётся нейтральной: фон карточки + контур (аудит UI, P1-3).
+                Height = UiMetrics.ActionPanelButtonHeight,
+                MinHeight = UiMetrics.ActionPanelButtonHeight,
+                Padding = new Thickness(UiMetrics.ActionButtonPadH, UiMetrics.ActionButtonPadV),
+                Margin = new Thickness(0, 0, 0, UiMetrics.ActionGridGap)
+            };
+            BindActionPadding(button, new Thickness(8, 6), new Thickness(6, 8));
+            ToolTip.SetTip(button, program.FilePath);
+            BindCustomProgramLaunch(button, program);
+            return button;
+        }
+
+        /// <summary>Кнопка программы в режиме «Иконками»: квадрат с иконкой и подсказкой-именем.</summary>
+        private Control CreateCustomProgramIconButton(CustomProgram program)
+        {
+            var button = new PanelButton(
+                "CardBackgroundBrush",
+                "ItemHoverBrush",
+                "ItemHoverBrush",
+                "BorderColorBrush",
+                new CornerRadius(UiMetrics.RadiusMd))
+            {
+                Content = CreateCustomProgramIcon(program, UiMetrics.Scaled(24)),
+                Width = UiMetrics.Scaled(40),
+                Height = UiMetrics.Scaled(40),
+                Padding = new Thickness(0),
+                Margin = new Thickness(0, 0, 4, 4),
+                HorizontalContentAlignment = HorizontalAlignment.Center,
+                VerticalContentAlignment = VerticalAlignment.Center,
+                Cursor = new Cursor(StandardCursorType.Hand)
+            };
+            ToolTip.SetTip(button, program.Name);
+            BindCustomProgramLaunch(button, program);
+            return button;
+        }
+
+        /// <summary>
+        /// Иконка программы (issue #91): при включённой галочке «Иконка из файла» —
+        /// картинка из файла, иначе основная иконка исполняемого файла (на Linux
+        /// не извлекается — стандартная иконка группы). Картинки кэшируются, поэтому
+        /// файл не читается на каждую перерисовку панели.
+        /// </summary>
+        private static Control CreateCustomProgramIcon(CustomProgram program, double size)
+        {
+            var source = Workspace1C.Converters.CustomProgramIconSource.Load(program);
+            if (source is not null)
+            {
+                return new Image
+                {
+                    Source = source,
+                    Width = size,
+                    Height = size,
+                    Stretch = Stretch.Uniform
+                };
+            }
+            // Нет иконки (галочка снята и извлечь не удалось, файл нечитаем) —
+            // стандартная иконка группы; панель не падает. Жёлтый WarningBrush
+            // оставлен только семантическим предупреждениям (аудит UI, P1-3).
+            return IconHelper.MakeIcon("IconApplication", size, "TextSecondaryBrush");
+        }
+
+        /// <summary>Привязывает кнопку программы к команде запуска (issue #91).</summary>
+        private void BindCustomProgramLaunch(Button button, CustomProgram program)
+        {
+            if (_vm is null)
+                return;
+            button.Command = _vm.LaunchCustomProgramCommand;
+            button.CommandParameter = program;
         }
 
         /// <summary>
@@ -1092,17 +2034,26 @@ namespace Workspace1C
             string? colorHex = null, string? trailingIconKey = null, bool colorTextToo = true,
             double? iconSize = null, Thickness? widePadding = null, Thickness? narrowPadding = null)
         {
+            // Фон карточки + hover вместо SecondaryButton*: в тёмной теме кисти
+            // SecondaryButton* светлые (#FFF3CD), и подложка кнопок «1С:Стартер»,
+            // «По ссылке», «Выход» не читалась на тёмном фоне (issue #107). Контракт
+            // вторичной кнопки — как у ModalWindowBase.BuildCancelActionButton:
+            // фон карточки, контур и текст темы.
             var btn = new PanelButton(
-                "SecondaryButtonBackgroundBrush",
-                "SecondaryButtonHoverBrush",
-                "SecondaryButtonPressedBrush",
+                "CardBackgroundBrush",
+                "ItemHoverBrush",
+                "ItemHoverBrush",
                 "BorderColorBrush",
                 new CornerRadius(UiMetrics.RadiusMd))
             {
-                Content = CompactIconAndText(iconKey, text, "ButtonTextBrush", colorHex: colorHex, trailingIconKey: trailingIconKey, colorTextToo: colorTextToo, iconSize: iconSize),
+                // Подпись и значок вторичной кнопки панели действий берут основной цвет
+                // темы (TextPrimaryColorBrush), а не ButtonTextBrush: последний чёрный
+                // в обеих темах и на тёмной подложке карточки не читается (issue #26).
+                Content = CompactIconAndText(iconKey, text, "TextPrimaryColorBrush", colorHex: colorHex, trailingIconKey: trailingIconKey, colorTextToo: colorTextToo, iconSize: iconSize),
                 HorizontalContentAlignment = HorizontalAlignment.Stretch,
                 HorizontalAlignment = HorizontalAlignment.Stretch,
-                MinHeight = UiMetrics.ActionButtonMinHeight,
+                Height = UiMetrics.ActionPanelButtonHeight,
+                MinHeight = UiMetrics.ActionPanelButtonHeight,
                 Padding = new Thickness(UiMetrics.ActionButtonPadH, UiMetrics.ActionButtonPadV),
                 Margin = new Thickness(0)
             };
@@ -1128,6 +2079,22 @@ namespace Workspace1C
         }
 
         /// <summary>
+        /// Аудит UI, P1-3 (1.0.1.90): кнопки запуска доступны только при выбранной базе.
+        /// При отсутствии выбора — disabled и подсказка «Выберите информационную базу»;
+        /// подсказка показывается и у недоступной кнопки.
+        /// </summary>
+        private static void BindActionAvailability(Control control, string enabledTooltip)
+        {
+            control.Bind(InputElement.IsEnabledProperty, new Binding("IsInfobaseSelected"));
+            control.Bind(ToolTip.TipProperty, new Binding("IsInfobaseSelected")
+            {
+                Converter = new Avalonia.Data.Converters.FuncValueConverter<bool, string>(
+                    selected => selected ? enabledTooltip : LocalizationManager.T("Main.SelectInfobaseHint"))
+            });
+            ToolTip.SetShowOnDisabled(control, true);
+        }
+
+        /// <summary>
         /// Вариант кнопки действия с подписью из привязки: нужен там, где текст
         /// меняется по состоянию, как короткая подпись открытия по ссылке.
         /// </summary>
@@ -1135,17 +2102,20 @@ namespace Workspace1C
             string? colorHex = null, string? trailingIconKey = null, bool colorTextToo = true,
             double? iconSize = null, Thickness? widePadding = null, Thickness? narrowPadding = null)
         {
+            // Фон карточки + hover вместо SecondaryButton* (issue #107, см.
+            // комментарий в CompactActionButton).
             var btn = new PanelButton(
-                "SecondaryButtonBackgroundBrush",
-                "SecondaryButtonHoverBrush",
-                "SecondaryButtonPressedBrush",
+                "CardBackgroundBrush",
+                "ItemHoverBrush",
+                "ItemHoverBrush",
                 "BorderColorBrush",
                 new CornerRadius(UiMetrics.RadiusMd))
             {
-                Content = CompactIconAndText(iconKey, "", "ButtonTextBrush", textPath, colorHex, trailingIconKey, colorTextToo, iconSize),
+                Content = CompactIconAndText(iconKey, "", "TextPrimaryColorBrush", textPath, colorHex, trailingIconKey, colorTextToo, iconSize),
                 HorizontalContentAlignment = HorizontalAlignment.Stretch,
                 HorizontalAlignment = HorizontalAlignment.Stretch,
-                MinHeight = UiMetrics.ActionButtonMinHeight,
+                Height = UiMetrics.ActionPanelButtonHeight,
+                MinHeight = UiMetrics.ActionPanelButtonHeight,
                 Padding = new Thickness(UiMetrics.ActionButtonPadH, UiMetrics.ActionButtonPadV),
                 Margin = new Thickness(0)
             };
@@ -1180,7 +2150,7 @@ namespace Workspace1C
             else
             {
                 sp.Children.Add(IconHelper.MakeIcon(iconKey, iconSize ?? UiMetrics.ActionIconSize,
-                    new SolidColorBrush(Color.Parse(colorHex))));
+                    SpecBrush(colorHex)));
             }
             var tb = new TextBlock
             {
@@ -1196,7 +2166,7 @@ namespace Workspace1C
             if (colorHex is null || !colorTextToo)
                 ThemeBrushes.Bind(tb, TextBlock.ForegroundProperty, brushKey);
             else
-                tb.Foreground = new SolidColorBrush(Color.Parse(colorHex));
+                tb.Foreground = SpecBrush(colorHex);
             if (textPath is not null)
                 tb.Bind(TextBlock.TextProperty, new Binding(textPath));
             Grid.SetColumn(tb, 1);
@@ -1210,9 +2180,9 @@ namespace Workspace1C
                 var trailingHost = IconHelper.MakeIcon(trailingIconKey, 12, out var trailing);
                 trailingHost.Opacity = 0.75;
                 if (colorTextToo && colorHex is not null)
-                    trailing.Fill = new SolidColorBrush(Color.Parse(colorHex));
+                    trailing.Fill = SpecBrush(colorHex);
                 else
-                    ThemeBrushes.Bind(trailing, Avalonia.Controls.Shapes.Path.FillProperty, "ButtonTextBrush");
+                    ThemeBrushes.Bind(trailing, Avalonia.Controls.Shapes.Path.FillProperty, brushKey);
                 trailingHost.Bind(Control.IsVisibleProperty, new Binding("ShowRightPanelDetails"));
                 Grid.SetColumn(trailingHost, 2);
                 sp.Children.Add(trailingHost);
@@ -1280,12 +2250,14 @@ namespace Workspace1C
                 Margin = new Thickness(0, 0, 0, 8)
             };
             clientOptions.Children.Add(
-                SessionOption(LocalizationManager.T("Main.SessionClientAuto"), "SessionClient", "IsSessionClientAuto"));
+                SessionOption(LocalizationManager.T("Main.SessionClientAutoFull"), "SessionClient", "IsSessionClientAuto"));
             clientOptions.Children.Add(
                 SessionOption(LocalizationManager.T("Main.SessionClientOrdinary"), "SessionClient", "IsSessionClientOrdinary"));
+            // Тултипа «Полный клиент…» нет (issue #45). Подписи радиокнопок — краткие, без
+            // скобок (1.0.0.53); детали режима клиента (формы, ключи запуска) — только в
+            // подсказке «?» (Main.CurrentSessionHelp).
             clientOptions.Children.Add(
-                SessionOption(LocalizationManager.T("Main.SessionClientThickManaged"), "SessionClient", "IsSessionClientThick",
-                    LocalizationManager.T("Main.SessionThickManagedTooltip")));
+                SessionOption(LocalizationManager.T("Main.SessionClientThickManaged"), "SessionClient", "IsSessionClientThick"));
             clientOptions.Children.Add(
                 SessionOption(LocalizationManager.T("Main.SessionClientThin"), "SessionClient", "IsSessionClientThin"));
 
@@ -1309,11 +2281,105 @@ namespace Workspace1C
                 archOptions);
 
             var card = SectionCard(LocalizationManager.T("Main.CurrentSession"), "Main.CurrentSessionHelp",
+                SessionPinToggle(),
                 hint,
                 options);
 
             card.Bind(Control.IsVisibleProperty, new Binding("ShowSessionLaunchPanel"));
             return card;
+        }
+
+        /// <summary>
+        /// «Скрепка» блока «Текущая сессия» (issue #156, A2): включена — выбранные
+        /// значения не сбрасываются после успешного запуска «Предприятия» (S2);
+        /// отжата — после запуска возвращается «Авто» (S1). Состояние только
+        /// runtime, в настройки не пишется и при перезапуске всегда отжато (S3).
+        /// Оформление повторяет значковые переключатели подвала: прозрачный фон,
+        /// подсветка при наведении, акцентная иконка во включённом состоянии —
+        /// паритет с WPF-стилем ToolbarToggleButton.
+        /// </summary>
+        private static Control SessionPinToggle()
+        {
+            // Две копии одной геометрии, как у колокольчика уведомлений: цвет зависит
+            // от состояния, а кисть каждой копии остаётся привязкой к ресурсу темы
+            // и меняется вместе со схемой.
+            var pinOn = IconHelper.MakeIcon("IconPin", UiMetrics.Scaled(14), "AccentBrush");
+            var pinOff = IconHelper.MakeIcon("IconPin", UiMetrics.Scaled(14), "TextSecondaryBrush");
+
+            var content = new Grid
+            {
+                Width = UiMetrics.Scaled(14),
+                Height = UiMetrics.Scaled(14),
+                Children = { pinOn, pinOff }
+            };
+
+            var toggle = new ToggleButton
+            {
+                Content = content,
+                Width = UiMetrics.Scaled(22),
+                Height = UiMetrics.Scaled(22),
+                Padding = new Thickness(0),
+                Background = Brushes.Transparent,
+                BorderThickness = new Thickness(0),
+                HorizontalAlignment = HorizontalAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Top,
+                Cursor = new Cursor(StandardCursorType.Hand)
+            };
+
+            // В заголовке карточки не нужна «залитая» кнопка Fluent при включении:
+            // как у соседних значковых кнопок, только подсветка при наведении.
+            Border? surface = null;
+            IBrush hoverBrush = Brushes.Transparent;
+            var hovered = false;
+
+            void ApplySurface()
+                => surface?.SetValue(Border.BackgroundProperty, hovered ? hoverBrush : (IBrush)Brushes.Transparent);
+
+            toggle.Theme = new ControlTheme(typeof(ToggleButton))
+            {
+                Setters =
+                {
+                    new Setter(TemplatedControl.TemplateProperty, new FuncControlTemplate<ToggleButton>((_, _) =>
+                    {
+                        surface = new Border
+                        {
+                            Background = Brushes.Transparent,
+                            BorderThickness = new Thickness(0),
+                            CornerRadius = new CornerRadius(6),
+                            Padding = new Thickness(3)
+                        };
+                        var presenter = new ContentPresenter
+                        {
+                            HorizontalAlignment = HorizontalAlignment.Center,
+                            VerticalAlignment = VerticalAlignment.Center
+                        };
+                        presenter[!ContentPresenter.ContentProperty] = new TemplateBinding(ContentControl.ContentProperty);
+                        surface.Child = presenter;
+                        return surface;
+                    }))
+                }
+            };
+
+            ThemeBrushes.Observe(toggle, "ItemHoverBrush", brush =>
+            {
+                hoverBrush = brush;
+                ApplySurface();
+            });
+            toggle.PointerEntered += (_, _) => { hovered = true; ApplySurface(); };
+            toggle.PointerExited += (_, _) => { hovered = false; ApplySurface(); };
+
+            // Состояние ведёт ViewModel: кнопка только переключает его командой,
+            // поэтому IsChecked односторонний (иначе клик переключил бы дважды).
+            toggle.Bind(ToggleButton.IsCheckedProperty,
+                new Binding("IsSessionPinned") { Mode = BindingMode.OneWay });
+            toggle.Bind(Button.CommandProperty, new Binding("ToggleSessionPinCommand"));
+            toggle.Bind(ToolTip.TipProperty, new Binding("SessionPinTooltip"));
+
+            var isOn = new FuncValueConverter<bool?, bool>(value => value == true);
+            var isOff = new FuncValueConverter<bool?, bool>(value => value != true);
+            pinOn.Bind(Visual.IsVisibleProperty, new Binding("IsChecked") { Source = toggle, Converter = isOn });
+            pinOff.Bind(Visual.IsVisibleProperty, new Binding("IsChecked") { Source = toggle, Converter = isOff });
+            return toggle;
         }
 
         /// <summary>Подпись группы переключателей в блоке текущей сессии.</summary>
@@ -1371,14 +2437,19 @@ namespace Workspace1C
                 return string.IsNullOrEmpty(key) ? null : IconHelper.Geometry(key);
             });
 
-        /// <summary>Рамка бейджа правой панели с явным фоном, как в разметке WPF.</summary>
-        private static Border Badge(string backHex) =>
+        /// <summary>
+        /// Рамка бейджа правой панели. Фон можно задать явно (как в разметке WPF)
+        /// либо оставить <c>null</c> и привязать theme-кисть снаружи (аудит UI P2b).
+        /// </summary>
+        private static Border Badge(string? backHex) =>
             new()
             {
                 CornerRadius = new CornerRadius(8),
                 Padding = new Thickness(8, 3),
                 Margin = new Thickness(0, 0, 6, 4),
-                Background = new SolidColorBrush(Color.Parse(backHex))
+                Background = backHex is null
+                    ? Brushes.Transparent
+                    : new SolidColorBrush(Color.Parse(backHex))
             };
 
         /// <summary>Содержимое бейджа: значок и подпись из привязки.</summary>
@@ -1386,7 +2457,7 @@ namespace Workspace1C
             IBinding? textBinding = null, string? themeBrushKey = null)
         {
             var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4 };
-            row.Children.Add(IconHelper.MakeIcon(iconKey, 12, new SolidColorBrush(Color.Parse(iconHex))));
+            row.Children.Add(IconHelper.MakeIcon(iconKey, 12, SpecBrush(iconHex)));
             var text = new TextBlock
             {
                 FontSize = 11,
@@ -1394,10 +2465,15 @@ namespace Workspace1C
                 FontWeight = themeBrushKey is null ? FontWeight.Normal : FontWeight.SemiBold,
                 VerticalAlignment = VerticalAlignment.Center
             };
-            if (themeBrushKey is not null)
-                ThemeBrushes.Bind(text, TextBlock.ForegroundProperty, themeBrushKey);
+            if (themeBrushKey is not null || string.IsNullOrWhiteSpace(textHex))
+            {
+                // Без явного цвета подпись бейджа обязана следовать теме: раньше при
+                // отсутствии textHex подставлялся фиксированный чёрный (#000000), который
+                // в тёмной теме давал «тёмный текст на тёмном фоне» (issue #61).
+                ThemeBrushes.Bind(text, TextBlock.ForegroundProperty, themeBrushKey ?? "TextPrimaryBrush");
+            }
             else
-                text.Foreground = new SolidColorBrush(Color.Parse(textHex ?? "#000000"));
+                text.Foreground = SpecBrush(textHex);
             if (textBinding is not null)
                 text.Bind(TextBlock.TextProperty, textBinding);
             row.Children.Add(text);
@@ -1448,8 +2524,10 @@ namespace Workspace1C
         /// <summary>
         /// Карточка-секция с заголовком и значком внутри рамки. Осталась только
         /// у карточки текущей сессии: у остальных секций подпись вынесена наружу.
+        /// <paramref name="headerTrailing"/> — необязательный контрол в правом углу
+        /// заголовка (скрепка «Текущей сессии», issue #156, A2).
         /// </summary>
-        private Control SectionCard(string title, string helpKey, params Control[] children)
+        private Control SectionCard(string title, string helpKey, Control? headerTrailing, params Control[] children)
         {
             // Числа из разметки (MainWindow.xaml:2101-2113): скругление 8, фон
             // ItemHover, отступ 10 на 8 и 6 на 6 в узкой панели, поле 8,0,8,10.
@@ -1468,14 +2546,17 @@ namespace Workspace1C
 
             var content = new StackPanel { Spacing = 0 };
 
-            var header = new StackPanel
+            // Заголовок — сетка «подпись + справка» / «скрепка» (issue #156, A2):
+            // trailing-контрол прижимается к правому краю и не растягивает вёрстку.
+            var header = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto") };
+            // Значка у заголовка в разметке нет, зато есть кнопка справки
+            // рядом с подписью (MainWindow.xaml:2118-2136). Подпись основным
+            // цветом, а не вторичным.
+            var headerLeft = new StackPanel
             {
                 Orientation = Orientation.Horizontal,
                 Spacing = 6
             };
-            // Значка у заголовка в разметке нет, зато есть кнопка справки
-            // рядом с подписью (MainWindow.xaml:2118-2136). Подпись основным
-            // цветом, а не вторичным.
             var titleBlock = new TextBlock
             {
                 Text = title,
@@ -1486,13 +2567,25 @@ namespace Workspace1C
             };
             _sessionTitleBlock = titleBlock;
             ThemeBrushes.Bind(titleBlock, TextBlock.ForegroundProperty, "TextPrimaryColorBrush");
-            header.Children.Add(titleBlock);
+            headerLeft.Children.Add(titleBlock);
             if (!string.IsNullOrEmpty(helpKey))
-                header.Children.Add(new Controls.HelpLink
+                headerLeft.Children.Add(new Controls.HelpLink
                 {
                     Margin = new Thickness(6, 0, 0, 4),
-                    HelpText = LocalizationManager.T(helpKey)
+                    HelpText = LocalizationManager.T(helpKey),
+                    // Справка «Текущая сессия» содержит длинные строки с ключами запуска
+                    // (/RunModeOrdinaryApplication) — подсказка шире стандартной (issue #45).
+                    PopupMaxWidth = helpKey == "Main.CurrentSessionHelp" ? 616 : 460
                 });
+            Grid.SetColumn(headerLeft, 0);
+            header.Children.Add(headerLeft);
+            if (headerTrailing is not null)
+            {
+                headerTrailing.HorizontalAlignment = HorizontalAlignment.Right;
+                headerTrailing.VerticalAlignment = VerticalAlignment.Top;
+                Grid.SetColumn(headerTrailing, 1);
+                header.Children.Add(headerTrailing);
+            }
             content.Children.Add(header);
 
             foreach (var child in children)
@@ -1519,28 +2612,6 @@ namespace Workspace1C
             return btn;
         }
 
-        /// <summary>Secondary-кнопка с приглушённым фоном и hover/pressed из ресурсов темы.</summary>
-        private static Control SecondaryActionButton(string iconKey, string text, string commandPath, string tooltip)
-        {
-            var btn = new PanelButton(
-                "SecondaryButtonBackgroundBrush",
-                "SecondaryButtonHoverBrush",
-                "SecondaryButtonPressedBrush",
-                "BorderColorBrush",
-                new CornerRadius(UiMetrics.RadiusMd))
-            {
-                Content = ThemedIconAndText(iconKey, text, "ButtonTextBrush", UiMetrics.ActionIconSize, centered: false),
-                HorizontalContentAlignment = HorizontalAlignment.Left,
-                HorizontalAlignment = HorizontalAlignment.Stretch,
-                MinHeight = UiMetrics.ActionButtonMinHeight,
-                Padding = new Thickness(UiMetrics.ActionButtonPadH, UiMetrics.ActionButtonPadV),
-                Margin = new Thickness(0, 0, 0, UiMetrics.ActionGridGap / 2)
-            };
-            ToolTip.SetTip(btn, tooltip);
-            btn.Bind(Button.CommandProperty, new Binding(commandPath));
-            return btn;
-        }
-
         /// <summary>
         /// Кнопка запуска со стрелкой и меню дополнительных вариантов, как
         /// в WPF-версии. Пункт «от имени администратора» не переносится:
@@ -1554,7 +2625,8 @@ namespace Workspace1C
             string commandPath,
             string tooltip,
             bool primary,
-            IReadOnlyList<(string Header, string Command, string? IconKey, string? IconColor)> menuItems)
+            IReadOnlyList<(string Header, string Command, string? IconKey, string? IconColor, string? Gesture)> menuItems,
+            bool configuratorButton = false)
         {
             var radius = UiMetrics.RadiusLg;
             var mainCorner = new CornerRadius(radius, 0, 0, radius);
@@ -1575,14 +2647,30 @@ namespace Workspace1C
             main.Content = ThemedIconAndText(iconKey, text, contentBrush, UiMetrics.Scaled(16), centered: false);
             main.HorizontalContentAlignment = HorizontalAlignment.Left;
             main.HorizontalAlignment = HorizontalAlignment.Stretch;
-            main.MinHeight = UiMetrics.Scaled(34);
-            main.Padding = new Thickness(UiMetrics.Scaled(8), UiMetrics.Scaled(8), UiMetrics.Scaled(4), UiMetrics.Scaled(8));
+            // Аудит UI, P1-3 (1.0.1.90): единая высота кнопок панели — 34, как в WPF.
+            main.Height = UiMetrics.ActionPanelButtonHeight;
+            main.MinHeight = UiMetrics.ActionPanelButtonHeight;
+            main.Padding = new Thickness(UiMetrics.Scaled(8), 0, UiMetrics.Scaled(4), 0);
             main.Margin = new Thickness(0);
-            ToolTip.SetTip(main, tooltip);
             main.Bind(Button.CommandProperty, new Binding(commandPath));
+            if (configuratorButton)
+            {
+                // Issue #180: для базы на веб-сервере Конфигуратор недоступен —
+                // кнопка неактивна (CanExecute команды), а подсказка объясняет причину.
+                main.Bind(InputElement.IsEnabledProperty, new Binding("IsInfobaseSelected"));
+                main.Bind(ToolTip.TipProperty, new Binding("ConfiguratorLaunchToolTip"));
+                ToolTip.SetShowOnDisabled(main, true);
+            }
+            else
+            {
+                ToolTip.SetTip(main, tooltip);
+                // Без выбранной базы запуск недоступен: disabled-вид даёт PanelButton,
+                // подсказка меняется на «Выберите информационную базу».
+                BindActionAvailability(main, tooltip);
+            }
 
             var menu = new ContextMenu().Styled(Themes.ControlThemes.ModernContextMenu);
-            foreach (var (header, command, itemIcon, itemColor) in menuItems)
+            foreach (var (header, command, itemIcon, itemColor, gesture) in menuItems)
             {
                 if (header.Length == 0)
                 {
@@ -1596,8 +2684,17 @@ namespace Workspace1C
                 var item = new MenuItem { Header = header };
                 item.Styled(Themes.ControlThemes.ModernMenuItem);
                 if (itemIcon is not null)
-                    item.Icon = IconHelper.MakeIcon(itemIcon, 18,
-                        itemColor is not null ? new SolidColorBrush(Color.Parse(itemColor)) : Brushes.Gray);
+                    // Фолбэк значка без явного цвета — тематизированная нейтральная кисть,
+                    // как в Hotkeys/ServerMonitor (аудит UI v100114, вместо Brushes.Gray).
+                    item.Icon = IconHelper.MakeIcon(itemIcon, UiMetrics.IconToolbar,
+                        itemColor is not null
+                            ? Themes.ThemeBrushes.FromSpec(itemColor)
+                            : Themes.ThemeBrushes.Get("TextSecondaryBrush", "#64748B"));
+                // Производный хоткей (issue #48) показывается рядом с пунктом,
+                // как в остальных меню программы; пустая строка — не показываем.
+                if (!string.IsNullOrWhiteSpace(gesture)
+                    && Controls.HotkeyBox.TryParse(gesture, out var parsed) && parsed is not null)
+                    item.InputGesture = parsed;
                 item.Bind(MenuItem.CommandProperty, new Binding(command));
                 menu.Items.Add(item);
             }
@@ -1609,12 +2706,14 @@ namespace Workspace1C
                 : new PanelButton("", "ItemHoverBrush",
                     "SecondaryButtonPressedBrush", "BorderColorBrush", arrowCorner);
             arrow.Width = UiMetrics.Scaled(28);
-            arrow.MinHeight = main.MinHeight;
+            arrow.Height = UiMetrics.ActionPanelButtonHeight;
+            arrow.MinHeight = UiMetrics.ActionPanelButtonHeight;
             arrow.Padding = new Thickness(0);
             arrow.Margin = new Thickness(0);
             // Стрелка в разметке это контур ChevronDown 16, а не текстовый знак.
             arrow.Content = IconHelper.MakeIcon("IconChevronDown", UiMetrics.Scaled(16), contentBrush);
             ToolTip.SetTip(arrow, LocalizationManager.T("Main.MoreLaunchOptions"));
+            BindActionAvailability(arrow, LocalizationManager.T("Main.MoreLaunchOptions"));
             arrow.ContextMenu = menu;
             arrow.Click += (_, _) => menu.Open(arrow);
 
@@ -1697,6 +2796,67 @@ namespace Workspace1C
         }
 
         /// <summary>
+        /// Строка блока «Информация о подключении» (issue #138, 1.0.1.84): подпись и
+        /// значение; кликабельные значения копируются в буфер обмена по клику.
+        /// </summary>
+        private Control BuildConnectionInfoRow(ConnectionInfoFieldInfo row)
+        {
+            var grid = new Grid { Margin = new Thickness(0, 0, 0, 8) };
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(110) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+            var labelBlock = new TextBlock
+            {
+                Text = row.Label,
+                FontSize = UiMetrics.ScaledFont(12),
+                LineHeight = UiMetrics.ScaledFont(16)
+            };
+            ThemeBrushes.Bind(labelBlock, TextBlock.ForegroundProperty, "TextSecondaryColorBrush");
+            grid.Children.Add(labelBlock);
+            Grid.SetColumn(labelBlock, 0);
+
+            var valueBlock = new TextBlock
+            {
+                Text = row.Value,
+                FontSize = UiMetrics.ScaledFont(12),
+                LineHeight = UiMetrics.ScaledFont(16),
+                FontWeight = FontWeight.SemiBold,
+                TextWrapping = TextWrapping.Wrap
+            };
+            // Issue #141/#138 (1.0.1.95): значение — основная кисть темы (как desc ниже).
+            // Без явной привязки в тёмной теме оно наследовало чёрный и сливалось с фоном.
+            ThemeBrushes.Bind(valueBlock, TextBlock.ForegroundProperty, "TextPrimaryBrush");
+            if (row.Copyable)
+            {
+                valueBlock.Cursor = new Cursor(StandardCursorType.Hand);
+                ToolTip.SetTip(valueBlock, LocalizationManager.T("Main.ConnectionInfo.CopyTooltip"));
+                valueBlock.PointerPressed += async (_, _) => await CopyConnectionInfoValue(row.Value);
+            }
+            grid.Children.Add(valueBlock);
+            Grid.SetColumn(valueBlock, 1);
+            return grid;
+        }
+
+        /// <summary>
+        /// Копирует значение строки блока «Информация о подключении» в буфер обмена
+        /// (issue #138, 1.0.1.84). Если буфер недоступен — молча пропускаем.
+        /// </summary>
+        private async System.Threading.Tasks.Task CopyConnectionInfoValue(string value)
+        {
+            if (string.IsNullOrWhiteSpace(value))
+                return;
+            try
+            {
+                if (this.Clipboard is { } cb)
+                    await cb.SetTextAsync(value);
+            }
+            catch
+            {
+                // Буфер обмена может быть занят другим процессом — не роняем окно.
+            }
+        }
+
+        /// <summary>
         /// Подменю «Утилиты» общей панели (issue #262): глобальные команды, не привязанные
         /// к конкретной базе. Раньше они жили в контекстном меню строки базы; теперь собраны
         /// в общее подменю, куда в будущем можно добавлять новые общие команды.
@@ -1704,25 +2864,63 @@ namespace Workspace1C
         /// базы (issue #287): она не связана с конкретной базой и стоит сразу после
         /// «Списка типовых конфигураций», между разделителями.
         /// </summary>
-        private ContextMenu BuildUtilitiesMenu()
+        private ContextMenu BuildUtilitiesMenu(string? sectionGroupId = null)
         {
             var menu = new ContextMenu().Styled(Themes.ControlThemes.ModernContextMenu);
             if (_vm is null)
                 return menu;
             var vm = _vm;
 
-            // Компоновка меню «Утилиты» (issue #374): стандартная при выключенной правке
-            // структуры (обратная совместимость) или пользовательская из
-            // utilities_menu_layout.json при включённой (UtilitiesMenuEditingEnabled).
+            // Компоновка меню «Утилиты» (issue #374): сохранённая пользовательская из
+            // utilities_menu_layout.json, если файл есть (issue #146 — независимо от
+            // флага правки), иначе стандартная (обратная совместимость).
             var store = AppServices.TryGetService<IUtilitiesMenuLayoutStore>();
             // «Новинки программы» (issue #4): группа автоматически добавляется в компоновку
             // (даже если её нет в файле), в неё попадают пункты, отсутствующие в файле.
             // Видимость группы зафиксирована — скрытие в редакторе не влияет на отображение.
-            var layout = UtilitiesMenuResolver.EnsureNewItemsGroup(UtilitiesMenuResolver.Resolve(vm.Settings, store));
-            if (layout is null)
+            var fullLayout = UtilitiesMenuResolver.ResolveForDisplay(vm.Settings, store);
+            if (fullLayout is null)
                 return menu;
 
+            // Навигация 1.0.1.99: кнопка раздела открывает только свой раздел.
+            // Issue #146: кнопка «Утилиты» без идентификатора раздела открывает группу
+            // «Утилиты» (куда миграция перенесла пользовательское меню); если такой группы
+            // нет — полную компоновку. Скрытый раздел не открывается (ExtractSection → null).
+            if (sectionGroupId is null
+                && fullLayout.Root.Any(n => n is not null
+                    && string.Equals(n.Kind, "group", StringComparison.Ordinal)
+                    && string.Equals(n.GroupId, UtilitiesMenuCatalog.GroupUtilities, StringComparison.Ordinal)))
+            {
+                sectionGroupId = UtilitiesMenuCatalog.GroupUtilities;
+            }
+
+            UtilitiesMenuLayout? layout = fullLayout;
+            if (sectionGroupId is not null
+                && !UtilitiesSectionMenuPlanner.IsUtilitiesSection(sectionGroupId))
+            {
+                // Issue #146: стандартный раздел — по GroupId, пользовательская группа
+                // верхнего уровня — по стабильному NodeId.
+                layout = UtilitiesMenuLayouts.ExtractSection(fullLayout, sectionGroupId)
+                         ?? UtilitiesMenuLayouts.ExtractSectionByNodeId(fullLayout, sectionGroupId);
+                if (layout is null)
+                    return menu;
+                // В «Ещё» и «Утилитах» показываем новинки программы: это служебные группы.
+                if (string.Equals(sectionGroupId, UtilitiesMenuCatalog.GroupMore, StringComparison.Ordinal)
+                    || string.Equals(sectionGroupId, UtilitiesMenuCatalog.GroupUtilities, StringComparison.Ordinal))
+                {
+                    var newItems = fullLayout.Root.FirstOrDefault(n =>
+                        string.Equals(n.Kind, "group", StringComparison.Ordinal)
+                        && string.Equals(n.GroupId, UtilitiesMenuCatalog.GroupNewItems, StringComparison.Ordinal));
+                    if (newItems is not null)
+                        layout.Root.Add(newItems);
+                }
+            }
+
             AppendAvaloniaNodes(menu.Items, layout.Root);
+
+            // issue #146 (1.0.1.103): сноска «* — доступно в версии PRO» убрана
+            // (непонятно, к какому пункту относится); у закрытых функций остаётся
+            // подсказка о редакции PRO.
 
             // Меню строится один раз при старте (в отличие от WPF, где оно пересобирается
             // при каждом открытии), поэтому динамическую доступность «Отменить последнюю
@@ -1737,7 +2935,9 @@ namespace Workspace1C
         }
 
         /// <summary>Рекурсивно добавляет узлы компоновки в целевой список пунктов меню (issue #374).</summary>
-        private void AppendAvaloniaNodes(ItemCollection target, List<UtilitiesMenuNode> nodes)
+        /// <param name="isTopLevel">true — узлы корня (группы видны на основной панели);
+        /// false — вложенные группы (issue #146: всегда с подписью).</param>
+        private void AppendAvaloniaNodes(ItemCollection target, List<UtilitiesMenuNode> nodes, bool isTopLevel = true)
         {
             if (nodes is null || target is null)
                 return;
@@ -1754,15 +2954,37 @@ namespace Workspace1C
                         target.Add(MenuSeparator());
                     continue;
                 }
+                if (string.Equals(node.Kind, "placeholder", StringComparison.Ordinal))
+                {
+                    // Публичная сборка: 2.x-функция отсутствует. Недоступный пункт
+                    // «только в официальной сборке» без External-экшена (issue #119, T5).
+                    var placeholder = CreateAvaloniaPlaceholderItem(node);
+                    if (placeholder is not null)
+                        target.Add(placeholder);
+                    continue;
+                }
                 if (string.Equals(node.Kind, "group", StringComparison.Ordinal))
                 {
-                    var sub = new MenuItem
+                    var title = AvaloniaGroupTitle(node);
+                    // issue #146: режим «Иконка» / «С надписью» — единый расчёт для WPF
+                    // и Avalonia (UtilitiesMenuGroupPresentation). Для вложенных групп
+                    // подпись показывается всегда, даже если в layout сохранён Icon.
+                    var presentation = UtilitiesMenuGroupPresentation.Build(node, title, isTopLevel);
+                    var icon = AvaloniaGroupIcon(node);
+                    var sub = new MenuItem();
+                    if (presentation.ShowLabel)
                     {
-                        Header = AvaloniaGroupTitle(node),
-                        Icon = AvaloniaGroupIcon(node)
-                    };
+                        sub.Header = title;
+                        sub.Icon = icon;
+                    }
+                    else
+                    {
+                        // Только иконка с подсказкой: заголовком служит сама иконка.
+                        sub.Header = icon;
+                    }
+                    ToolTip.SetTip(sub, presentation.ToolTip);
                     sub.Styled(Themes.ControlThemes.ModernMenuItem);
-                    AppendAvaloniaNodes(sub.Items, node.Children);
+                    AppendAvaloniaNodes(sub.Items, node.Children, isTopLevel: false);
                     target.Add(sub);
                 }
                 else
@@ -1788,14 +3010,19 @@ namespace Workspace1C
         {
             if (!string.IsNullOrWhiteSpace(node.ExternalIconPath))
                 return CreateAvaloniaExternalIcon(node.ExternalIconPath!);
-            var iconKey = !string.IsNullOrWhiteSpace(node.IconKey)
-                ? node.IconKey!
-                : UtilitiesMenuCatalog.GroupAvaloniaIconKey(node.GroupId ?? string.Empty);
+            // issue #146: иконка группы берётся из сохранённого узла; PackIcon-ключ
+            // каталога отображается на парную геометрию Icon* (как в WPF), иначе —
+            // стандартная иконка группы или детерминированная «папка». Особый путь
+            // для «Новинок программы» убран — все группы рисуются одной геометрией,
+            // поэтому дерево, правка группы, поле выбора и меню совпадают.
+            var iconKey = UtilitiesMenuCatalog.ResolveGroupIconKeyAvalonia(node.GroupId, node.IconKey);
             var color = !string.IsNullOrWhiteSpace(node.IconColor)
                 ? node.IconColor!
                 : UtilitiesMenuCatalog.ResolveGroupIconColor(
                     node.GroupId ?? string.Empty, ThemeManager.CurrentScheme,
                     ThemeManager.CurrentTheme == ThemeManager.DarkThemeName);
+            if (string.IsNullOrWhiteSpace(color))
+                color = "#6B7280";
             return MenuIcon(iconKey, color);
         }
 
@@ -1806,17 +3033,25 @@ namespace Workspace1C
             if (catalogItem is null)
                 return null;
 
-            var item = new MenuItem { Header = LocalizationManager.T(catalogItem.TextKey) };
+            var item = new MenuItem { Header = catalogItem.DisplayText() };
             item.Styled(Themes.ControlThemes.ModernMenuItem);
+            // Новые 2.x-пункты без ключа: подсказка «требуется ключ» (Pro.RequiredFormat).
+            var toolTip = catalogItem.DisplayToolTip();
+            if (!string.IsNullOrWhiteSpace(toolTip))
+                ToolTip.SetTip(item, toolTip);
             if (!string.IsNullOrWhiteSpace(node.ExternalIconPath))
             {
                 item.Icon = CreateAvaloniaExternalIcon(node.ExternalIconPath!);
             }
             else
             {
-                var iconKey = !string.IsNullOrWhiteSpace(node.IconKey)
-                    ? node.IconKey!
-                    : catalogItem.AvaloniaIconKey;
+                // issue #146: пользовательский PackIcon-ключ отображается на геометрию
+                // Icon* (иначе иконка не находилась); неизвестный — иконка каталога.
+                var iconKey = string.IsNullOrWhiteSpace(node.IconKey)
+                    ? catalogItem.AvaloniaIconKey
+                    : UtilitiesMenuCatalog.WpfIconGeometryKey(node.IconKey);
+                if (string.IsNullOrWhiteSpace(iconKey))
+                    iconKey = catalogItem.AvaloniaIconKey;
                 var color = !string.IsNullOrWhiteSpace(node.IconColor)
                     ? node.IconColor!
                     : UtilitiesMenuCatalog.ResolveItemIconColor(
@@ -1829,6 +3064,38 @@ namespace Workspace1C
             if (Controls.HotkeyBox.TryParse(gesture, out var parsed) && parsed is not null)
                 item.InputGesture = parsed;
             ApplyAvaloniaCommand(item, catalogItem);
+
+            // issue #135: внешняя консоль администрирования серверов — оснастка MMC,
+            // её в Linux нет. Пункт остаётся видимым, но недоступен и подсказывает причину
+            // (раньше нажатие «молча ничего не делало»).
+            if (catalogItem.CommandKind is UtilitiesMenuCommandKind.OpenServerConsole
+                or UtilitiesMenuCommandKind.RegisterServerConsoleComponents)
+            {
+                item.IsEnabled = false;
+                ToolTip.SetTip(item, LocalizationManager.T("Admin.ServerConsoleWindowsOnlyHint"));
+            }
+
+            return item;
+        }
+
+        /// <summary>
+        /// Пункт-заглушка публичной сборки: новая 2.x-функция отсутствует физически.
+        /// Пункт недоступен, показывает «только в официальной сборке» и НЕ вызывает
+        /// несуществующий External-экшен (issue #119, T5).
+        /// </summary>
+        private MenuItem? CreateAvaloniaPlaceholderItem(UtilitiesMenuNode node)
+        {
+            if (!Enum.TryParse<Services.Licensing.ProFeature>(node.ItemId, out var feature))
+                return null;
+            var title = LocalizationManager.T(Services.Licensing.ProFeatures.TitleKey(feature));
+            var item = new MenuItem
+            {
+                Header = title + " — " + LocalizationManager.T("Pro.FeatureStatus.OfficialBuildOnly"),
+                IsEnabled = false
+            };
+            // Ключ здесь не поможет: кода функции в публичной сборке нет.
+            ToolTip.SetTip(item, string.Format(LocalizationManager.T("Pro.OfficialBuildOnlyFormat"), title));
+            item.Styled(Themes.ControlThemes.ModernMenuItem);
             return item;
         }
 
@@ -1862,12 +3129,12 @@ namespace Workspace1C
             {
                 case "HotkeyCommandPalette": return _vm?.HotkeyCommandPalette;
                 case "HotkeyActualReleases": return _vm?.HotkeyActualReleases;
+                case "HotkeyCollectDiagnostics": return _vm?.HotkeyCollectDiagnostics;
                 case "HotkeyPlatformUpdate": return _vm?.HotkeyPlatformUpdate;
                 case "HotkeyServerConsole": return _vm?.HotkeyServerConsole;
                 case "HotkeyServices": return _vm?.HotkeyServices;
                 case "HotkeyLockApp": return _vm?.HotkeyLockApp;
                 case "HotkeyRunBackup": return _vm?.HotkeyRunBackup;
-                case "HotkeySessionLock": return _vm?.HotkeySessionLock;
                 default: return null;
             }
         }
@@ -1891,6 +3158,9 @@ namespace Workspace1C
                     item.Command = _vm!.ShowServicesCommand; break;
                 case UtilitiesMenuCommandKind.OpenServerConsole:
                     item.Command = _vm!.OpenServerConsoleCommand; break;
+                // Регистрация компонентов консоли (issue #135, Windows-only).
+                case UtilitiesMenuCommandKind.RegisterServerConsoleComponents:
+                    item.Command = _vm!.RegisterServerConsoleComponentsCommand; break;
                 case UtilitiesMenuCommandKind.LockApp:
                     item.Command = _vm!.LockAppCommand; break;
                 case UtilitiesMenuCommandKind.UnlockPrivateBases:
@@ -1923,10 +3193,35 @@ namespace Workspace1C
                     item.Command = _vm!.ConfigDiffCommand; break;
                 case UtilitiesMenuCommandKind.MetadataExplorer:
                     item.Command = _vm!.MetadataExplorerCommand; break;
+                case UtilitiesMenuCommandKind.EventLog:
+                    item.Command = _vm!.EventLogCommand; break;
+                case UtilitiesMenuCommandKind.SharedLists:
+                    item.Command = _vm!.SharedListsCommand; break;
+                case UtilitiesMenuCommandKind.TelegramBot:
+                    item.Command = _vm!.TelegramBotCommand; break;
+                case UtilitiesMenuCommandKind.DbmsBackup:
+                    item.Command = _vm!.DbmsBackupCommand; break;
+                case UtilitiesMenuCommandKind.ServerAlerts:
+                    item.Command = _vm!.ServerAlertsCommand; break;
+                case UtilitiesMenuCommandKind.TechLog:
+                    item.Command = _vm!.TechLogCommand; break;
+                case UtilitiesMenuCommandKind.GitVersioning:
+                    item.Command = _vm!.GitVersioningCommand; break;
+                case UtilitiesMenuCommandKind.ConfigExtensions:
+                    item.Command = _vm!.ExtensionsCommand; break;
+                case UtilitiesMenuCommandKind.InfobaseUsers:
+                    item.Command = _vm!.InfobaseUsersCommand; break;
+                case UtilitiesMenuCommandKind.InfobaseScheduledJobs:
+                    item.Command = _vm!.ScheduledJobsCommand; break;
                 case UtilitiesMenuCommandKind.RepositoryBatchUpdate:
                     item.Command = _vm!.RepositoryBatchUpdateCommand; break;
                 case UtilitiesMenuCommandKind.RepositoryBrowser:
                     item.Command = _vm!.RepositoryBrowserCommand; break;
+                // Массовые операции по списку баз (issue #91).
+                case UtilitiesMenuCommandKind.BatchDumpDt:
+                    item.Command = _vm!.BatchDumpDtCommand; break;
+                case UtilitiesMenuCommandKind.BatchLoadCf:
+                    item.Command = _vm!.BatchLoadCfCommand; break;
                 case UtilitiesMenuCommandKind.ExportBasesCsv:
                     item.Command = _vm!.ExportBasesCsvCommand; break;
                 case UtilitiesMenuCommandKind.ExportBasesHtml:
@@ -1935,8 +3230,18 @@ namespace Workspace1C
                     item.Command = _vm!.ExportBasesJsonCommand; break;
                 case UtilitiesMenuCommandKind.ImportBasesJson:
                     item.Command = _vm!.ImportBasesJsonCommand; break;
+                // Экспорт/импорт в произвольный файл *.v8i (issue #29): те же методы, что
+                // в настройках (вкладка «Базы» → «Список баз»), с теми же диалогами.
+                case UtilitiesMenuCommandKind.ExportBasesV8iFile:
+                    item.Click += (_, _) => _vm!.ExportToIbasesFileInteractive(); break;
+                case UtilitiesMenuCommandKind.ImportBasesV8iFile:
+                    item.Click += (_, _) => _vm!.ImportFromIbasesFileInteractive(); break;
                 case UtilitiesMenuCommandKind.ImportClusterInfobases:
                     item.Command = _vm!.ImportClusterInfobasesCommand; break;
+                case UtilitiesMenuCommandKind.MigrateClusterInfobases:
+                    item.Command = _vm!.MigrateClusterInfobasesCommand; break;
+                // Issue #146 (A4): «Инспектор процессов 1С» — снова пункт «Утилит»
+                // (по умолчанию на верхнем уровне панели), хоткей Ctrl+Alt+I сохранён.
                 case UtilitiesMenuCommandKind.ProcessInspector:
                     item.Command = _vm!.ProcessInspectorCommand; break;
                 case UtilitiesMenuCommandKind.KillOneCProcesses:
@@ -1953,6 +3258,17 @@ namespace Workspace1C
                 case UtilitiesMenuCommandKind.RemoveMissingFileBases:
                     // В Avalonia-версии MainViewModel это методы, а не команды.
                     item.Click += (_, _) => _vm!.RemoveMissingFileBases(); break;
+                case UtilitiesMenuCommandKind.ShowLicense:
+                    item.Click += (_, _) => new LicenseWindow().ShowDialogSync(this);
+                    break;
+                case UtilitiesMenuCommandKind.ShowHowToBuy:
+                    item.Click += (_, _) => new HowToBuyWindow().ShowDialogSync(this);
+                    break;
+                case UtilitiesMenuCommandKind.External:
+                    // Единый гейт на уровне меню: без ключа — окно «Лицензия», действие
+                    // не выполняется; повторного окна из команды модуля нет (issue #119, T5).
+                    item.Click += (_, _) => UtilitiesMenuCatalog.ExecuteExternalGated(catalogItem.Id);
+                    break;
                 case UtilitiesMenuCommandKind.CheckForUpdates:
                     item.Click += async (_, _) =>
                     {
@@ -1966,8 +3282,57 @@ namespace Workspace1C
                             // Внутренние ошибки уже показаны в UpdateService; здесь только страхуемся.
                         }
                     }; break;
-                case UtilitiesMenuCommandKind.SessionLock:
-                    item.Command = _vm!.ShowSessionLockCommand; break;
+                case UtilitiesMenuCommandKind.CollectDiagnostics:
+                    // «Собрать диагностику» (issue #99): тот же сбор ZIP, что и на вкладке
+                    // «О программе» настроек, без открытия окна настроек.
+                    item.Click += async (_, _) => await OnCollectDiagnosticsMenuClickAsync(); break;
+                // Команды панели, перенесённые в разделы (навигация 1.0.1.99).
+                case UtilitiesMenuCommandKind.ClearCache:
+                    item.Command = _vm!.ClearCacheCommand; break;
+                case UtilitiesMenuCommandKind.SyncIbases:
+                    item.Command = _vm!.SynchronizeWithIbasesCommand; break;
+                case UtilitiesMenuCommandKind.CheckAvailability:
+                    item.Command = _vm!.CheckAvailabilityCommand; break;
+                case UtilitiesMenuCommandKind.ToggleTheme:
+                    item.Command = _vm!.ToggleThemeCommand; break;
+                case UtilitiesMenuCommandKind.SwitchUser:
+                    item.Command = _vm!.SwitchUserCommand; break;
+                case UtilitiesMenuCommandKind.ToggleCompact:
+                    item.Click += (_, _) =>
+                    {
+                        if (_vm is null)
+                            return;
+                        var next = !_vm.CompactMode;
+                        _vm.CompactMode = next;
+                        ApplyCompactMode(next);
+                    };
+                    break;
+            }
+        }
+
+        /// <summary>
+        /// «Утилиты» → «Информация» → «Собрать диагностику» (issue #99): создаёт архив
+        /// диагностики (журналы приложения, трассировка модальных окон, trace.json,
+        /// systeminfo.txt), копирует путь в буфер обмена и показывает сообщение.
+        /// </summary>
+        private async Task OnCollectDiagnosticsMenuClickAsync()
+        {
+            try
+            {
+                var result = await Services.DiagnosticsBundleService.CreateBundleAsync();
+                if (this.Clipboard is { } cb)
+                    await cb.SetTextAsync(result.ZipPath);
+                await new MaterialMessageWindowAvalonia(
+                        string.Format(LocalizationManager.T("Settings.About.DiagnosticsDone"), result.ZipPath),
+                        LocalizationManager.T("Common.Information"), MaterialMessageKind.Info)
+                    .ShowDialog(this);
+            }
+            catch (Exception ex)
+            {
+                await new MaterialMessageWindowAvalonia(
+                        LocalizationManager.T("Settings.About.DiagnosticsFailed") + "\n" + ex.Message,
+                        LocalizationManager.T("Common.Error"), MaterialMessageKind.Error)
+                    .ShowDialog(this);
             }
         }
 
@@ -1976,173 +3341,473 @@ namespace Workspace1C
             var menu = new ContextMenu().Styled(Themes.ControlThemes.ModernContextMenu);
             if (_vm is null)
                 return menu;
+            _customActionsMenu = null;
+            _customActionsSeparator = null;
+            _batchMenu = null;
 
-            // Контекстное меню строки базы перестроено в подменю (issue #287): чтобы
-            // уменьшить высоту меню, группы команд свернуты в подменю «Обновление и связь»,
-            // «Администрирование», «Резервирование» и «Очистить кэш». Хоткеи (issue #290)
-            // сохранены на прежних пунктах.
-            menu.Items.Add(MenuAction("Main.LaunchEnterprise", _vm.LaunchEnterpriseCommand, _vm.HotkeyEnterprise, "IconPlay", "#22C55E"));
-            menu.Items.Add(MenuAction("Main.LaunchConfigurator", _vm.LaunchConfiguratorCommand, _vm.HotkeyConfigurator, "IconSettings", "#3B82F6"));
-            // «Выполнить скрипт» (issue #308): запуск выбранного сценария для базы (F5).
-            menu.Items.Add(MenuAction("Script.RunTitle", _vm.RunScriptForSelectedCommand, _vm.HotkeyRunScript, "IconScript", "#06B6D4"));
+            // Компоновка контекстного меню базы (issue #56): стандартная при выключенной
+            // правке структуры (обратная совместимость: меню выглядит как раньше — структура,
+            // хоткеи, batch-блок, пользовательские действия) или пользовательская из
+            // context_menu_layout.json при включённой (ContextMenuEditingEnabled).
+            // «Новинки программы» (issue #4) и Essential-пункты («Пользовательские действия»,
+            // «Для выделенных») гарантируются резолвером.
+            var store = AppServices.TryGetService<IContextMenuLayoutStore>();
+            var layout = ContextMenuResolver.PrepareForMenu(ContextMenuResolver.Resolve(_vm.Settings, store));
+            if (layout is null)
+                return menu;
 
-            // Подменю «Пользовательские действия…» (0.3.9.198, функция 7): наполнение —
-            // в Opening по единой логике BuildCustomActionMenuItems (как WPF). Разделитель
-            // перед подменю управляется кодом вместе с ним; ниже идёт обычный разделитель
-            // перед «Избранное», как в WPF-разметке (MainWindow.xaml:2450-2455). Иконка —
-            // IconScript (как у «Выполнить скрипт»): IconCodeBraces в Icons.axaml нет.
-            _customActionsSeparator = MenuSeparator();
-            _customActionsSeparator.IsVisible = false;
-            menu.Items.Add(_customActionsSeparator);
-            _customActionsMenu = new MenuItem
-            {
-                Header = LocalizationManager.T("Main.CustomActionsMenu"),
-                Icon = MenuIcon("IconScript", "#06B6D4"),
-                IsVisible = false
-            };
-            _customActionsMenu.Styled(Themes.ControlThemes.ModernMenuItem);
-            menu.Items.Add(_customActionsMenu);
-
-            menu.Items.Add(MenuSeparator());
-            menu.Items.Add(MenuAction("Main.ToFavorites", _vm.ToggleFavoriteCommand, _vm.HotkeyFavorite, "IconStar", "#FBBF24"));
-            menu.Items.Add(MenuAction("Main.Pin", _vm.TogglePinCommand, _vm.HotkeyPin, "IconPin", "#8B5CF6"));
-            menu.Items.Add(MenuSeparator());
-            menu.Items.Add(MenuAction("Main.AddBase", _vm.AddInfobaseCommand, _vm.HotkeyAdd, "IconAdd", "#22C55E"));
-
-            // Мультивыделение (0.3.9.90): блок пакетных операций над базами,
-            // помеченными Ctrl/Shift-кликом. Виден при N > 1; заголовок и
-            // видимость обновляет Opening меню.
-            var batchMenu = new MenuItem
-            {
-                Header = _vm.BatchMenuTitle,
-                Icon = MenuIcon("IconTag", "#8B5CF6"),
-                IsVisible = false
-            };
-            batchMenu.Styled(Themes.ControlThemes.ModernMenuItem);
-            batchMenu.Items.Add(BatchMenuAction("Main.BatchAssignTag", OnBatchAssignTagClick, "IconTag", "#14B8A6"));
-            batchMenu.Items.Add(BatchMenuAction("Main.BatchMoveToGroup", OnBatchMoveToGroupClick, "IconFolder", "#0EA5E9"));
-            batchMenu.Items.Add(BatchMenuAction("Main.BatchAddFavorites", OnBatchAddFavoritesClick, "IconStar", "#FBBF24"));
-            batchMenu.Items.Add(BatchMenuAction("Main.BatchRunBackup", OnBatchRunBackupClick, "IconDatabaseExport", "#22C55E"));
-            batchMenu.Items.Add(BatchMenuAction("Main.BatchCheckAvailability", OnBatchCheckAvailabilityClick, "IconCloudDownload", "#3B82F6"));
-            // Массовая замена строк подключения (0.3.9.191, функция 6): окно с правилом
-            // «найти → заменить на» по полям строк подключения выделенных баз.
-            batchMenu.Items.Add(BatchMenuAction("Main.BatchConnectionReplace", OnBatchConnectionReplaceClick, "IconFindReplace", "#F59E0B"));
-            batchMenu.Items.Add(BatchMenuAction("Main.BatchDelete", OnBatchDeleteClick, "IconDelete", "#EF4444"));
-            menu.Items.Add(batchMenu);
+            // Issue #105 (запрос 7OH): для выбранной группы показываем только применимые
+            // пункты (скрытие, а не блокировка; пустые подменю не показываются).
+            // Issue #113: узел «Без группы» — тоже групповой контекст, но «Удалить» скрыт.
+            var forGroup = IsRowMenuGroupContext();
+            _rowContextMenuBuiltForGroup = forGroup;
+            var isNoGroup = forGroup && IsRowMenuNoGroupContext(_vm);
+            AppendRowAvaloniaNodes(menu.Items,
+                forGroup ? ContextMenuResolver.FilterForGroup(layout.Root, isNoGroup) : layout.Root);
 
             // Заголовок «Для выделенных (N)…» актуален на момент открытия: клики
             // Ctrl/Shift меняют набор между открытиями меню, а само меню живёт
             // долго (одно на всё дерево), поэтому обновляем его в Opening.
             // В режиме «Пользователь» пакетные операции — системные, как в WPF.
+            // Пользовательские действия (0.3.9.198) перестраиваются так же каждый раз.
             menu.Opening += (_, _) =>
             {
-                var count = _vm?.BatchSelectedCount ?? 0;
+                // Issue #105: смена целевого контекста (группа ↔ база) между открытиями
+                // меню — содержимое перестраивается с фильтрацией по применимости.
+                if (_vm is not null && _rowContextMenuBuiltForGroup != IsRowMenuGroupContext())
+                    RebuildRowAvaloniaContextMenu(menu);
+
+                var count = _vm?.BatchOperationTargetCountIncludingGroup ?? 0;
                 var restricted = _vm?.IsSystemMenuRestricted ?? false;
-                batchMenu.Header = _vm?.BatchMenuTitle ?? batchMenu.Header;
-                batchMenu.IsVisible = !restricted && count > 1;
+                if (_batchMenu is not null)
+                {
+                    // Счёт целей включает и одну выделенную базу без Ctrl (issue #53):
+                    // пакетный блок виден при count >= 1 (в режиме «Пользователь» — системный).
+                    // Issue #85 (v1.0.1.32): при выделенной группе цели — базы группы,
+                    // заголовок — «Для группы (N)…».
+                    var batchTitleKey = _vm is { IsGroupBatchTarget: true }
+                        ? "Main.BatchForGroup"
+                        : "Main.BatchForSelected";
+                    _batchMenu.Header = _vm is null
+                        ? _batchMenu.Header
+                        : string.Format(LocalizationManager.T(batchTitleKey), count);
+                    _batchMenu.IsVisible = !restricted && count >= 1;
+                }
+                if (_customActionsMenu is not null)
+                {
+                    // Контекст/действия/цели могли измениться с прошлого открытия
+                    // (выделение, приватность, правки окна настроек) — подменю
+                    // перестраивается каждый раз, как batch-блок.
+                    PopulateCustomActionsMenu();
+                }
 
-                // Пользовательские действия (0.3.9.198): контекст/действия/цели могли
-                // измениться с прошлого открытия (выделение, приватность, правки окна
-                // настроек) — подменю перестраивается каждый раз, как batch-блок.
-                PopulateCustomActionsMenu();
+                // Чистка «висячих» разделителей (issue #105, доработка 7OH): разделитель
+                // показывается только между двумя видимыми пунктами — в начале/в конце
+                // меню, рядом со скрытыми (batch-блок, пользовательские действия) и
+                // подряд идущие скрываются/схлопываются. Выполняется после установки
+                // финальной видимости пунктов (batch и пользовательские действия).
+                CollapseDanglingSeparators(menu.Items);
             };
 
-            menu.Items.Add(MenuSeparator());
-
-            // Подменю «Обновление и связь»: обновление информации о конфигурации, проверка
-            // обновлений и привязка базы к конфигурации (issue #287).
-            var updateMenu = new MenuItem
-            {
-                Header = LocalizationManager.T("Menu.UpdateAndLink"),
-                Icon = MenuIcon("IconRefresh", "#14B8A6")
-            };
-            updateMenu.Styled(Themes.ControlThemes.ModernMenuItem);
-            updateMenu.Items.Add(MenuAction("Main.RefreshConfigInfo", _vm.RefreshConfigurationInfoCommand, null, "IconCloudDownload", "#14B8A6"));
-            // Проверка обновлений конфигураций 1С (функции №21/№22): F9 — для выбранной
-            // ИБ, ALT+F9 — окно «Актуальные релизы». Сочетания показываются из настроек.
-            updateMenu.Items.Add(MenuAction("Updates.CheckTitle", _vm.CheckUpdateCommand, _vm.HotkeyCheckUpdate, "IconCloudDownload", "#14B8A6"));
-            updateMenu.Items.Add(MenuSeparator());
-            // «Актуальные релизы» перенесено в общее подменю «Утилиты» верхней панели (issue #262).
-            var linkItem = new MenuItem { Header = LocalizationManager.T("Updates.ConfigLink") };
-            linkItem.Styled(Themes.ControlThemes.ModernMenuItem);
-            linkItem.Click += (_, _) =>
-            {
-                if (_vm.SelectedInfobase is not null)
-                    _vm.OpenConfigUpdateLink(_vm.SelectedInfobase);
-            };
-            updateMenu.Items.Add(linkItem);
-            menu.Items.Add(updateMenu);
-
-            // Подменю «Администрирование»: блокировки, каталог и проверка целостности (issue #287).
-            // «Зарегистрировать COM-коннектор» и «История запусков» здесь нет намеренно:
-            // внешнее соединение это COM, в Linux регистрировать нечего, а история запусков
-            // ждёт порта сервисов запуска.
-            var adminMenu = new MenuItem
-            {
-                Header = LocalizationManager.T("Menu.Administration"),
-                Icon = MenuIcon("IconServer", "#EF4444")
-            };
-            adminMenu.Styled(Themes.ControlThemes.ModernMenuItem);
-            // Блокировка сеансов файловой ИБ (функция №20, Ctrl+Alt+L). Временная
-            // блокировка приложения (функция №19) перенесена в «Утилиты» (issue #294).
-            adminMenu.Items.Add(MenuAction("SessionLock.Title", _vm.ShowSessionLockCommand, _vm.HotkeySessionLock, "IconRights", "#EF4444"));
-            adminMenu.Items.Add(MenuSeparator());
-            // Диагностика сети до сервера 1С (функция 12): DNS/ICMP/TCP-проверка хоста
-            // и портов 1540/1541/1545 с выводами по проблемам. CanExecute — только для
-            // клиент-серверной и веб-базы (файловая — пункт гаснет).
-            adminMenu.Items.Add(MenuAction("Main.NetworkDiagnostics", _vm.NetworkDiagnosticsCommand, null, "IconNetwork", "#3B82F6"));
-            adminMenu.Items.Add(MenuAction("Main.OpenCatalog", _vm.OpenInfobaseFolderCommand, null, "IconFolderOpen", "#0EA5E9"));
-            // Дублирование базы (0.3.9.100, функция №10): файловая ИБ — копия каталога,
-            // клиент-серверная — клон на сервере; для запущенной базы пункт гаснет (CanExecute).
-            adminMenu.Items.Add(MenuAction("Clone.Title", _vm.CloneInfobaseCommand, null, "IconCopy", "#14B8A6"));
-            // Администрирование ИБ (Этап 6, функция №29): проверка целостности файловой ИБ
-            // (chdbfl). Консоль серверов перенесена в «Утилиты» (issue #287).
-            adminMenu.Items.Add(MenuAction("Admin.CheckIntegrity", _vm.CheckIntegrityCommand, _vm.HotkeyCheckIntegrity, "IconDatabase", "#10B981"));
-            menu.Items.Add(adminMenu);
-
-            // Подменю «Резервирование»: выгрузки и список выгрузок (issue #287).
-            // «Сценарии резервирования» и «Выполнить резервирование» перенесены в общее
-            // меню «Утилиты» (issue #293); «Список выгрузок» (функция №18, Ctrl+Shift+F7)
-            // остаётся здесь.
-            var backupMenu = new MenuItem
-            {
-                Header = LocalizationManager.T("Menu.Backup"),
-                Icon = MenuIcon("IconDatabaseExport", "#0EA5E9")
-            };
-            backupMenu.Styled(Themes.ControlThemes.ModernMenuItem);
-            backupMenu.Items.Add(MenuAction("Main.DumpToDt", _vm.DumpInfobaseDtCommand, null, "IconDatabaseExport", "#0EA5E9"));
-            backupMenu.Items.Add(MenuAction("Main.DumpConfigToCf", _vm.DumpConfigurationCfCommand, null, "IconFileExport", "#3B82F6"));
-            backupMenu.Items.Add(MenuSeparator());
-            backupMenu.Items.Add(MenuAction("Restore.Title", _vm.ShowExportsListCommand, _vm.HotkeyExportsList, null, null));
-            menu.Items.Add(backupMenu);
-
-            // Подменю «Очистить кэш»: три варианта очистки. Сочетание Ctrl+Shift+C (открытие
-            // окна очистки обоих кешей) показано на пункте «Программный и пользовательский».
-            var cacheMenu = new MenuItem
-            {
-                Header = LocalizationManager.T("Main.ClearCache"),
-                Icon = MenuIcon("IconBroom", "#14B8A6")
-            };
-            cacheMenu.Styled(Themes.ControlThemes.ModernMenuItem);
-            cacheMenu.Items.Add(MenuAction("Main.ClearProgramCache", _vm.ClearProgramCacheCommand));
-            cacheMenu.Items.Add(MenuAction("Main.ClearUserCache", _vm.ClearUserCacheCommand));
-            cacheMenu.Items.Add(MenuSeparator());
-            cacheMenu.Items.Add(MenuAction("Main.ClearCacheBoth", _vm.ClearCacheBothCommand, _vm.HotkeyClearCache));
-            menu.Items.Add(cacheMenu);
-
-            // «Удалить» отделён разделителями сверху и снизу, как в issue #242 (соответствует WPF).
-            menu.Items.Add(MenuSeparator());
-            menu.Items.Add(MenuAction("Main.Delete", _vm.DeleteInfobaseCommand, _vm.HotkeyDelete, "IconDelete", "#EF4444"));
-            menu.Items.Add(MenuSeparator());
-            // «Найти в списке»: переход к базе в общем списке «Все базы» (issue #285).
-            menu.Items.Add(MenuAction("Main.FindInList", _vm.FindInListCommand, _vm.HotkeyFindInList, "IconSearch", "#3B82F6"));
-            menu.Items.Add(MenuAction("Main.DesktopShortcut", _vm.CreateDesktopShortcutCommand, null, "IconDesktopClassic", "#6366F1"));
-            menu.Items.Add(MenuAction("Main.CopyConnectionString", _vm.CopyConnectionStringCommand, null, "IconCopy", "#06B6D4"));
-            menu.Items.Add(MenuSeparator());
-            // «Изменить настройки» (аналог «Свойств» в ОС) размещён внизу меню,
-            // после разделителя, как в issue #242 (соответствует WPF).
-            menu.Items.Add(MenuAction("Main.EditSettings", _vm.EditInfobaseCommand, _vm.HotkeyEdit, "IconEdit", "#3B82F6"));
             return menu;
+        }
+
+        /// <summary>
+        /// Скрывает «висячие» и подряд идущие разделители меню (issue #105, доработка 7OH):
+        /// разделитель отображается, только если сверху и снизу от него есть видимый пункт
+        /// (сквозь любые скрытые); из нескольких показанных подряд остаётся первый.
+        /// Корневой уровень меню, не рекурсивно (подменю чистит резолвер при фильтрации).
+        /// </summary>
+        private static void CollapseDanglingSeparators(ItemCollection items)
+        {
+            var list = items.Cast<Avalonia.Controls.Control>().ToList();
+            var count = list.Count;
+            if (count == 0)
+                return;
+
+            var visibleItem = new bool[count];
+            for (var i = 0; i < count; i++)
+                visibleItem[i] = list[i] is Avalonia.Controls.MenuItem m && m.IsVisible;
+
+            var show = new bool[count];
+            // Шаг 1: у разделителя есть видимый пункт сверху.
+            var seenVisible = false;
+            for (var i = 0; i < count; i++)
+            {
+                if (list[i] is Separator)
+                    show[i] = seenVisible;
+                else if (visibleItem[i])
+                    seenVisible = true;
+            }
+            // Шаг 2: у разделителя есть видимый пункт снизу.
+            seenVisible = false;
+            for (var i = count - 1; i >= 0; i--)
+            {
+                if (list[i] is Separator)
+                    show[i] &= seenVisible;
+                else if (visibleItem[i])
+                    seenVisible = true;
+            }
+            // Шаг 3: из нескольких показанных подряд (без видимого пункта между) — первый.
+            var lastShownIndex = -1;
+            for (var i = 0; i < count; i++)
+            {
+                if (list[i] is not Separator)
+                {
+                    if (visibleItem[i])
+                        lastShownIndex = -1; // между разделителями появился видимый пункт
+                    continue;
+                }
+                if (!show[i])
+                    continue;
+                if (lastShownIndex >= 0)
+                    show[i] = false; // подряд — скрываем второй и далее
+                else
+                    lastShownIndex = i;
+            }
+            // Применяем видимость.
+            for (var i = 0; i < count; i++)
+            {
+                if (list[i] is Separator sep)
+                    sep.IsVisible = show[i];
+            }
+        }
+
+        /// <summary>Целевой контекст меню — выбранная группа дерева (без мультивыделения
+        /// и без выделенной базы). Узел «Закреплённые» не считается; узел «Без группы»
+        /// считается групповым контекстом (issue #113): для него доступны групповые
+        /// операции (очистка кэша баз группы, пакетные операции), кроме требующих
+        /// реальной группы (удаление).</summary>
+        private bool IsRowMenuGroupContext() =>
+            _vm is { } vm &&
+            vm.SelectedInfobase is null &&
+            (vm.SelectedGroupNode?.Group is not null || IsRowMenuNoGroupContext(vm));
+
+        /// <summary>Выбран служебный узел «Без группы» (Group == null, маркер NoGroup).</summary>
+        private static bool IsRowMenuNoGroupContext(ViewModels.MainViewModel vm) =>
+            vm.SelectedGroupNode is { Group: null } node &&
+            string.Equals(node.Marker, GroupNodeViewModel.NoGroupMarker, StringComparison.Ordinal);
+
+        /// <summary>
+        /// Перестраивает содержимое контекстного меню дерева по актуальной компоновке
+        /// (issue #105): вызывается из Opening при смене целевого контекста (группа ↔ база).
+        /// Для группы узлы компоновки фильтруются по применимости
+        /// (<see cref="ContextMenuResolver.FilterForGroup"/>).
+        /// </summary>
+        private void RebuildRowAvaloniaContextMenu(ContextMenu menu)
+        {
+            if (_vm is null)
+                return;
+            var store = AppServices.TryGetService<IContextMenuLayoutStore>();
+            var layout = ContextMenuResolver.PrepareForMenu(ContextMenuResolver.Resolve(_vm.Settings, store));
+            if (layout is null)
+                return;
+            menu.Items.Clear();
+            _customActionsMenu = null;
+            _customActionsSeparator = null;
+            _batchMenu = null;
+            var forGroup = IsRowMenuGroupContext();
+            var isNoGroup = forGroup && IsRowMenuNoGroupContext(_vm);
+            _rowContextMenuBuiltForGroup = forGroup;
+            AppendRowAvaloniaNodes(menu.Items,
+                forGroup ? ContextMenuResolver.FilterForGroup(layout.Root, isNoGroup) : layout.Root);
+        }
+
+        /// <summary>Рекурсивно добавляет узлы компоновки контекстного меню в целевой
+        /// список пунктов меню (issue #56); аналог <see cref="AppendAvaloniaNodes"/>
+        /// для меню «Утилиты».</summary>
+        private void AppendRowAvaloniaNodes(ItemCollection target, List<ContextMenuNode> nodes)
+        {
+            if (nodes is null || target is null)
+                return;
+            Separator? lastSeparator = null;
+            foreach (var node in nodes)
+            {
+                if (node is null || !node.Visible)
+                    continue;
+                if (node.SeparatorBefore && target.Count > 0)
+                {
+                    var s = MenuSeparator();
+                    target.Add(s);
+                    lastSeparator = s;
+                }
+                if (string.Equals(node.Kind, "separator", StringComparison.Ordinal))
+                {
+                    // Узел-разделитель (issue #374): отдельный элемент дерева компоновки.
+                    if (target.Count > 0)
+                    {
+                        var s = MenuSeparator();
+                        target.Add(s);
+                        lastSeparator = s;
+                    }
+                    continue;
+                }
+                if (string.Equals(node.Kind, "group", StringComparison.Ordinal))
+                {
+                    var sub = new MenuItem
+                    {
+                        Header = RowAvaloniaGroupTitle(node),
+                        Icon = RowAvaloniaGroupIcon(node)
+                    };
+                    sub.Styled(Themes.ControlThemes.ModernMenuItem);
+                    AppendRowAvaloniaNodes(sub.Items, node.Children);
+                    target.Add(sub);
+                }
+                else
+                {
+                    var item = CreateRowAvaloniaItem(node);
+                    if (item is null)
+                        continue;
+                    var catalog = ContextMenuCatalog.Find(node.ItemId);
+                    if (catalog?.CommandKind == ContextMenuCommandKind.CustomActions)
+                    {
+                        _customActionsMenu = item;
+                        _customActionsSeparator = lastSeparator;
+                        if (_customActionsSeparator is not null)
+                            _customActionsSeparator.IsVisible = false;
+                    }
+                    target.Add(item);
+                }
+            }
+        }
+
+        /// <summary>Заголовок группы контекстного меню: пользовательский или локализованный стандартный.</summary>
+        private string RowAvaloniaGroupTitle(ContextMenuNode node)
+        {
+            if (!string.IsNullOrWhiteSpace(node.CustomTitle))
+                return node.CustomTitle!;
+            var key = ContextMenuCatalog.GroupTitleKey(node.GroupId ?? string.Empty);
+            return string.IsNullOrEmpty(key) ? string.Empty : LocalizationManager.T(key);
+        }
+
+        /// <summary>Иконка группы контекстного меню: из компоновки → стандартная каталога.</summary>
+        private static Control? RowAvaloniaGroupIcon(ContextMenuNode node)
+        {
+            var iconKey = !string.IsNullOrWhiteSpace(node.IconKey)
+                ? node.IconKey!
+                : ContextMenuCatalog.GroupAvaloniaIconKey(node.GroupId ?? string.Empty);
+            var color = !string.IsNullOrWhiteSpace(node.IconColor)
+                ? node.IconColor!
+                : ContextMenuCatalog.GroupIconColor(node.GroupId ?? string.Empty);
+            if (string.IsNullOrWhiteSpace(iconKey) || string.IsNullOrWhiteSpace(color))
+                return null;
+            return MenuIcon(iconKey, color);
+        }
+
+        /// <summary>Создаёт пункт контекстного меню по узлу-ссылке на пункт каталога
+        /// (null — неизвестный пункт или платформенный фильтр).</summary>
+        private MenuItem? CreateRowAvaloniaItem(ContextMenuNode node)
+        {
+            var catalogItem = ContextMenuCatalog.Find(node.ItemId);
+            if (catalogItem is null)
+                return null;
+            // Платформенные фильтры: «Зарегистрировать COM-коннектор» — только Windows/WPF
+            // (в Linux регистрировать нечего); «История запусков» — сервиса запусков
+            // на Linux нет (прежнее поведение Avalonia-меню).
+            if (catalogItem.CommandKind is ContextMenuCommandKind.RegisterComConnector
+                or ContextMenuCommandKind.LaunchHistory)
+                return null;
+
+            // DisplayText(): ключ локализации + отметка «ПРО» для пунктов с
+            // RequiredFeature без лицензии (как в меню «Утилиты», issue #56).
+            var item = new MenuItem { Header = catalogItem.DisplayText() };
+            item.Styled(Themes.ControlThemes.ModernMenuItem);
+
+            // Иконки пунктов (пара «ключ Icon* → цвет») воспроизводят прежнее
+            // Avalonia-меню v1.0.0.66 (обратная совместимость при выключенной правке).
+            var (iconKey, iconColor) = RowAvaloniaItemIcon(catalogItem.CommandKind);
+            if (!string.IsNullOrWhiteSpace(iconKey) && !string.IsNullOrWhiteSpace(iconColor))
+                item.Icon = MenuIcon(iconKey, iconColor);
+
+            var gesture = AvaloniaRowHotkey(catalogItem.HotkeyKey);
+            if (Controls.HotkeyBox.TryParse(gesture, out var parsed) && parsed is not null)
+                item.InputGesture = parsed;
+
+            // Динамические узлы стартуют скрытыми (как в прежнем меню): видимость
+            // устанавливает Opening (batch-блок, пользовательские действия).
+            if (catalogItem.CommandKind is ContextMenuCommandKind.CustomActions
+                or ContextMenuCommandKind.BatchOperations)
+                item.IsVisible = false;
+
+            ApplyRowAvaloniaCommand(item, catalogItem);
+            return item;
+        }
+
+        /// <summary>Иконки пунктов контекстного меню (Avalonia): прежние пары «ключ/цвет»
+        /// из BuildRowContextMenu v1.0.0.66; null — без иконки (как было в Avalonia-меню).</summary>
+        private static (string? Icon, string? Color) RowAvaloniaItemIcon(ContextMenuCommandKind kind) => kind switch
+        {
+            ContextMenuCommandKind.LaunchEnterprise => ("IconPlay", "@SuccessBrush"),
+            ContextMenuCommandKind.LaunchConfigurator => ("IconSettings", "@InfoBrush"),
+            ContextMenuCommandKind.RunScript => ("IconScript", "@InfoBrush"),
+            ContextMenuCommandKind.CustomActions => ("IconScript", "@InfoBrush"),
+            ContextMenuCommandKind.ToFavorites => ("IconStar", "@WarningBrush"),
+            ContextMenuCommandKind.Pin => ("IconPin", "@PurpleAccentBrush"),
+            ContextMenuCommandKind.AddBase => ("IconAdd", "@SuccessBrush"),
+            ContextMenuCommandKind.RefreshConfigInfo => ("IconCloudDownload", "@InfoBrush"),
+            ContextMenuCommandKind.CheckUpdate => ("IconCloudDownload", "@InfoBrush"),
+            ContextMenuCommandKind.SessionLock => ("IconRights", "@ErrorBrush"),
+            ContextMenuCommandKind.NetworkDiagnostics => ("IconNetwork", "@InfoBrush"),
+            ContextMenuCommandKind.OpenInfobaseFolder => ("IconFolderOpen", "@InfoBrush"),
+            ContextMenuCommandKind.CloneBase => ("IconCopy", "@InfoBrush"),
+            ContextMenuCommandKind.TestDeploy => ("IconCloudUpload", "@SuccessBrush"),
+            ContextMenuCommandKind.CheckIntegrity => ("IconDatabase", "@SuccessBrush"),
+            ContextMenuCommandKind.DumpToDt => ("IconDatabaseExport", "@InfoBrush"),
+            ContextMenuCommandKind.DumpConfigToCf => ("IconFileExport", "@InfoBrush"),
+            ContextMenuCommandKind.Delete => ("IconDelete", "@ErrorBrush"),
+            ContextMenuCommandKind.FindInList => ("IconSearch", "@InfoBrush"),
+            ContextMenuCommandKind.CreateDesktopShortcut => ("IconDesktopClassic", "@PurpleAccentBrush"),
+            ContextMenuCommandKind.CopyConnectionString => ("IconCopy", "@InfoBrush"),
+            ContextMenuCommandKind.EditSettings => ("IconEdit", "@InfoBrush"),
+            ContextMenuCommandKind.Notes => ("IconNote", "@PurpleAccentBrush"),
+            _ => (null, null) // ConfigLink/ShowExportsList/кэш-пункты — без иконки (как было)
+        };
+
+        /// <summary>Хоткей пункта контекстного меню по имени свойства MainViewModel (из каталога).</summary>
+        private string? AvaloniaRowHotkey(string? hotkeyKey)
+        {
+            if (string.IsNullOrWhiteSpace(hotkeyKey))
+                return null;
+            switch (hotkeyKey)
+            {
+                case "HotkeyEnterprise": return _vm?.HotkeyEnterprise;
+                case "HotkeyConfigurator": return _vm?.HotkeyConfigurator;
+                case "HotkeyRunScript": return _vm?.HotkeyRunScript;
+                case "HotkeyFavorite": return _vm?.HotkeyFavorite;
+                case "HotkeyPin": return _vm?.HotkeyPin;
+                case "HotkeyAdd": return _vm?.HotkeyAdd;
+                case "HotkeyCheckUpdate": return _vm?.HotkeyCheckUpdate;
+                case "HotkeySessionLock": return _vm?.HotkeySessionLock;
+                case "HotkeyCheckIntegrity": return _vm?.HotkeyCheckIntegrity;
+                case "HotkeyExportsList": return _vm?.HotkeyExportsList;
+                case "HotkeyClearCache": return _vm?.HotkeyClearCache;
+                case "HotkeyDelete": return _vm?.HotkeyDelete;
+                case "HotkeyFindInList": return _vm?.HotkeyFindInList;
+                case "HotkeyEdit": return _vm?.HotkeyEdit;
+                default: return null;
+            }
+        }
+
+        /// <summary>Привязывает команду/действие к пункту контекстного меню (Avalonia).</summary>
+        private void ApplyRowAvaloniaCommand(MenuItem item, ContextMenuItem catalogItem)
+        {
+            switch (catalogItem.CommandKind)
+            {
+                case ContextMenuCommandKind.LaunchEnterprise:
+                    item.Command = _vm!.LaunchEnterpriseCommand; break;
+                case ContextMenuCommandKind.LaunchConfigurator:
+                    item.Command = _vm!.LaunchConfiguratorCommand; break;
+                case ContextMenuCommandKind.RunScript:
+                    item.Command = _vm!.RunScriptForSelectedCommand; break;
+                case ContextMenuCommandKind.CustomActions:
+                    break; // динамическое подменю — наполняется в Opening
+                case ContextMenuCommandKind.ToFavorites:
+                    item.Command = _vm!.ToggleFavoriteCommand; break;
+                case ContextMenuCommandKind.Pin:
+                    item.Command = _vm!.TogglePinCommand; break;
+                case ContextMenuCommandKind.AddBase:
+                    item.Command = _vm!.AddInfobaseCommand; break;
+                case ContextMenuCommandKind.BatchOperations:
+                    PopulateRowAvaloniaBatchMenu(item); break; // блок «Для выделенных (N)…»
+                case ContextMenuCommandKind.RefreshConfigInfo:
+                    item.Command = _vm!.RefreshConfigurationInfoCommand; break;
+                case ContextMenuCommandKind.CheckUpdate:
+                    item.Command = _vm!.CheckUpdateCommand; break;
+                case ContextMenuCommandKind.ConfigLink:
+                    item.Click += (_, _) =>
+                    {
+                        if (_vm!.SelectedInfobase is not null)
+                            _vm.OpenConfigUpdateLink(_vm.SelectedInfobase);
+                    }; break;
+                case ContextMenuCommandKind.SessionLock:
+                    item.Command = _vm!.ShowSessionLockCommand; break;
+                case ContextMenuCommandKind.RegisterComConnector:
+                    break; // не строится на Linux (фильтр CreateRowAvaloniaItem)
+                case ContextMenuCommandKind.NetworkDiagnostics:
+                    item.Command = _vm!.NetworkDiagnosticsCommand; break;
+                case ContextMenuCommandKind.OpenInfobaseFolder:
+                    item.Command = _vm!.OpenInfobaseFolderCommand; break;
+                case ContextMenuCommandKind.CloneBase:
+                    item.Command = _vm!.CloneInfobaseCommand; break;
+                case ContextMenuCommandKind.TestDeploy:
+                    item.Command = _vm!.TestDeployCommand; break;
+                case ContextMenuCommandKind.CheckIntegrity:
+                    item.Command = _vm!.CheckIntegrityCommand; break;
+                case ContextMenuCommandKind.WebPublish:
+                    item.Command = _vm!.WebPublishCommand; break;
+                case ContextMenuCommandKind.LaunchHistory:
+                    break; // команды нет на Linux (фильтр CreateRowAvaloniaItem)
+                case ContextMenuCommandKind.DumpToDt:
+                    item.Command = _vm!.DumpInfobaseDtCommand; break;
+                case ContextMenuCommandKind.DumpConfigToCf:
+                    item.Command = _vm!.DumpConfigurationCfCommand; break;
+                case ContextMenuCommandKind.ShowExportsList:
+                    item.Command = _vm!.ShowExportsListCommand; break;
+                case ContextMenuCommandKind.ClearProgramCache:
+                    item.Command = _vm!.ClearProgramCacheCommand; break;
+                case ContextMenuCommandKind.ClearUserCache:
+                    item.Command = _vm!.ClearUserCacheCommand; break;
+                case ContextMenuCommandKind.ClearCacheBoth:
+                    item.Command = _vm!.ClearCacheBothCommand; break;
+                // Открытие папок кеша (issue #110).
+                case ContextMenuCommandKind.OpenProgramCacheFolder:
+                    item.Command = _vm!.OpenProgramCacheFolderCommand; break;
+                case ContextMenuCommandKind.OpenUserCacheFolder:
+                    item.Command = _vm!.OpenUserCacheFolderCommand; break;
+                case ContextMenuCommandKind.Delete:
+                    item.Command = _vm!.DeleteInfobaseCommand; break;
+                case ContextMenuCommandKind.FindInList:
+                    item.Command = _vm!.FindInListCommand; break;
+                case ContextMenuCommandKind.CreateDesktopShortcut:
+                    item.Command = _vm!.CreateDesktopShortcutCommand; break;
+                case ContextMenuCommandKind.CopyConnectionString:
+                    item.Command = _vm!.CopyConnectionStringCommand; break;
+                case ContextMenuCommandKind.EditSettings:
+                    item.Command = _vm!.EditInfobaseCommand; break;
+                case ContextMenuCommandKind.Notes:
+                    item.Command = _vm!.ShowBaseNotesCommand; break;
+                case ContextMenuCommandKind.MassLoadCf:
+                    item.Command = _vm!.MassLoadCfCommand; break;
+            }
+        }
+
+        /// <summary>Наполняет блок «Для выделенных (N)…» (мультивыделение, 0.3.9.90) —
+        /// состав прежнего Avalonia-меню (MainWindow.Avalonia.Tree.cs:2034–2050).</summary>
+        private void PopulateRowAvaloniaBatchMenu(MenuItem batchMenu)
+        {
+            batchMenu.Header = _vm?.BatchMenuTitle ?? LocalizationManager.T("Main.BatchForSelected");
+            batchMenu.Icon = MenuIcon("IconTag", "@PurpleAccentBrush");
+            batchMenu.Styled(Themes.ControlThemes.ModernMenuItem);
+            batchMenu.Items.Add(BatchMenuAction("Main.BatchAssignTag", OnBatchAssignTagClick, "IconTag", "@InfoBrush"));
+            batchMenu.Items.Add(BatchMenuAction("Main.BatchMoveToGroup", OnBatchMoveToGroupClick, "IconFolder", "@InfoBrush"));
+            batchMenu.Items.Add(BatchMenuAction("Main.BatchAddFavorites", OnBatchAddFavoritesClick, "IconStar", "@WarningBrush"));
+            // Групповой запуск Предприятие/Конфигуратор (issue #85, v1.0.1.43):
+            // последовательный запуск всех целей блока — сценарий «открыть сразу
+            // все нужные базы»; подтверждение, сводка, ошибки не прерывают остальные.
+            batchMenu.Items.Add(BatchMenuAction("Main.BatchRunEnterprise", OnBatchRunEnterpriseClick, "IconPlay", "@SuccessBrush"));
+            batchMenu.Items.Add(BatchMenuAction("Main.BatchRunConfigurator", OnBatchRunConfiguratorClick, "IconSettings", "@InfoBrush"));
+            batchMenu.Items.Add(BatchMenuAction("Main.BatchRunBackup", OnBatchRunBackupClick, "IconDatabaseExport", "@SuccessBrush"));
+            // Массовая выгрузка выделенных баз в DT/CF с шаблоном имени (issue #92).
+            batchMenu.Items.Add(BatchMenuAction("Main.BatchDumpDtCf", OnBatchDumpDtCfClick, "IconDatabaseExport", "@SuccessBrush"));
+            // Массовая загрузка конфигурации из .cf по списку выделенных баз (issue #92, v1.0.1.24).
+            batchMenu.Items.Add(BatchMenuAction("Main.BatchLoadCf", OnBatchLoadCfClick, "IconImport", "@WarningBrush"));
+            // Пакетные Блокировка/Разблокировка сеансов (issue #85, v1.0.1.32, запрос
+            // leonvlas: «команда "Блокировка" (разблокировка) сеансов информационных
+            // баз могла применяться к группам или к выделенным строкам»).
+            batchMenu.Items.Add(BatchMenuAction("Main.BatchLockSessions", OnBatchLockSessionsClick, "IconLock", "@WarningBrush"));
+            batchMenu.Items.Add(BatchMenuAction("Main.BatchUnlockSessions", OnBatchUnlockSessionsClick, "IconLockOpen", "@InfoBrush"));
+            batchMenu.Items.Add(BatchMenuAction("Main.BatchCheckAvailability", OnBatchCheckAvailabilityClick, "IconCloudDownload", "@InfoBrush"));
+            // Массовая загрузка cf через Конфигуратор (issue #106, автор aepkugesi):
+            // опции перед загрузкой (выгрузка .dt, завершение сеансов, блокировки).
+            batchMenu.Items.Add(BatchMenuAction("Main.BatchLoadCfCfg", OnBatchMassLoadCfClick, "IconImport", "@ErrorBrush"));
+            // Массовая замена строк подключения (0.3.9.191, функция 6): окно с правилом
+            // «найти → заменить на» по полям строк подключения выделенных баз.
+            batchMenu.Items.Add(BatchMenuAction("Main.BatchConnectionReplace", OnBatchConnectionReplaceClick, "IconFindReplace", "@WarningBrush"));
+            // Смена платформы выделенных баз (issue #54, переработка по комментарию 7OH):
+            // отдельное окно выбора установленной версии вместо галочки в «Замене строк…».
+            batchMenu.Items.Add(BatchMenuAction("Main.BatchChangePlatform", OnBatchChangePlatformClick, "IconPackageVariant", "@SuccessBrush"));
+            batchMenu.Items.Add(BatchMenuAction("Main.BatchDelete", OnBatchDeleteClick, "IconDelete", "@ErrorBrush"));
+            _batchMenu = batchMenu;
         }
 
         /// <summary>
@@ -2150,7 +3815,16 @@ namespace Workspace1C
         /// WPF у каждого пункта свой цвет, и он один и тот же в светлой и тёмной.
         /// </summary>
         private static Control MenuIcon(string iconKey, string colorHex)
-            => IconHelper.MakeIcon(iconKey, 16, new SolidColorBrush(Color.Parse(colorHex)));
+            => IconHelper.MakeIcon(iconKey, 16, Themes.ThemeBrushes.FromSpec(colorHex));
+
+        /// <summary>
+        /// Кисть из строковой спецификации: «@КлючКисти» — ресурс темы,
+        /// иначе HEX вида «#RRGGBB». Прямой Color.Parse на «@»-спецификациях
+        /// кидал FormatException и валил старт окна на Linux (issue #89):
+        /// ключи кистей («@WarningBrush», «@InfoBrush», «@PurpleAccentBrush»)
+        /// приходят сюда из тех же параметров, что и HEX-литералы.
+        /// </summary>
+        private static IBrush SpecBrush(string spec) => ThemeBrushes.FromSpec(spec);
 
         // ======================= Пользовательские действия (0.3.9.198) =======================
 
@@ -2193,7 +3867,7 @@ namespace Workspace1C
                 var action = info.Action;
                 var item = new MenuItem { Header = action.Name, IsEnabled = !running };
                 item.Styled(Themes.ControlThemes.ModernMenuItem);
-                item.Icon = MenuIcon("IconScript", "#06B6D4");
+                item.Icon = MenuIcon("IconScript", "@InfoBrush");
                 if (Controls.HotkeyBox.TryParse(action.Hotkey, out var gesture) && gesture is not null)
                     item.InputGesture = gesture;
                 item.Click += async (_, _) => await _vm.ExecuteCustomActionAsync(action, info.Context);
@@ -2204,7 +3878,7 @@ namespace Workspace1C
 
             var settingsItem = new MenuItem { Header = LocalizationManager.T("Main.CustomActionsSettings") };
             settingsItem.Styled(Themes.ControlThemes.ModernMenuItem);
-            settingsItem.Icon = MenuIcon("IconTune", "#06B6D4");
+            settingsItem.Icon = MenuIcon("IconTune", "@InfoBrush");
             settingsItem.Click += (_, _) => _vm.ShowCustomActionsSettingsCommand.Execute(null);
             _customActionsMenu.Items.Add(settingsItem);
 
@@ -2234,10 +3908,13 @@ namespace Workspace1C
 
         // ======================= Пакетные операции (0.3.9.90) =======================
 
-        /// <summary>Назначить теги всем базам мультивыделения (issue #315).</summary>
+        /// <summary>
+        /// Назначить теги всем целевым базам — мультивыделению либо выбранной группе
+        /// (issue #315; группа — issue #137: guard раньше считал только мультивыделение).
+        /// </summary>
         private void OnBatchAssignTagClick()
         {
-            if (_vm is null || _vm.BatchSelectedCount == 0)
+            if (_vm is null || _vm.BatchOperationTargetCountIncludingGroup == 0)
                 return;
             var dlg = new TagPickWindow(_vm.TagFilterItems.Select(t => t.Name));
             // Пустой выбор (ничего не отмечено и новый тег не добавлен)
@@ -2248,10 +3925,13 @@ namespace Workspace1C
             _vm.ClearBatchSelection();
         }
 
-        /// <summary>Переместить все базы мультивыделения в выбранную группу.</summary>
+        /// <summary>
+        /// Переместить целевые базы (мультивыделение либо выбранную группу) в другую
+        /// группу (issue #137: для группы пункт молча ничего не делал).
+        /// </summary>
         private void OnBatchMoveToGroupClick()
         {
-            if (_vm is null || _vm.BatchSelectedCount == 0)
+            if (_vm is null || _vm.BatchOperationTargetCountIncludingGroup == 0)
                 return;
             var picker = new GroupPickerWindow(_vm.Groups, allowNone: true);
             if (!picker.ShowDialogSync(this))
@@ -2260,37 +3940,126 @@ namespace Workspace1C
             _vm.ClearBatchSelection();
         }
 
-        /// <summary>Добавить все базы мультивыделения в избранное.</summary>
+        /// <summary>
+        /// Добавить целевые базы (мультивыделение либо группу) в избранное
+        /// (issue #137: для группы пункт молча ничего не делал).
+        /// </summary>
         private void OnBatchAddFavoritesClick()
         {
-            if (_vm is null || _vm.BatchSelectedCount == 0)
+            if (_vm is null || _vm.BatchOperationTargetCountIncludingGroup == 0)
                 return;
             _vm.AddBatchToFavorites();
+            _vm.ClearBatchSelection();
+        }
+
+        /// <summary>
+        /// Групповой запуск «Предприятие» по выделенным базам/группе
+        /// (issue #85, v1.0.1.43): подтверждение, последовательный запуск, сводка.
+        /// </summary>
+        private void OnBatchRunEnterpriseClick()
+        {
+            if (_vm is null || _vm.BatchOperationTargetCountIncludingGroup == 0)
+                return;
+            _vm.ExecuteBatchLaunchEnterpriseForSelected();
+            _vm.ClearBatchSelection();
+        }
+
+        /// <summary>
+        /// Групповой запуск «Конфигуратор» по выделенным базам/группе
+        /// (issue #85, v1.0.1.43): подтверждение, последовательный запуск, сводка.
+        /// </summary>
+        private void OnBatchRunConfiguratorClick()
+        {
+            if (_vm is null || _vm.BatchOperationTargetCountIncludingGroup == 0)
+                return;
+            _vm.ExecuteBatchLaunchConfiguratorForSelected();
             _vm.ClearBatchSelection();
         }
 
         /// <summary>Выполнить сценарий резервирования для всех баз мультивыделения.</summary>
         private async void OnBatchRunBackupClick()
         {
-            if (_vm is null || _vm.BatchSelectedCount == 0)
+            // v100120: async void — исключение не должно уходить в глобальный обработчик
+            // без контекста операции (аудит async void, шаблон RelayCommand.Execute).
+            try
+            {
+                if (_vm is null || _vm.BatchOperationTargetCountIncludingGroup == 0)
+                    return;
+                await _vm.RunBatchBackupAsync();
+                _vm.ClearBatchSelection();
+            }
+            catch (Exception ex)
+            {
+                try { AppServices.TryGetService<Services.IAppLogger>()?.Error("Ошибка массового резервирования", ex); } catch { /* лог не роняет обработчик */ }
+            }
+        }
+
+        /// <summary>Массовая выгрузка выделенных баз/группы в DT/CF с шаблоном имени (issue #92; группа — issue #85).</summary>
+        private void OnBatchDumpDtCfClick()
+        {
+            if (_vm is null || _vm.BatchOperationTargetCountIncludingGroup == 0)
                 return;
-            await _vm.RunBatchBackupAsync();
+            _vm.ExecuteBatchDumpForSelected();
             _vm.ClearBatchSelection();
         }
 
-        /// <summary>Проверить доступность баз мультивыделения.</summary>
+        /// <summary>Массовая загрузка конфигурации из .cf по выделенным базам/группе (issue #92; группа — issue #85).</summary>
+        private void OnBatchLoadCfClick()
+        {
+            if (_vm is null || _vm.BatchOperationTargetCountIncludingGroup == 0)
+                return;
+            _vm.ExecuteBatchLoadCfForSelected();
+            _vm.ClearBatchSelection();
+        }
+
+        /// <summary>Пакетная блокировка сеансов выделенных баз/группы (issue #85, v1.0.1.32).</summary>
+        private void OnBatchLockSessionsClick()
+        {
+            if (_vm is null || _vm.BatchOperationTargetCountIncludingGroup == 0)
+                return;
+            _vm.ExecuteBatchLockSessionsForSelected();
+            _vm.ClearBatchSelection();
+        }
+
+        /// <summary>Пакетная разблокировка сеансов выделенных баз/группы (issue #85, v1.0.1.32).</summary>
+        private void OnBatchUnlockSessionsClick()
+        {
+            if (_vm is null || _vm.BatchOperationTargetCountIncludingGroup == 0)
+                return;
+            _vm.ExecuteBatchUnlockSessionsForSelected();
+            _vm.ClearBatchSelection();
+        }
+
+        /// <summary>
+        /// Массовая загрузка cf через Конфигуратор по выделенным базам/группе
+        /// (issue #106, автор aepkugesi): опции перед загрузкой (выгрузка .dt,
+        /// завершение сеансов, блокировка начала сеансов, блокировка регламентных
+        /// заданий), загрузка — /LoadCfg + /UpdateDBCfg.
+        /// </summary>
+        private void OnBatchMassLoadCfClick()
+        {
+            if (_vm is null || _vm.BatchOperationTargetCountIncludingGroup == 0)
+                return;
+            _vm.ExecuteMassLoadCfForSelected();
+            _vm.ClearBatchSelection();
+        }
+
+        /// <summary>Проверить доступность целевых баз — мультивыделения либо группы.</summary>
         private void OnBatchCheckAvailabilityClick()
         {
-            if (_vm is null || _vm.BatchSelectedCount == 0)
+            if (_vm is null || _vm.BatchOperationTargetCountIncludingGroup == 0)
                 return;
             _vm.CheckBatchAvailability();
             _vm.ClearBatchSelection();
         }
 
-        /// <summary>Удалить все базы мультивыделения (общее окно подтверждения по каждой).</summary>
+        /// <summary>
+        /// Удалить целевые базы — мультивыделение либо группу (по каждой базе отдельное
+        /// окно подтверждения с её именем).
+        /// </summary>
         private void OnBatchDeleteClick()
         {
-            if (_vm is null || _vm.BatchSelectedCount == 0)
+            if (_vm is null || _vm.BatchOperationTargetCountIncludingGroup == 0)
                 return;
             _vm.DeleteBatch();
             _vm.ClearBatchSelection();
@@ -2303,7 +4072,7 @@ namespace Workspace1C
         /// </summary>
         private void OnBatchConnectionReplaceClick()
         {
-            if (_vm is null || _vm.BatchSelectedCount == 0)
+            if (_vm is null || _vm.BatchOperationTargetCountIncludingGroup == 0)
                 return;
             var candidates = _vm.GetConnectionReplaceCandidates(ConnectionReplaceScope.BatchSelected);
             if (candidates.Count == 0)
@@ -2337,6 +4106,30 @@ namespace Workspace1C
                 onUndone: _vm.UndoLastConnectionReplace);
             var win = new ConnectionReplaceWindow(vm);
             win.ShowDialogSync(this);
+        }
+
+        /// <summary>
+        /// «Сменить платформу» («Для выделенных (N)…», issue #54, переработка): отдельное
+        /// окно выбора версии платформы из установленных; по «Сменить» заменяет её
+        /// выделенным базам через <see cref="ConnectionReplacementPlanner.ApplyPlatform"/> и
+        /// мост MainViewModel (та же undo-история и персистентность, что у замены строк).
+        /// После закрытия окна выделение снимается (как у остальных пакетных операций).
+        /// </summary>
+        private void OnBatchChangePlatformClick()
+        {
+            if (_vm is null || _vm.BatchOperationTargetCountIncludingGroup == 0)
+                return;
+            var candidates = _vm.GetConnectionReplaceCandidates(ConnectionReplaceScope.BatchSelected);
+            if (candidates.Count == 0)
+                return;
+            var vm = new PlatformChangeViewModel(
+                candidates,
+                installedPlatformVersions: _vm.InstalledPlatformVersions,
+                installedPlatformInfos: PlatformVersionService.FindInstalledVersionInfos(_vm.AdditionalPlatformSearchPaths),
+                onApplied: _vm.ApplyConnectionReplace);
+            var win = new PlatformChangeWindow(vm);
+            win.ShowDialogSync(this);
+            _vm.ClearBatchSelection();
         }
 
         /// <summary>

@@ -275,6 +275,51 @@ public sealed class ClusterImportViewModelTests
     }
 
     [Fact]
+    public async Task SelectAll_DoesNotCheckDuplicates_ImportOnly()
+    {
+        // issue #41 (переработка по комментарию 7OH): «Выделить все» возвращена на место —
+        // отмечает только импортируемые (не дубликаты) строки. Миграция вынесена
+        // в отдельное окно, поэтому дубликаты для импорта не нужны.
+        var existing = new[] { "Бухгалтерия", "Управление персоналом", "Кадры" }
+            .Select(n => RacInfobaseMapper.ToInfobase(
+                new RacInfobaseSummary { Name = n, Dbms = "MSSQLServer" }, "srv1", 1541, null, "Группа"))
+            .ToArray();
+        var vm = new ClusterImportViewModel(new FakeRacClient(singleCluster: true), existing);
+        await vm.ConnectAsync();
+
+        Assert.True(vm.Rows.Count > 0);
+        Assert.All(vm.Rows, r => Assert.True(r.IsDuplicate));
+        Assert.Equal(0, vm.CheckedCount);
+        Assert.NotEqual(string.Empty, vm.ActionHint);
+
+        vm.SelectAll();
+
+        // Дубликаты НЕ отмечаются — импорт их и так пропускает.
+        Assert.Equal(0, vm.CheckedCount);
+        Assert.Equal(0, vm.ReadyToImportCount);
+        Assert.Equal(
+            ClusterImportViewModel.BuildActionHint(false, vm.Rows.Count, vm.CheckedCount, 0),
+            vm.ActionHint);
+    }
+
+    [Fact]
+    public void ActionHint_ExplainsWhyImportIsDisabled()
+    {
+        // Идёт запрос — подсказки нет (виден индикатор занятости).
+        Assert.Equal(string.Empty, ClusterImportViewModel.BuildActionHint(true, 0, 0, 0));
+        // Нет строк, ничего не отмечено, отмечены только существующие — три разные причины.
+        var noBases = ClusterImportViewModel.BuildActionHint(false, 0, 0, 0);
+        var nothingChecked = ClusterImportViewModel.BuildActionHint(false, 3, 0, 0);
+        var onlyDuplicates = ClusterImportViewModel.BuildActionHint(false, 3, 2, 0);
+        Assert.NotEqual(string.Empty, noBases);
+        Assert.NotEqual(string.Empty, nothingChecked);
+        Assert.NotEqual(string.Empty, onlyDuplicates);
+        Assert.Equal(3, new[] { noBases, nothingChecked, onlyDuplicates }.Distinct().Count());
+        // Кнопка доступна — подсказки нет.
+        Assert.Equal(string.Empty, ClusterImportViewModel.BuildActionHint(false, 3, 2, 1));
+    }
+
+    [Fact]
     public async Task Import_ReturnsOnlyCheckedNewBases_WithMappedFields()
     {
         var client = new FakeRacClient(singleCluster: true);
@@ -915,7 +960,7 @@ public sealed class ClusterImportViewModelTests
         public int InfobaseRetryCount { get; private set; }
 
         public async Task<IReadOnlyList<RacInfobaseSummary>> GetInfobasesAsync(
-            RacConnectionParams parameters, System.Guid clusterId, CancellationToken cancellationToken = default)
+            RacConnectionParams parameters, System.Guid clusterId, CancellationToken cancellationToken = default, TimeSpan? timeout = null)
         {
             InfobaseCalls++;
             InfobaseClusterIds.Add(clusterId);
@@ -1008,12 +1053,14 @@ public sealed class ClusterImportViewModelTests
 
         public Task<bool> TerminateSessionAsync(
             RacConnectionParams parameters, System.Guid clusterId, System.Guid sessionId,
-            CancellationToken cancellationToken = default) =>
+            System.Guid? processId = null, string? infobaseUser = null,
+            string? infobasePassword = null, CancellationToken cancellationToken = default) =>
             Task.FromResult(true);
 
         public Task<bool> DisconnectConnectionAsync(
             RacConnectionParams parameters, System.Guid clusterId, System.Guid connectionId,
-            CancellationToken cancellationToken = default) =>
+            System.Guid? processId = null, string? infobaseUser = null,
+            string? infobasePassword = null, CancellationToken cancellationToken = default) =>
             Task.FromResult(true);
 
         // Создание/удаление/изменение баз (issue #3) окно импорта не использует — успех.
@@ -1029,7 +1076,8 @@ public sealed class ClusterImportViewModelTests
 
         public Task<bool> DropInfobaseAsync(
             RacConnectionParams parameters, System.Guid clusterId, System.Guid infobaseId,
-            bool dropDatabase = false, CancellationToken cancellationToken = default) =>
+            bool dropDatabase = false, string? infobaseUser = null,
+            string? infobasePassword = null, CancellationToken cancellationToken = default) =>
             Task.FromResult(true);
     }
 }

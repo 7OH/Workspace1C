@@ -41,6 +41,16 @@ public class ExportsListViewModel : ViewModelBase
     /// </summary>
     public void Refresh()
     {
+        var items = ScanItems();
+
+        Items.Clear();
+        foreach (var item in items)
+            Items.Add(item);
+    }
+
+    /// <summary>Сканирует каталоги (без обращения к <see cref="Items"/>) — синхронно.</summary>
+    private List<BackupExportItem> ScanItems()
+    {
         var dirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var dir in _settings.BackupTargetDirectories ?? new List<string>())
         {
@@ -86,7 +96,22 @@ public class ExportsListViewModel : ViewModelBase
         }
 
         items.Sort((a, b) => b.LastWriteTime.CompareTo(a.LastWriteTime));
+        return items;
+    }
 
+    /// <summary>
+    /// Асинхронное обновление (аудит производительности): сканирование каталогов
+    /// (в т.ч. сетевых) выполняется в фоновой задаче, а применение результата к
+    /// <see cref="Items"/> — в исходном (UI) контексте. Контекст вызывающего
+    /// НЕ подавляется (никакого <c>ConfigureAwait(false)</c>): изменение
+    /// <see cref="Items"/> допустимо только в UI-потоке, иначе WPF-привязка
+    /// бросает <see cref="NotSupportedException"/> «CollectionView не поддерживает
+    /// изменения из потока, отличного от потока Dispatcher» (issue #104: окно
+    /// «Список выгрузок» падало при первом обновлении после отрисовки).
+    /// </summary>
+    public async Task RefreshAsync()
+    {
+        var items = await Task.Run(ScanItems);
         Items.Clear();
         foreach (var item in items)
             Items.Add(item);

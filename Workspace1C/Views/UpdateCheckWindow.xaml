@@ -9,7 +9,6 @@
         MinHeight="500" MinWidth="680"
         WindowStartupLocation="CenterOwner"
         ResizeMode="CanResizeWithGrip"
-        FontFamily="Segoe UI"
         FontSize="13"
         ShowInTaskbar="False"
         Background="{DynamicResource ContentBackgroundBrush}">
@@ -25,59 +24,8 @@
             <Setter Property="Foreground" Value="{DynamicResource TextSecondaryBrush}"/>
         </Style>
 
-        <Style x:Key="PrimaryButtonStyle" TargetType="Button">
-            <Setter Property="Background" Value="#16A34A"/>
-            <Setter Property="BorderThickness" Value="0"/>
-            <Setter Property="Cursor" Value="Hand"/>
-            <Setter Property="Foreground" Value="White"/>
-            <Setter Property="FontWeight" Value="SemiBold"/>
-            <Setter Property="Template">
-                <Setter.Value>
-                    <ControlTemplate TargetType="Button">
-                        <Border x:Name="bd" Background="{TemplateBinding Background}" CornerRadius="8" Padding="14,8">
-                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                        </Border>
-                        <ControlTemplate.Triggers>
-                            <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="bd" Property="Background" Value="#15803D"/>
-                            </Trigger>
-                            <Trigger Property="IsPressed" Value="True">
-                                <Setter TargetName="bd" Property="Background" Value="#166534"/>
-                            </Trigger>
-                            <Trigger Property="IsEnabled" Value="False">
-                                <Setter TargetName="bd" Property="Opacity" Value="0.45"/>
-                            </Trigger>
-                        </ControlTemplate.Triggers>
-                    </ControlTemplate>
-                </Setter.Value>
-            </Setter>
-        </Style>
-
-        <Style x:Key="OutlineButtonStyle" TargetType="Button">
-            <Setter Property="Background" Value="Transparent"/>
-            <Setter Property="BorderThickness" Value="1.5"/>
-            <Setter Property="BorderBrush" Value="{DynamicResource BorderBrushColor}"/>
-            <Setter Property="Cursor" Value="Hand"/>
-            <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}"/>
-            <Setter Property="FontWeight" Value="SemiBold"/>
-            <Setter Property="Template">
-                <Setter.Value>
-                    <ControlTemplate TargetType="Button">
-                        <Border x:Name="bd" Background="{TemplateBinding Background}"
-                                BorderBrush="{TemplateBinding BorderBrush}"
-                                BorderThickness="{TemplateBinding BorderThickness}"
-                                CornerRadius="8" Padding="14,8">
-                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                        </Border>
-                        <ControlTemplate.Triggers>
-                            <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="bd" Property="Background" Value="{DynamicResource ItemHoverBrush}"/>
-                            </Trigger>
-                        </ControlTemplate.Triggers>
-                    </ControlTemplate>
-                </Setter.Value>
-            </Setter>
-        </Style>
+        <!-- Кнопки — единый контракт (issue #26): акцентная ModernButton и вторичная
+             SecondaryButton. Имена PrimaryButtonStyle/SecondaryButton сохранены. -->
 
         <!-- Ячейка таблицы вариантов цепочки обновлений (issue #352). -->
         <Style x:Key="ChainCellText" TargetType="TextBlock">
@@ -122,7 +70,7 @@
                             <!-- issue #352: признак отозванного релиза — красное предупреждение
                                  под текущей версией; видимость переключает UpdateChainDisplay. -->
                             <TextBlock x:Name="CurrentVersionMissingText" FontSize="12" Margin="0,4,0,0"
-                                       TextWrapping="Wrap" FontWeight="SemiBold" Foreground="#DC2626"
+                                       TextWrapping="Wrap" FontWeight="SemiBold" Foreground="{DynamicResource ErrorBrush}"
                                        Visibility="Collapsed"
                                        Text="{loc:Loc Updates.Chain.VersionMissing}"/>
                         </StackPanel>
@@ -158,7 +106,7 @@
                             <TextBlock FontWeight="SemiBold" Margin="0,0,0,4"
                                        Foreground="{DynamicResource TextSecondaryBrush}"
                                        Text="{loc:Loc Updates.Status}"/>
-                            <TextBlock x:Name="StatusText" FontSize="14" FontWeight="SemiBold" TextWrapping="Wrap"/>
+                            <TextBlock x:Name="StatusText" FontSize="15" FontWeight="SemiBold" TextWrapping="Wrap"/>
                         </StackPanel>
                     </Grid>
 
@@ -174,7 +122,7 @@
                     </TextBlock>
 
                     <TextBlock x:Name="ErrorText" FontSize="12" Margin="0,12,0,0" TextWrapping="Wrap"
-                               Foreground="#EF4444"/>
+                               Foreground="{DynamicResource ErrorBrush}"/>
 
                     <!-- Панель действий при ошибке авторизации (issue #323/#330/#334): имя
                          используемой учётной записи ИТС, открыть login.1c.ru в браузере,
@@ -184,11 +132,11 @@
                                    Foreground="{DynamicResource TextSecondaryBrush}"/>
                         <StackPanel Orientation="Horizontal" Margin="0,6,0,0">
                             <Button x:Name="OpenLoginButton" MinWidth="150" Height="32" Margin="0,0,8,0"
-                                    Style="{StaticResource OutlineButtonStyle}" Click="OnOpenLoginClick">
+                                    Style="{StaticResource SecondaryButton}" FontWeight="SemiBold" Click="OnOpenLoginClick">
                                 <TextBlock Text="{loc:Loc Updates.OpenLoginPage}" VerticalAlignment="Center"/>
                             </Button>
                             <Button x:Name="ItsAccountsButton" MinWidth="150" Height="32"
-                                    Style="{StaticResource OutlineButtonStyle}" Click="OnItsAccountsClick">
+                                    Style="{StaticResource SecondaryButton}" FontWeight="SemiBold" Click="OnItsAccountsClick">
                                 <TextBlock Text="{loc:Loc Updates.OpenItsAccounts}" VerticalAlignment="Center"/>
                             </Button>
                         </StackPanel>
@@ -249,13 +197,13 @@
                                      под контент (MinHeight), контент центрируется. -->
                                 <Button x:Name="ChainChooseFolderButton" MinWidth="96" MinHeight="30"
                                         VerticalContentAlignment="Center" Padding="12,5"
-                                        Margin="8,0,0,0" Style="{StaticResource OutlineButtonStyle}"
+                                        Margin="8,0,0,0" Style="{StaticResource SecondaryButton}" FontWeight="SemiBold"
                                         Click="OnChooseChainFolderClick">
                                     <TextBlock Text="{loc:Loc Updates.Chain.ChooseFolderButton}" VerticalAlignment="Center"/>
                                 </Button>
                                 <Button x:Name="ChainOpenFolderButton" MinWidth="96" MinHeight="30"
                                         VerticalContentAlignment="Center" Padding="12,5"
-                                        Margin="8,0,0,0" Style="{StaticResource OutlineButtonStyle}"
+                                        Margin="8,0,0,0" Style="{StaticResource SecondaryButton}" FontWeight="SemiBold"
                                         Click="OnOpenChainFolderClick">
                                     <TextBlock Text="{loc:Loc Updates.Chain.OpenFolder}" VerticalAlignment="Center"/>
                                 </Button>
@@ -303,7 +251,7 @@
             <!-- issue #371: кнопка «Список конфигураций» — открыть список типовых
                  конфигураций, чтобы проверить ссылки каталогов релизов сразу. -->
             <Button Grid.Column="0" MinWidth="180" Height="40" HorizontalAlignment="Left"
-                    Style="{StaticResource OutlineButtonStyle}" Click="OnOpenConfigListClick">
+                    Style="{StaticResource SecondaryButton}" FontWeight="SemiBold" Click="OnOpenConfigListClick">
                 <StackPanel Orientation="Horizontal">
                     <materialDesign:PackIcon Kind="DatabaseSettings" Width="16" Height="16"/>
                     <TextBlock Text="{loc:Loc Updates.OpenConfigList}" Margin="6,0,0,0" VerticalAlignment="Center"/>
@@ -314,33 +262,31 @@
                 <!-- Ширины кнопок не фиксированы (только минимальные): при любом шрифте и масштабе
                      DPI кнопка растягивается под текст и не обрезается (issue #323). -->
                 <Button x:Name="CheckButton" MinWidth="180" Height="40" Margin="0,0,10,0"
-                        Style="{StaticResource OutlineButtonStyle}" Click="OnCheckClick">
+                        Style="{StaticResource SecondaryButton}" FontWeight="SemiBold" Click="OnCheckClick">
                     <StackPanel Orientation="Horizontal">
                         <materialDesign:PackIcon Kind="Refresh" Width="16" Height="16"/>
                         <TextBlock Text="{loc:Loc Updates.StartCheck}" Margin="6,0,0,0" VerticalAlignment="Center"/>
                     </StackPanel>
                 </Button>
                 <Button x:Name="DownloadChainButton" MinWidth="180" Height="40" Margin="0,0,10,0"
-                        Style="{StaticResource PrimaryButtonStyle}" Visibility="Collapsed"
+                        Style="{StaticResource PrimaryButton}" Visibility="Collapsed"
                         Click="OnDownloadChainClick">
                     <StackPanel Orientation="Horizontal">
-                        <materialDesign:PackIcon Kind="DownloadMultiple" Width="16" Height="16"
-                                                 Foreground="White"/>
+                        <materialDesign:PackIcon Kind="DownloadMultiple" Width="16" Height="16"/>
                         <TextBlock Text="{loc:Loc Updates.Chain.Download}" Margin="6,0,0,0"
-                                   VerticalAlignment="Center" Foreground="White"/>
+                                   VerticalAlignment="Center"/>
                     </StackPanel>
                 </Button>
                 <Button x:Name="DownloadButton" MinWidth="160" Height="40" Margin="0,0,10,0"
-                        Style="{StaticResource PrimaryButtonStyle}"
+                        Style="{StaticResource PrimaryButton}"
                         Command="{Binding DownloadCommand}">
                     <StackPanel Orientation="Horizontal">
-                        <materialDesign:PackIcon Kind="DownloadOutline" Width="16" Height="16" Foreground="White"/>
-                        <TextBlock Text="{loc:Loc Updates.Download}" Margin="6,0,0,0" VerticalAlignment="Center"
-                                   Foreground="White"/>
+                        <materialDesign:PackIcon Kind="DownloadOutline" Width="16" Height="16"/>
+                        <TextBlock Text="{loc:Loc Updates.Download}" Margin="6,0,0,0" VerticalAlignment="Center"/>
                     </StackPanel>
                 </Button>
-                <Button MinWidth="130" Height="40" Style="{StaticResource OutlineButtonStyle}" Click="OnClose_Click">
-                    <TextBlock Text="{loc:Loc Updates.Close}" VerticalAlignment="Center"/>
+                <Button MinWidth="130" Height="40" Style="{StaticResource SecondaryButton}" FontWeight="SemiBold" Click="OnClose_Click">
+                    <TextBlock Text="{loc:Loc Common.Close}" VerticalAlignment="Center"/>
                 </Button>
             </StackPanel>
         </Grid>

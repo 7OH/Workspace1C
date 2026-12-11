@@ -1,4 +1,4 @@
-#if LINUX
+﻿#if LINUX
 using System;
 using System.Collections.Generic;
 using System.Collections.Specialized;
@@ -50,6 +50,24 @@ namespace Workspace1C
         private TextBlock _syncMessage = null!;
         private LeveledTreeView _tree = null!;
 
+        // Подвал строки состояния (issue #116): версия приложения и ссылки обновления.
+        private TextBlock _footerVersionText = null!;
+        // Значок обновления в статус-баре (issue #116 п.3 v1.0.1.50): контейнер
+        // со стрелками синхронизации («IconSync», как у синхронизации списка баз)
+        // или жирными красными «!!!» при доступном релизе.
+        private StackPanel _footerUpdateIcon = null!;
+        private Control _footerUpdateSyncIcon = null!;
+        private Control _footerUpdateWarningIcon = null!;
+        // Состояние «файл обновления скачан и готов к установке» (issue #116
+        // v1.0.1.58): зелёная галочка вместо «внимания».
+        private Control _footerUpdateReadyIcon = null!;
+
+        // Issue #114: координата курсора по X (в координатах окна) над строкой состояния.
+        // Запоминается в PointerEntered/PointerMoved/PointerPressed на _statusInfo и
+        // используется Custom-размещением tooltip/контекстного меню: popup центрируется
+        // под курсором по X (с зажимом в границы окна), по Y открывается над панелью.
+        private double _statusPointerX;
+
         // Владельцы открытых ToolTip (issue #261). Записываются класс-обработчиком изменения
         // ToolTip.IsOpenProperty и не зависят от того, где физически отрисован попап (в визуальном
         // дереве окна или в оверлейном слое TopLevel), поэтому надёжно закрываются по ESC даже
@@ -57,13 +75,11 @@ namespace Workspace1C
         // поле, чтобы закрывались ВСЕ открытые подсказки, а не только последняя.
         private readonly HashSet<Control> _openToolTipOwners = new();
 
-        // Подавленные после ESC владельцы подсказок (issue #261): пока владелец числится здесь
-        // и указатель над ним (или не вышел короткий интервал), повторное открытие его ToolTip
-        // блокируется обработчиком OnToolTipIsOpenChanged — тултип не «возвращается» при наведённом
-        // курсоре. Подавление снимается, когда курсор ушёл с владельца и окно подавления истекло.
-        private readonly HashSet<Control> _suppressedToolTipOwners = new();
-        private long _lastToolTipEscTick;
-        private const long ToolTipSuppressWindowMs = 800;
+        // Подавленные после принудительного закрытия по ESC владельцы подсказок (issues #261,
+        // #131) и момент подавления. Запись создаётся только ESC-путями и живёт не дольше
+        // ToolTipSuppressionPolicy.WindowMs; наведённый курсор её НЕ продлевает.
+        private readonly Dictionary<Control, long> _suppressedToolTipOwners = new();
+        private readonly ToolTipSuppressionPolicy _toolTipSuppressionPolicy = new();
 
         // Поля empty-state (заглушка пустого списка / «ничего не найдено»).
         private Border _emptyState = null!;
@@ -78,6 +94,8 @@ namespace Workspace1C
         private Border? _columnHeader;
         private Grid? _columnHeaderRow;
         private ColumnDefinition? _headerOffsetColumn;
+        // Issue #130: единый слой вертикальных линий сетки поверх заголовка и строк.
+        private Canvas? _gridLinesOverlay;
         private Grid? _listContent;
         /// <summary>Текущая сумма ширин видимых колонок списка (минимум области, issue #309).</summary>
         private double _listMinWidth;
@@ -131,6 +149,23 @@ namespace Workspace1C
         // В этом режиме «стеклянная» подложка рисуется полностью непрозрачной.
         private readonly bool _opaqueWindow;
 
+        /// <summary>
+        /// Радиус скругления «стеклянного» корня главного окна (issue #126).
+        /// В прозрачном режиме углы скруглены общим радиусом содержимого, а вне
+        /// скругления фон окна прозрачный — «белых треугольников» за рамкой нет.
+        /// Без прозрачности (системный заголовок или непрозрачный режим
+        /// X11/виртуализации) скруглённая подложка оставляла бы в углах
+        /// непрозрачную заливку окна, поэтому там углы прямые (fallback
+        /// «без скругления»).
+        /// </summary>
+        private double GlassCornerRadius =>
+            // Issue #195: общая константа радиуса содержимого с WPF
+            // (WindowChromeHelper). Скругление не рисуем при системной рамке/в
+            // непрозрачном режиме (там углы прямые). Клип по скруглённому контуру —
+            // через общую политику WindowContentRoundingPolicy.ShouldClipContent,
+            // поэтому главное и дочерние окна совпадают.
+            _useSystemTitleBar || _opaqueWindow ? 0 : WindowSizeMath.DefaultContentCornerRadius;
+
         public MainWindow(MainViewModel viewModel)
         {
             _vm = viewModel;
@@ -160,7 +195,23 @@ namespace Workspace1C
             _opaqueWindow = _useSystemTitleBar || Services.LinuxRendering.OpaqueWindow;
             ApplySystemDecorations();
 
+            // Issue #179: переустановка тёмного системного заголовка при активации и
+            // смене состояния — паритет с WPF (на Linux — no-op). Само применение
+            // при открытии/смене темы уже выполняется в OnOpened/OnThemeChanged.
+            AvaloniaWindowCaptionTheme.EnsureApplied(this);
+
             ApplySavedWindowLayout();
+
+            // issue #55 (комментарий 7OH «окна сжимаются почти в ноль»): гарантированный
+            // минимум размера главного окна — тем же общим механизмом, что и у всех
+            // диалогов (ModalWindowBase.ClampWindowToMinSize). Главное окно не наследует
+            // ModalWindowBase, поэтому без этого вызова живой ресайз мышью сжимал бы
+            // его ниже MinWidth/MinHeight.
+            ModalWindowBase.ClampWindowToMinSize(this);
+
+            // Issue #119 (1.0.1.119): главное окно тоже не должно выходить за рабочую
+            // область монитора (окно на втором мониторе, маленький экран).
+            ModalWindowBase.ClampWindowToWorkArea(this);
 
             DataContext = viewModel;
 
@@ -248,7 +299,24 @@ namespace Workspace1C
                 MenuCloseTrace.Log($"Deactivated: openMenusCount={(_tree?.ContextMenu?.IsOpen == true ? 1 : 0)}, " +
                                    $"timeSinceMenuCloseMs={TimeSinceLastMenuCloseMs()}");
                 ToolTipCloserAvalonia.TraceLog("MainWindow.Deactivated: окно потеряло фокус");
-                ToolTipCloserAvalonia.CloseAll();
+                // issue #131: закрытие откладываем и выполняем, только если окно действительно
+                // осталось неактивным, — кратковременная деактивация (попап подсказки/меню)
+                // не должна гасить только что показанную подсказку.
+                Dispatcher.UIThread.Post(() =>
+                {
+                    if (IsActive)
+                        return;
+                    ToolTipCloserAvalonia.CloseAll();
+                }, DispatcherPriority.Background);
+            };
+
+            // Снятие подавления при уходе курсора с владельца подсказки (issue #131):
+            // повторное наведение снова показывает подсказку без перезапуска приложения.
+            // Чистим и общий реестр ToolTipCloserAvalonia, и локальный реестр окна.
+            PointerMoved += (_, _) =>
+            {
+                ToolTipCloserAvalonia.ReleaseSuppressionIfPointerLeft();
+                ReleaseInstanceSuppressionIfPointerLeft();
             };
 
             // Геометрия обычного состояния запоминается на ходу: у Avalonia нет
@@ -256,6 +324,17 @@ namespace Workspace1C
             // к которому оно вернётся.
             PositionChanged += (_, _) => RememberNormalBounds();
             SizeChanged += (_, _) => RememberNormalBounds();
+
+            // Issue #188: при переходе в Maximized фиксируем restore-bounds —
+            // нормальную геометрию до разворота (у Avalonia нет RestoreBounds).
+            // Снимок переживает сворачивание в трей, когда WindowState теряется.
+            PropertyChanged += (_, e) =>
+            {
+                if (e.Property != WindowStateProperty)
+                    return;
+                if (WindowState == WindowState.Maximized)
+                    RememberLastRestoreBounds();
+            };
 
             // Действие после запуска базы или конфигуратора по глобальной настройке.
             _vm.AfterLaunchRequested += OnAfterLaunchRequested;
@@ -272,6 +351,11 @@ namespace Workspace1C
             _vm.TreeRebuilding += () =>
             {
                 RememberTreeScroll();
+                // Issue #189: снимок выделения до пересборки. При сбросе фильтра
+                // отфильтрованный плоский список заменяется сгруппированным, и строка
+                // выбранной базы может потерять контейнер; снимок вернёт именно её.
+                _selectionBeforeRebuild =
+                    (object?)_vm.SelectedInfobase ?? _vm.SelectedGroupNode;
                 // Замер VM-части чистого переключения вкладки (issue #21, Этап E):
                 // флаг IsListModeSwitchInProgress истинен на время ApplyFilterCore.
                 if (_vm.IsListModeSwitchInProgress)
@@ -288,13 +372,26 @@ namespace Workspace1C
             _vm.TreeModalClosed += RestoreTreeScrollAfterCancel;
             _vm.TreeRebuilt += () =>
             {
+                // Issue #189: переход «фильтр активен → снят» фиксируем здесь, пока модель
+                // уже отражает НОВОЕ состояние поиска/тегов, а «прежнее» хранится в поле
+                // окна. Решение не зависит от того, найдётся ли строка с первой попытки.
+                var filterReset = UpdateFilterResetState();
+
+                // Issue #130 (7OH): пересборка дерева (фильтр/поиск/смена группировки)
+                // меняет набор строк и их низы — высоту вертикальных линий пересчитываем
+                // после раскладки, иначе они остаются высотой прежнего дерева.
+                QueueGridLinesRefresh();
                 // Целевая навигация «переход к строке» (issue #31): НЕ планируем промежуточное
                 // восстановление выделения, пока идёт серия пересборок команды (Ctrl+T: смена
                 // вкладки + сброс поиска/тегов + повторная пересборка; Ctrl+цифра: пересборка).
                 // Единственный reveal выполнит RevealFindInListRequested по окончании операции
                 // (паритет с WPF).
                 if (_vm.IsRevealNavigationInProgress)
+                {
+                    // Issue #189: восстановление выделения здесь не выполняется (reveal
+                    // ведёт к цели сам); состояние фильтра уже обновлено выше.
                     return;
+                }
 
                 // Чистое переключение вкладки (issue #21): цель выделения из прежнего режима
                 // в новом, как правило, недостижима, а восстановление выбора и прокрутки
@@ -303,9 +400,15 @@ namespace Workspace1C
                 // явно, и строку нужно выделить и прокрутить даже при смене вкладки.
                 if (!_vm.IsListModeSwitchInProgress || _revealFindInListPending)
                 {
+                    // Issue #189: снимок выделения возвращаем в модель и раскрываем путь
+                    // к строке до отложенного восстановления.
+                    PrepareFilterResetSelection(filterReset);
                     RestoreTreeSelection();
                     return;
                 }
+
+                // Issue #189: состояние фильтра для следующей пересборки уже обновлено
+                // в UpdateFilterResetState() в начале обработчика.
 
                 // Диагностика переключения вкладки (issue #21, Этап E; флаг CM_TREESWITCH):
                 // число созданных/очищенных контейнеров строк с прошлой смены вкладки и
@@ -359,17 +462,119 @@ namespace Workspace1C
             // обновляются на лету. Отписка — при реальном закрытии окна (Closed).
             ThemeManager.ThemeChanged += OnThemeChanged;
             Closed += (_, _) => ThemeManager.ThemeChanged -= OnThemeChanged;
+            // Issue #130: подписки дерева на Expanded/Collapsed снимаются при закрытии
+            // окна (дерево пересоздаётся при смене компактности, обработчик живёт с окном).
+            Closed += (_, _) => DetachGridLinesTreeHandlers();
+
+            // Дефект №4 (аудит активации): меню «Утилиты» в Avalonia строится один раз
+            // при построении панели команд, поэтому отметки «· ПРО» в заголовках пунктов
+            // (UtilitiesMenuCatalog.DisplayText → EditionService.IsPro) не обновлялись
+            // после активации/деактивации лицензии без перезапуска. Событие
+            // EditionService.Changed поднимается в потоке активации (может быть фоновым),
+            // поэтому пересборка меню выполняется в UI-потоке. Отписка — при реальном
+            // закрытии окна (Closed), тем же паттерном, что и для ThemeChanged выше.
+            Services.Licensing.EditionService.Changed += OnEditionChanged;
+            Closed += (_, _) => Services.Licensing.EditionService.Changed -= OnEditionChanged;
+
+            // Issue #146: сохранение компоновки меню «Утилиты» (редактор/настройки)
+            // сразу пересобирает панель команд и кнопки разделов, без перезапуска.
+            UtilitiesMenuEvents.LayoutChanged += OnUtilitiesMenuLayoutChanged;
+            Closed += (_, _) => UtilitiesMenuEvents.LayoutChanged -= OnUtilitiesMenuLayoutChanged;
+        }
+
+        /// <summary>
+        /// Issue #146: изменение компоновки меню «Утилиты» — пересобираем панель команд
+        /// (кнопки разделов и быстрые кнопки) в UI-потоке. Меню разделов строится при
+        /// каждом открытии, поэтому отдельно его пересобирать не нужно.
+        /// </summary>
+        private void OnUtilitiesMenuLayoutChanged(object? sender, EventArgs e)
+        {
+            if (Dispatcher.UIThread.CheckAccess())
+                RebuildUtilitiesMenu();
+            else
+                Dispatcher.UIThread.Post(RebuildUtilitiesMenu);
         }
 
         /// <summary>
         /// Смена полноценной темы (Задача 6): пересоздаём контекстное меню «Утилиты»,
         /// чтобы иконки и цвета пунктов взялись из актуальных набора и схемы.
+        /// Issue #130: ресурсы кистей заменены вместе с темой — перерисовываем линии
+        /// сетки после применения темы (паритет с WPF), иначе они остаются прежними.
         /// </summary>
         private void OnThemeChanged(object? sender, EventArgs e)
         {
+            RebuildUtilitiesMenu();
+            // Issue #179: на Windows — перекраска системного заголовка через DWM,
+            // на Linux — no-op (тёмный caption зависит от DE).
+            AvaloniaWindowCaptionTheme.Apply(this);
+            Dispatcher.UIThread.Post(RefreshGridLines, DispatcherPriority.Loaded);
+        }
+
+        /// <summary>
+        /// Смена лицензии (Дефект №4, аудит активации): активация/деактивация ключа
+        /// меняет отметки «· ПРО» в заголовках пунктов меню «Утилиты»
+        /// (<see cref="Services.UtilitiesMenuCatalog.DisplayText"/>), но меню в Avalonia
+        /// строится один раз — пересобираем его по событию <see cref="Services.Licensing.EditionService.Changed"/>.
+        /// Там же обновляется заголовок окна (пункт 4 плана ПРО): метка редакции «★»
+        /// перед названием — признак действующего ключа, она должна появляться/исчезать
+        /// сразу, без перезапуска. Событие приходит из потока активации (может быть
+        /// фоновым): построение меню и заголовка выполняется только в UI-потоке.
+        /// </summary>
+        private void OnEditionChanged(object? sender, EventArgs e)
+            => Dispatcher.UIThread.Post(() =>
+            {
+                RebuildUtilitiesMenu();
+                // Шапка окна привязана к TitleProperty, поэтому достаточно Title.
+                Title = ComposeWindowTitle();
+            });
+
+        /// <summary>
+        /// Общая точка пересборки меню «Утилиты» (смена темы, смена лицензии):
+        /// строит меню заново, обновляет и контекстное меню кнопки, и меню, которое
+        /// открывается по левой кнопке (оно хранится в <see cref="_utilitiesMenu"/>,
+        /// иначе обработчик Click открывал бы меню, захваченное при последней сборке
+        /// панели команд, со устаревшими бейджами).
+        /// </summary>
+        private void RebuildUtilitiesMenu()
+        {
+            // Навигация 1.0.1.99: разделы строят меню при каждом клике, поэтому
+            // достаточно пересобрать панель команд — новые меню сразу получат
+            // актуальные пометки «ПРО» после активации/деактивации лицензии.
+            if (_commandPanel is not null)
+            {
+                RefreshCommandPanel();
+                return;
+            }
             if (_utilitiesButton is null)
                 return;
-            _utilitiesButton.ContextMenu = BuildUtilitiesMenu();
+            var menu = BuildUtilitiesMenu();
+            _utilitiesMenu = menu;
+            _utilitiesButton.ContextMenu = menu;
+        }
+
+        /// <summary>
+        /// Открывает меню раздела верхней панели (навигация 1.0.1.99) с защитой от
+        /// одновременного показа двух меню разделов: ранее открытое меню закрывается,
+        /// ссылка на него обнуляется по событию <see cref="ContextMenu.Closed"/>.
+        /// </summary>
+        private void OpenSectionMenu(string sectionId, Control anchor)
+        {
+            var menu = BuildUtilitiesMenu(sectionId);
+            if (menu is null)
+                return;
+            if (_openSectionMenu is not null && !ReferenceEquals(_openSectionMenu, menu))
+            {
+                // В Avalonia сеттер IsOpen у ContextMenu недоступен — закрываем методом Close().
+                _openSectionMenu.Close();
+                _openSectionMenu = null;
+            }
+            menu.Closed += (_, _) =>
+            {
+                if (ReferenceEquals(_openSectionMenu, menu))
+                    _openSectionMenu = null;
+            };
+            _openSectionMenu = menu;
+            menu.Open(anchor);
         }
 
         /// <summary>
@@ -466,28 +671,76 @@ namespace Workspace1C
         }
 
         /// <summary>
-        /// Заблокировано ли повторное открытие подсказки владельца после ESC (issue #261).
-        /// Пока указатель над владельцем (<see cref="Control.IsPointerOver"/>) или не вышел
-        /// короткий интервал — подавлено; как только курсор ушёл и окно истекло — подавление
-        /// снимается, и тултип снова работает как обычно.
+        /// Заблокировано ли повторное открытие подсказки владельца (issues #261, #131).
+        /// Вето действует только внутри окна <see cref="ToolTipSuppressionPolicy.WindowMs"/>
+        /// от принудительного закрытия по ESC и НЕ продлевается наведённым курсором: при показе
+        /// по наведению указатель всегда над владельцем, и прежняя проверка
+        /// <see cref="Control.IsPointerOver"/> навсегда «замораживала» подсказку. Когда окно
+        /// истекло или курсор ушёл — запись снимается и подсказка снова открывается.
         /// </summary>
         private bool IsToolTipSuppressed(Control owner)
         {
-            if (!_suppressedToolTipOwners.Contains(owner))
+            if (!_suppressedToolTipOwners.TryGetValue(owner, out var suppressedTick))
                 return false;
 
-            if (Environment.TickCount64 - _lastToolTipEscTick < ToolTipSuppressWindowMs || owner.IsPointerOver)
-                return true;
+            var pointerOver = owner.IsPointerOver;
+            if (_toolTipSuppressionPolicy.ShouldRelease(Environment.TickCount64, suppressedTick, pointerOver))
+            {
+                _suppressedToolTipOwners.Remove(owner);
+                ToolTipCloserAvalonia.TraceLog(
+                    $"MainWindow.IsToolTipSuppressed: подавление снято, owner={owner.GetType().Name}[{owner.Name}], pointerOver={pointerOver}");
+                return false;
+            }
 
-            _suppressedToolTipOwners.Remove(owner);
-            return false;
+            return true;
         }
 
-        /// <summary>Подавляет повторное открытие подсказки владельца после закрытия по ESC (issue #261).</summary>
-        private void SuppressToolTipOwner(Control owner)
+        /// <summary>
+        /// Подавляет повторное открытие подсказки владельца (issue #261). Запись создаётся
+        /// только для ESC-путей (<paramref name="suppressReopen"/> = true); обычное закрытие
+        /// снимает прежнюю запись, чтобы владелец не «замораживался» (issue #131).
+        /// </summary>
+        private void SuppressToolTipOwner(Control owner, bool suppressReopen)
         {
-            if (_suppressedToolTipOwners.Add(owner))
-                _lastToolTipEscTick = Environment.TickCount64;
+            if (!suppressReopen)
+            {
+                if (_suppressedToolTipOwners.Remove(owner))
+                    ToolTipCloserAvalonia.TraceLog(
+                        $"MainWindow.SuppressToolTipOwner: подавление снято (не ESC), owner={owner.GetType().Name}[{owner.Name}]");
+                return;
+            }
+
+            _suppressedToolTipOwners[owner] = Environment.TickCount64;
+            ToolTipCloserAvalonia.TraceLog(
+                $"MainWindow.SuppressToolTipOwner: owner={owner.GetType().Name}[{owner.Name}], окно={_toolTipSuppressionPolicy.WindowMs} мс");
+        }
+
+        /// <summary>
+        /// Снимает устаревшие записи локального реестра подавления (issue #131): курсор
+        /// ушёл с владельца или истекло окно политики. Вызывается из <c>PointerMoved</c>.
+        /// </summary>
+        private void ReleaseInstanceSuppressionIfPointerLeft()
+        {
+            if (_suppressedToolTipOwners.Count == 0)
+                return;
+
+            List<Control>? release = null;
+            var now = Environment.TickCount64;
+            foreach (var pair in _suppressedToolTipOwners)
+            {
+                if (_toolTipSuppressionPolicy.ShouldRelease(now, pair.Value, pair.Key.IsPointerOver))
+                    (release ??= new List<Control>()).Add(pair.Key);
+            }
+
+            if (release is null)
+                return;
+
+            foreach (var owner in release)
+            {
+                _suppressedToolTipOwners.Remove(owner);
+                ToolTipCloserAvalonia.TraceLog(
+                    $"MainWindow.ReleaseInstanceSuppressionIfPointerLeft: подавление снято, owner={owner.GetType().Name}[{owner.Name}]");
+            }
         }
 
         /// <summary>Шапка окна: полоса, подпись и кнопки, перекрашиваемые по активности.</summary>
@@ -498,6 +751,8 @@ namespace Workspace1C
         private IDisposable? _titleBackgroundSub;
         private IDisposable? _titleForegroundSub;
         private readonly List<WindowControlButton> _windowControlButtons = new();
+        // Глобальная горячая клавиша «показать главное окно» (issue #82).
+        private Services.IGlobalHotkeyService? _globalHotkey;
 
         /// <summary>Значок трея создан без ошибки: значение проверяется перед тем, как прятать окно.</summary>
         private bool _trayIconCreated;
@@ -540,6 +795,20 @@ namespace Workspace1C
         /// <summary>Кнопка «Утилиты» верхней панели: при смене темы пересобирается её ContextMenu
         /// (Задача 6), поэтому кнопка хранится в поле, а не локально в <c>BuildMainArea</c>.</summary>
         private Button? _utilitiesButton;
+
+        /// <summary>Актуальное меню «Утилиты» (Дефект №4, аудит активации): открывается
+        /// по клику кнопки и пересобирается при смене темы и смене лицензии
+        /// (<see cref="RebuildUtilitiesMenu"/>). Без поля обработчик Click открывал бы
+        /// меню, захваченное при последней сборке панели команд, — бейджи «· ПРО»
+        /// оставались бы устаревшими после активации/деактивации.</summary>
+        private ContextMenu? _utilitiesMenu;
+
+        /// <summary>Последнее открытое меню раздела верхней панели (навигация 1.0.1.99):
+        /// перед открытием следующего меню раздела предыдущее принудительно закрывается,
+        /// чтобы на экране не висели одновременно два меню («Серверы», «Обслуживание»,
+        /// «Инструменты», «Ещё»). Ссылка обнуляется по событию
+        /// <see cref="Avalonia.Controls.ContextMenu.Closed"/>.</summary>
+        private ContextMenu? _openSectionMenu;
 
         // ======================= Построение UI =======================
 
@@ -605,18 +874,65 @@ namespace Workspace1C
             // полупрозрачный фон без размытия, окно остаётся рабочим и красивым.
             var glass = new Border
             {
-                CornerRadius = new CornerRadius(UiMetrics.RadiusLg),
+                // Радиус «стеклянного» корня — единая константа с WPF-слоем
+                // (issue #126): рамка и содержимое скруглены одинаково, в том числе
+                // на системах без скругления DWM (RDP/Windows 10). Без прозрачности
+                // (непрозрачный режим/системный заголовок) скругление не рисуем:
+                // иначе в углах остаётся непрозрачная заливка окна.
+                CornerRadius = new CornerRadius(GlassCornerRadius),
                 ClipToBounds = true,
                 // Видимая рамка окна (issue #273): даже без системных теней/эффектов
                 // (терминал, виртуализация) окно остаётся различимым, а не сливается
                 // с фоном рабочего стола за ним.
                 BorderThickness = new Thickness(1)
             };
-            // Цвет рамки берём из темы — адаптируется к светлой/тёмной теме и схеме.
-            ThemeBrushes.Bind(glass, Border.BorderBrushProperty, "BorderColorBrush");
+            // Видимость рамки (issue #126): на Linux/без системного ребра DWM контраст
+            // рамки поднимается по WCAG до 3:1 — иначе линия сливается с фоном.
+            // Цвет берётся из темы внутри ApplyFrameVisual и обновляется при смене
+            // темы/схемы (ThemeBrushes.Observe ниже).
+            ApplyFrameVisual(glass);
+            // Смена темы/схемы меняет и цвет рамки, и фон — пересчитываем контраст.
+            ThemeBrushes.Observe(glass, "BorderColorBrush", _ => ApplyFrameVisual(glass));
             ApplyGlassBackground(glass);
             grid.ClipToBounds = true;
             glass.Child = grid;
+
+            // Issue #195 п.2: ClipToBounds обрезает по прямоугольнику, а не по
+            // скруглённому контуру, поэтому содержимое/фон могли выходить за рамку
+            // в четырёх углах. Задаём явный скруглённый клип и обновляем его при
+            // изменении размера окна.
+            void UpdateGlassClip()
+            {
+                var size = glass.Bounds.Size;
+                var radius = WindowState == WindowState.Maximized ? 0 : GlassCornerRadius;
+                // Issue #195: скруглённый клип на самом внешнем непрозрачном слое окна
+                // нужен, только пока рисуется собственное скругление (radius > 0) и окно
+                // не развёрнуто. Единый предикат обеих платформ — то же решение, что у
+                // WPF (WindowChromeHelper). Вне клипа подложка не «вылезает» за рамку.
+                glass.Clip = WindowContentRoundingPolicy.ShouldClipContent(
+                        radius, WindowState == WindowState.Maximized)
+                    && size.Width > 0 && size.Height > 0
+                        ? new RectangleGeometry(new Rect(size), radius, radius)
+                        : null;
+            }
+            glass.SizeChanged += (_, _) => UpdateGlassClip();
+            UpdateGlassClip();
+
+            // Issue #195 (регресс 1.0.1.163, симметрично WPF): фон самого окна
+            // прозрачный, пока рисуется собственное скругление (единая политика
+            // WindowContentRoundingPolicy), — иначе непрозрачный фон окна просвечивал
+            // бы за круглой рамкой в четырёх углах. Раньше это делалось только в
+            // наблюдателе состояния (после первой смены состояния окна), а до него
+            // в углах мог остаться непрозрачный фон.
+            if (!IsOpaqueGlass &&
+                WindowContentRoundingPolicy.ShouldWindowBackgroundBeTransparent(
+                    GlassCornerRadius, RemoteSessionDetector.IsRemoteSession(),
+                    systemFrame: _useSystemTitleBar, opaqueMode: _opaqueWindow,
+                    // Issue #195/#206 (1.0.2.3): прозрачность запрашивает композитор
+                    // (Wayland) — она гарантирована. На X11 без композитора фон
+                    // непрозрачен (IsOpaqueGlass/opaque-ветка выше).
+                    compositorGuaranteesTransparency: true))
+                Background = Brushes.Transparent;
 
             // В развёрнутом виде скругление убираем: в углах окна не должно
             // просвечивать содержимое рабочего стола под рамкой соседних окон.
@@ -627,11 +943,86 @@ namespace Workspace1C
             _glassCornerSub?.Dispose();
             _glassCornerSub = this.GetObservable(WindowStateProperty)
                 .Subscribe(new WindowStateObserver(() =>
+                {
                     glass.CornerRadius = WindowState == WindowState.Maximized
                         ? new CornerRadius(0)
-                        : new CornerRadius(UiMetrics.RadiusLg)));
+                        : new CornerRadius(GlassCornerRadius);
+                    // В maximized-окне линия тени рамке не нужна (issue #126).
+                    ApplyFrameVisual(glass);
+                    // Issue #195 п.2: клип следует за скруглением (в maximized — прямой).
+                    UpdateGlassClip();
+                    // Issue #185: в развёрнутом окне полупрозрачная подложка не нужна
+                    // (как и в WPF, где стеклянная рамка обнуляется) — непрозрачный фон
+                    // убирает остаточные участки композиции после серии разворотов.
+                    RefreshGlassBackgroundForState(glass);
+                    // Issue #195: фон самого окна прозрачный, пока рисуется собственное
+                    // скругление (единая политика); в maximized фон непрозрачный.
+                    if (!IsOpaqueGlass &&
+                        WindowContentRoundingPolicy.ShouldWindowBackgroundBeTransparent(
+                            GlassCornerRadius, RemoteSessionDetector.IsRemoteSession(),
+                            systemFrame: _useSystemTitleBar, opaqueMode: _opaqueWindow,
+                            compositorGuaranteesTransparency: true))
+                        Background = Brushes.Transparent;
+                    // Issue #185: при системной рамке стеклянной рамки/acrylic нет —
+                    // ровно одна инвалидация стеклянного корня, без серии InvalidateVisual.
+                    if (_useSystemTitleBar)
+                    {
+                        glass.InvalidateVisual();
+                        return;
+                    }
+                    // Принудительная перерисовка стеклянного корня и окна: без неё
+                    // под полупрозрачной подложкой остаются «видеоартефакты» списка.
+                    glass.InvalidateVisual();
+                    InvalidateVisual();
+                }));
 
             return glass;
+        }
+
+        /// <summary>
+        /// Видимость рамки главного окна (issue #126): на Linux (и в любой среде без
+        /// системного ребра/тени DWM) цвет рамки поднимается по WCAG до контраста
+        /// ≥ 3:1 к фону содержимого. Иначе #E2E8F0 на #F1F5F9 (светлая тема) даёт
+        /// ~1.13:1 — линия физически есть, но невидима. Политика общая с WPF и
+        /// модальными диалогами (<see cref="WindowFramePolicy.Resolve"/>).
+        /// </summary>
+        private void ApplyFrameVisual(Border glass)
+        {
+            var visual = WindowFramePolicy.Resolve(new WindowFrameInputs(
+                // Avalonia/Linux: DWM отсутствует, системного ребра нет — усиливаем.
+                CompositionEnabled: false,
+                OsRoundsWindows: false,
+                DwmStateKnown: false,
+                DwmRounded: false,
+                Maximized: WindowState == WindowState.Maximized,
+                RemoteSession: RemoteSessionDetector.IsRemoteSession(),
+                DpiScale: 1.0));
+
+            if (visual.StrengthenContrast)
+            {
+                var frameColor = ThemeFrameColor("BorderColorBrush", "#E2E8F0");
+                var backgroundColor = ThemeFrameColor("ContentBackgroundColorBrush", "#F1F5F9");
+                var strengthened = WindowFramePolicy.EnsureContrast(
+                    frameColor, backgroundColor, WindowFramePolicy.MinContrastRatio);
+                glass.BorderBrush = new SolidColorBrush(
+                    Color.FromRgb(strengthened.R, strengthened.G, strengthened.B));
+            }
+            else
+            {
+                // Системное ребро есть — рамка перекрашивается из темы, как раньше.
+                ThemeBrushes.Bind(glass, Border.BorderBrushProperty, "BorderColorBrush");
+            }
+
+            glass.BorderThickness = new Thickness(visual.ThicknessDip);
+        }
+
+        /// <summary>Цвет кисти темы в платформо-независимый <see cref="WindowFrameColor"/>.</summary>
+        private static WindowFrameColor ThemeFrameColor(string brushKey, string fallbackHex)
+        {
+            var brush = ThemeBrushes.Get(brushKey, fallbackHex);
+            return brush is ISolidColorBrush solid
+                ? new WindowFrameColor(solid.Color.R, solid.Color.G, solid.Color.B)
+                : WindowFrameColor.FromHex(fallbackHex, new WindowFrameColor(0xE2, 0xE8, 0xF0));
         }
 
         /// <summary>
@@ -650,9 +1041,31 @@ namespace Workspace1C
             // В непрозрачном режиме (программный рендер/виртуализация, issue #153) фон
             // рисуем полностью непрозрачным: полупрозрачная подложка поверх непрозрачного
             // окна в этих окружениях тоже способна включать лишнюю компоновку кадра.
-            var alpha = _opaqueWindow ? (byte)0xFF : GlassBackgroundAlpha;
+            // Issue #185: в развёрнутом окне фон тоже непрозрачный — так же, как в WPF
+            // обнуляется стеклянная рамка; это исключает остаточные участки композиции.
+            var alpha = IsOpaqueGlass ? (byte)0xFF : GlassBackgroundAlpha;
             ThemeBrushes.Observe(glass, "ContentBackgroundColorBrush",
                 brush => glass.Background = ThemeBrushes.WithAlpha(brush, alpha));
+        }
+
+        /// <summary>
+        /// Issue #185: непрозрачный фон стеклянной подложки в развёрнутом окне, в
+        /// окружении без композитора (issue #153) и при системной рамке (issue #183):
+        /// прозрачный glass там не нужен и даёт «видеоартефакты» списка.
+        /// </summary>
+        private bool IsOpaqueGlass =>
+            _opaqueWindow || _useSystemTitleBar || WindowState == WindowState.Maximized;
+
+        /// <summary>
+        /// Issue #185: обновляет фон стеклянной подложки под текущее состояние окна.
+        /// Вызывается из наблюдателя состояния; подписку на цвет темы не дублирует
+        /// (её держит <see cref="ApplyGlassBackground"/>).
+        /// </summary>
+        private void RefreshGlassBackgroundForState(Border glass)
+        {
+            var alpha = IsOpaqueGlass ? (byte)0xFF : GlassBackgroundAlpha;
+            glass.Background = ThemeBrushes.WithAlpha(
+                ThemeBrushes.Get("ContentBackgroundColorBrush", "#F1F5F9"), alpha);
         }
 
         private Control BuildTopBar()
@@ -771,13 +1184,13 @@ namespace Workspace1C
         /// <summary>Кнопки панели команд одной строкой, слева направо.</summary>
         private Control BuildCommandPanelContent()
         {
-            var panel = new StackPanel
+            var panel = new WrapPanel
             {
                 Orientation = Orientation.Horizontal,
                 VerticalAlignment = VerticalAlignment.Center,
                 // В разметке зазор задан отступом каждой кнопки (Margin="0,0,2,0",
                 // MainWindow.xaml:496 и далее), здесь он общий для всей строки.
-                Spacing = 2
+                ItemSpacing = 2
             };
 
             // Развернуть и свернуть группы, сортировка групп, показ тегов в строках.
@@ -785,7 +1198,10 @@ namespace Workspace1C
             panel.Children.Add(CommandPanelSeparator());
 
             // «Правка»: добавить, изменить и удалить выбранную базу.
-            var addBtn = TopBarIconButton("IconAdd", LocalizationManager.T("Main.AddBase"), "#22C55E");
+            // Аудит UI P0-3: действия верхней панели — нейтральная кисть темы
+            // (TopBarActionBrush), семантические цвета остаются только статусам.
+            var addBtn = TopBarIconButton("IconAdd", LocalizationManager.T("Main.AddBase"),
+                themeBrushKey: "TopBarActionBrush");
             addBtn.Bind(Button.CommandProperty, new Binding("AddInfobaseCommand"));
             panel.Children.Add(addBtn);
 
@@ -794,108 +1210,46 @@ namespace Workspace1C
             editBtn.Bind(Button.CommandProperty, new Binding("EditInfobaseCommand"));
             panel.Children.Add(editBtn);
 
-            var deleteBtn = TopBarIconButton("IconDelete", LocalizationManager.T("Main.DeleteTooltip"), "#DC2626");
+            var deleteBtn = TopBarIconButton("IconDelete", LocalizationManager.T("Main.DeleteTooltip"),
+                themeBrushKey: "TopBarActionBrush");
             deleteBtn.Bind(Button.CommandProperty, new Binding("DeleteInfobaseCommand"));
             panel.Children.Add(deleteBtn);
 
             panel.Children.Add(CommandPanelSeparator());
 
-            // «Управление списком»: очистка кеша, индикатор выгрузки, синхронизация
-            // с ibases.v8i и проверка доступности баз.
-            var clearCacheBtn = TopBarIconButton("IconBroom", LocalizationManager.T("Main.ClearCacheTooltip"), "#F59E0B");
-            clearCacheBtn.Bind(Button.CommandProperty, new Binding("ClearCacheCommand"));
-            panel.Children.Add(clearCacheBtn);
-
             // Индикатор выгрузки .dt и .cf: виден только во время пакетной
             // операции, подсказка сводкой (MainWindow.xaml:563).
-            var exportBtn = TopBarIconButton("IconUpload", string.Empty, "#F59E0B");
+            // Индикатор выгрузки — статус, а не действие: семантический WarningBrush сохранён.
+            var exportBtn = TopBarIconButton("IconUpload", string.Empty, "@WarningBrush");
             exportBtn.Bind(ToolTip.TipProperty, new Binding("ExportIndicatorTooltip"));
             exportBtn.Bind(Control.IsVisibleProperty, new Binding("IsExporting"));
             exportBtn.Focusable = false;
             panel.Children.Add(exportBtn);
 
-            var syncBtn = TopBarIconButton("IconSync", LocalizationManager.T("Main.SyncDetailedTooltip"), "#14B8A6");
-            syncBtn.Bind(Button.CommandProperty, new Binding("SynchronizeWithIbasesCommand"));
-            panel.Children.Add(syncBtn);
+            // Issue #146 (A4): «Инспектор процессов 1С» убран с панели команд вместе со
+            // своим разделителем (как «Очистка кеша» в 1.0.1.99) — это снова обычный
+            // пункт меню «Утилиты», по умолчанию вынесенный на верхний уровень панели
+            // разделов; хоткей Ctrl+Alt+I сохранён. Разделитель после группы «Правка»
+            // остаётся единственным между быстрыми действиями и кнопками разделов.
 
-            // Проверить доступность всех баз 1С: ручная команда вместо автопроверки при запуске.
-            // Иконка — зелёный гидролокатор (сонар), как экран на подводных лодках.
-            var checkAvailBtn = new Button
-            {
-                Content = IconHelper.MakeIcon("IconSonar", UiMetrics.Scaled(18),
-                    new SolidColorBrush(Color.Parse("#14B8A6"))),
-                Padding = new Thickness(UiMetrics.Scaled(8)),
-                HorizontalContentAlignment = HorizontalAlignment.Center
-            };
-            checkAvailBtn.Styled(Themes.ControlThemes.IconButton);
-            ToolTip.SetTip(checkAvailBtn, LocalizationManager.T("Main.CheckAvailabilityTooltip"));
-            checkAvailBtn.Bind(Button.CommandProperty, new Binding("CheckAvailabilityCommand"));
-            panel.Children.Add(checkAvailBtn);
+            // Issue #146: кнопки разделов строятся по компоновке через общий планировщик.
+            // Скрытый раздел не даёт кнопку; пользовательская группа верхнего уровня
+            // получает свою кнопку; компоновка без групп — одну кнопку «Утилиты».
+            panel.Children.Add(BuildSectionButtons());
 
             panel.Children.Add(CommandPanelSeparator());
 
-            // «Утилиты»: общие команды, не привязанные к конкретной базе (issue #262).
-            // Раньше такие команды лежали в контекстном меню базы; теперь собраны в
-            // отдельное подменю общей панели, куда в будущем можно добавлять новые.
-            var utilitiesMenu = BuildUtilitiesMenu();
-            var utilitiesBtn = new Button
-            {
-                // Отдельная иконка (Apps-сетка), чтобы не путать с «Конфигуратором»
-                // (гаечный ключ IconWrench) — issue #282.
-                Content = ThemedIconAndText("IconApps",
-                    LocalizationManager.T("Main.Utilities"), "TextSecondaryColorBrush",
-                    UiMetrics.ScaledFont(13), centered: false),
-                Padding = new Thickness(UiMetrics.ButtonPadH, UiMetrics.ButtonPadV),
-                HorizontalContentAlignment = HorizontalAlignment.Center
-            };
-            utilitiesBtn.Styled(Themes.ControlThemes.IconButton);
-            ToolTip.SetTip(utilitiesBtn, LocalizationManager.T("Main.UtilitiesTooltip"));
-            // ПКМ по заголовку «Утилиты» (issue #374): сразу открывает редактор структуры
-            // меню, минуя окно настроек и контекстное меню с единственной командой.
-            utilitiesBtn.PointerPressed += (_, e) =>
-            {
-                if (e.GetCurrentPoint(utilitiesBtn).Properties.IsRightButtonPressed)
-                {
-                    e.Handled = true;
-                    OpenUtilitiesMenuEditorDirectly();
-                }
-            };
-            utilitiesBtn.Click += (_, _) => utilitiesMenu.Open(utilitiesBtn);
-            _utilitiesButton = utilitiesBtn;
-            panel.Children.Add(utilitiesBtn);
-
-            // «Актуальные релизы» перенесены в подменю «Утилиты» (issue #279), отдельная
-            // кнопка на панели не нужна — в меню команда уже есть (пункт первый).
-            panel.Children.Add(CommandPanelSeparator());
-
-            // «Настройки»: тема, компактный режим, окно настроек и справка.
-            // Значок темы меняется вместе со схемой, как в версии для Windows
-            // (MainWindow.Language.cs:41): в тёмной солнце, в светлой луна.
-            var themeIconKey = ThemeManager.CurrentTheme == ThemeManager.DarkThemeName ? "IconSun" : "IconMoon";
-            var themeBtn = TopBarIconButton(themeIconKey, LocalizationManager.T("Main.Theme"), "#8B5CF6");
+            // Issue #146: быстрые кнопки темы и компактного режима возвращены на панель
+            // (ранее были только в «Ещё» → «Блокировка»). Команды общие с меню.
+            var themeBtn = TopBarIconButton("IconMoon", LocalizationManager.T("Main.Theme"),
+                themeBrushKey: "TextSecondaryColorBrush");
             themeBtn.Bind(Button.CommandProperty, new Binding("ToggleThemeCommand"));
             panel.Children.Add(themeBtn);
 
-            // Это ToggleButton (MainWindow.xaml:596): включённый компактный режим
-            // виден акцентной заливкой, а не только по плотности списка.
-            _compactToggle = MakeSegmentToggle("IconCompress", LocalizationManager.T("Main.CompactModeTooltip"));
-            _compactToggle.IsChecked = _vm?.CompactMode ?? false;
-            _compactToggle.Click += (_, _) =>
-            {
-                if (_vm is null)
-                    return;
-                var next = _compactToggle.IsChecked == true;
-                _vm.CompactMode = next;
-                ApplyCompactMode(next);
-            };
-            panel.Children.Add(_compactToggle);
-
-            // «Смена пользователя» (issue #200): видна только при нескольких учётных записях.
-            var switchUserBtn = TopBarIconButton("IconAccountMultiple", LocalizationManager.T("Main.SwitchUserTooltip"),
+            var compactBtn = TopBarIconButton("IconCompress", LocalizationManager.T("Main.CompactModeTooltip"),
                 themeBrushKey: "TextSecondaryColorBrush");
-            switchUserBtn.Bind(Button.CommandProperty, new Binding("SwitchUserCommand"));
-            switchUserBtn.Bind(Control.IsVisibleProperty, new Binding("SwitchUserVisible"));
-            panel.Children.Add(switchUserBtn);
+            compactBtn.Bind(Button.CommandProperty, new Binding("ToggleCompactCommand"));
+            panel.Children.Add(compactBtn);
 
             var settingsBtn = TopBarIconButton("IconSettings", LocalizationManager.T("Main.SettingsTooltip"),
                 themeBrushKey: "TextSecondaryColorBrush");
@@ -909,6 +1263,195 @@ namespace Workspace1C
             });
 
             return panel;
+        }
+
+        /// <summary>
+        /// Issue #146: кнопки разделов верхней панели по текущей компоновке.
+        /// Стандартные разделы — в порядке компоновки, пользовательские группы верхнего
+        /// уровня — по стабильному <see cref="UtilitiesMenuNode.NodeId"/>, запасная
+        /// кнопка «Утилиты» — для плоской структуры.
+        /// </summary>
+        private Control BuildSectionButtons()
+        {
+            // Issue #146 (A3, R8): WrapPanel вместо StackPanel — при большом числе
+            // верхнеуровневых пунктов/разделителей кнопки переносятся на следующую
+            // строку, а не уходят за край панели команд.
+            var container = new WrapPanel
+            {
+                Orientation = Orientation.Horizontal,
+                VerticalAlignment = VerticalAlignment.Center,
+                ItemSpacing = 2
+            };
+
+            var store = AppServices.TryGetService<IUtilitiesMenuLayoutStore>();
+            var layout = UtilitiesMenuResolver.ResolveForDisplay(_vm?.Settings, store);
+            foreach (var section in UtilitiesSectionMenuPlanner.Build(layout))
+            {
+                // Issue #146: корневой узел ищется и по GroupId/NodeId (группа), и по
+                // ItemId (верхнеуровневый пункт) — см. FindRootNode.
+                var node = UtilitiesMenuLayouts.FindRootNode(layout, section.SectionId);
+                var element = BuildSectionButton(section, node);
+                if (element is not null)
+                    container.Children.Add(element);
+            }
+            return container;
+        }
+
+        /// <summary>
+        /// Элемент верхней панели (issue #146): группа — кнопка раздела/подписи,
+        /// верхнеуровневый пункт — кнопка только с иконкой и командой, разделитель —
+        /// вертикальная черта. null — пункт неизвестен или недоступен на платформе.
+        /// </summary>
+        private Control? BuildSectionButton(UtilitiesSectionButton section, UtilitiesMenuNode? node)
+        {
+            if (section.Kind == UtilitiesSectionButtonKind.Separator)
+            {
+                // Issue #159: в WPF ПКМ по черте между разделами тоже открывает
+                // редактор структуры меню (MainWindow.UtilitiesMenu.cs) — на Linux
+                // обработчика не было, и паритет нарушался. Навешиваем тот же вход.
+                var separator = CommandPanelSeparator();
+                separator.PointerPressed += (_, e) =>
+                {
+                    if (!e.GetCurrentPoint(separator).Properties.IsRightButtonPressed)
+                        return;
+                    e.Handled = true;
+                    OpenUtilitiesMenuEditorDirectly();
+                };
+                return separator;
+            }
+
+            if (section.Kind == UtilitiesSectionButtonKind.Item)
+                return BuildSectionItemButton(section, node);
+            var title = !string.IsNullOrWhiteSpace(section.Title)
+                ? section.Title!
+                : (!string.IsNullOrWhiteSpace(section.TitleKey)
+                    ? LocalizationManager.T(section.TitleKey)
+                    : (node is not null ? AvaloniaGroupTitle(node) : string.Empty));
+            if (string.IsNullOrWhiteSpace(title))
+                title = LocalizationManager.T(UtilitiesSectionMenuPlanner.UtilitiesTitleKey);
+
+            var presentation = node is not null
+                ? UtilitiesMenuGroupPresentation.Build(node, title, isTopLevel: true)
+                : null;
+            var showLabel = presentation?.ShowLabel == true;
+
+            var iconKey = presentation?.AvaloniaIconKey;
+            if (string.IsNullOrWhiteSpace(iconKey))
+                iconKey = "IconMenu";
+            var colorHex = !string.IsNullOrWhiteSpace(node?.IconColor)
+                ? node!.IconColor
+                : UtilitiesMenuCatalog.ResolveGroupIconColor(
+                    node?.GroupId ?? string.Empty, ThemeManager.CurrentScheme,
+                    ThemeManager.CurrentTheme == ThemeManager.DarkThemeName);
+            Control icon = string.IsNullOrWhiteSpace(colorHex)
+                ? IconHelper.MakeIcon(iconKey!, UiMetrics.Scaled(UiMetrics.IconToolbar), "TextSecondaryColorBrush")
+                : IconHelper.MakeIcon(iconKey!, UiMetrics.Scaled(UiMetrics.IconToolbar),
+                    Themes.ThemeBrushes.FromSpec(colorHex!));
+
+            var button = new Button
+            {
+                HorizontalContentAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                Padding = new Thickness(UiMetrics.Scaled(8))
+            };
+            if (showLabel)
+            {
+                var content = new StackPanel
+                {
+                    Orientation = Orientation.Horizontal,
+                    Spacing = 6,
+                    VerticalAlignment = VerticalAlignment.Center
+                };
+                content.Children.Add(icon);
+                // Issue #177 (паритет с WPF): подпись вынесенного на верхний уровень
+                // пункта привязывается к основному цвету текста темы через
+                // DynamicResource, чтобы после смены темы она перекрашивалась и
+                // не выглядела недоступной. Недоступные пункты по-прежнему гасятся
+                // триггером :disabled темы IconButton (Opacity 0.5).
+                var label = new TextBlock { Text = title, VerticalAlignment = VerticalAlignment.Center };
+                ThemeBrushes.Bind(label, TextBlock.ForegroundProperty, "TextPrimaryBrush");
+                content.Children.Add(label);
+                button.Content = content;
+                button.Padding = new Thickness(UiMetrics.Scaled(8), UiMetrics.Scaled(4));
+            }
+            else
+            {
+                button.Content = icon;
+            }
+
+            // Issue #146: «С надписью» — отдельная тема без фиксированных 32×32,
+            // иначе подпись обрезается и кнопка выглядит как «только иконка».
+            button.Styled(showLabel
+                ? Themes.ControlThemes.SectionLabelButton
+                : Themes.ControlThemes.IconButton);
+            ToolTip.SetTip(button, title);
+            UiAutomation.SetNameFromTip(button);
+            // ПКМ по любой кнопке раздела — редактор структуры меню (issue #146).
+            button.PointerPressed += (_, e) =>
+            {
+                if (!e.GetCurrentPoint(button).Properties.IsRightButtonPressed)
+                    return;
+                e.Handled = true;
+                OpenUtilitiesMenuEditorDirectly();
+            };
+            // Меню строится при каждом клике: пометки «ПРО» всегда актуальны.
+            button.Click += (_, _) => OpenSectionMenu(section.SectionId, button);
+            return button;
+        }
+
+        /// <summary>
+        /// Кнопка верхнеуровневого пункта (issue #146): только иконка, подсказка — название,
+        /// клик выполняет команду пункта. Команда/иконка берутся из общего построителя
+        /// пункта меню (<see cref="CreateAvaloniaItem"/>), поэтому поведение совпадает с меню.
+        /// </summary>
+        private Button? BuildSectionItemButton(UtilitiesSectionButton section, UtilitiesMenuNode? node)
+        {
+            var catalogItem = UtilitiesMenuCatalog.Find(section.ItemId);
+            // LinuxOnly-пункты показываем только на Linux (R10): на Windows-сборке
+            // Avalonia кнопка была бы нерабочей.
+            if (catalogItem is null || (catalogItem.LinuxOnly && !OperatingSystem.IsLinux()))
+                return null;
+
+            var itemNode = node ?? new UtilitiesMenuNode
+            {
+                Kind = "item",
+                ItemId = section.ItemId,
+            };
+            var menuItem = CreateAvaloniaItem(itemNode);
+            if (menuItem is null)
+                return null;
+
+            var title = catalogItem.DisplayText();
+            var button = new Button
+            {
+                Content = menuItem.Icon,
+                Tag = catalogItem.Id,
+                HorizontalContentAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                Padding = new Thickness(UiMetrics.Scaled(8)),
+                IsEnabled = menuItem.IsEnabled,
+                Command = menuItem.Command,
+            };
+            button.Styled(Themes.ControlThemes.IconButton);
+            ToolTip.SetTip(button, catalogItem.DisplayToolTip() ?? title);
+            UiAutomation.SetNameFromTip(button);
+
+            // Пункты с обработчиком Click (а не командой) получают тот же обработчик.
+            if (menuItem.Command is null)
+            {
+                button.Click += (_, _) =>
+                    menuItem.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+            }
+
+            // ПКМ по кнопке пункта — редактор структуры меню (issue #146).
+            button.PointerPressed += (_, e) =>
+            {
+                if (!e.GetCurrentPoint(button).Properties.IsRightButtonPressed)
+                    return;
+                e.Handled = true;
+                OpenUtilitiesMenuEditorDirectly();
+            };
+            return button;
         }
 
         /// <summary>
@@ -939,6 +1482,21 @@ namespace Workspace1C
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
+            // Разделитель полосы заголовка (issue #179): рисуется ОВЕРЛЕЕМ внутри высоты
+            // полосы, а не через BorderThickness у _titleBarBorder. Раньше нижняя граница
+            // входила в Height и «съедала» 1 DIP контента — кнопки (высота = высоте полосы)
+            // обрезались, а шапка главного окна выглядела ниже дочерних (у тех границы нет).
+            var titleSeparator = new Border
+            {
+                Height = 1,
+                VerticalAlignment = VerticalAlignment.Bottom,
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                IsHitTestVisible = false
+            };
+            ThemeBrushes.Bind(titleSeparator, Border.BackgroundProperty, "BorderColorBrush");
+            Grid.SetColumnSpan(titleSeparator, 2);
+            grid.Children.Add(titleSeparator);
+
             var left = new StackPanel
             {
                 Orientation = Orientation.Horizontal,
@@ -961,7 +1519,8 @@ namespace Workspace1C
             // (App.axaml.cs:213-215), как в UpdateWindowTitle версии для Windows.
             _appTitleText = new TextBlock
             {
-                FontSize = UiMetrics.ScaledFont(13),
+                // Размер и насыщенность — общие с дочерними окнами (issue #179).
+                FontSize = UiMetrics.TitleBarFontSize,
                 FontWeight = FontWeight.SemiBold,
                 VerticalAlignment = VerticalAlignment.Center
             };
@@ -983,11 +1542,21 @@ namespace Workspace1C
             _titleBarBorder = new Border
             {
                 Child = grid,
-                BorderThickness = new Thickness(0, 0, 0, 1),
-                // Отступы шапки из метрик: компактный режим уменьшает высоту заголовка
-                // окна вместе с кнопками управления (кнопки уже масштабируются через
-                // UiMetrics.Scaled), как на Windows (issue #296).
-                Padding = new Thickness(UiMetrics.TitleBarPadH, UiMetrics.TitleBarPadV)
+                // Нижняя граница — отдельный оверлей (titleSeparator) внутри полосы:
+                // BorderThickness входил в Height и обрезал кнопки (issue #179).
+                BorderThickness = new Thickness(0),
+                // Высота шапки главного окна — отдельная метрика (issue #179, 1.0.1.133):
+                // она ВЫШЕ дочерних (ModalWindowBase.BuildTitleStrip) и выше кнопок,
+                // поэтому кнопки управления окном видны целиком и центрируются без
+                // смещения вверх. Компактный режим уменьшает высоту согласованно,
+                // оставляя её выше компактной кнопки (issue #296).
+                Height = UiMetrics.MainTitleBarHeight,
+                // Вертикальных отступов нет (TitleBarPadV = 0): высоту задаёт метрика,
+                // а не Padding (иначе на дробных DPI кнопкам не хватало пикселей).
+                // Горизонтальный Padding полосы задаёт ТОЛЬКО левый отступ заголовка
+                // (issue #179, 1.0.1.130); правый зазор кнопок больше не зависит от
+                // Padding — он задаётся Margin панели кнопок (BuildWindowControls).
+                Padding = new Thickness(UiMetrics.TitleBarPadH, UiMetrics.TitleBarPadV, 0, 0)
             };
             ThemeBrushes.Bind(_titleBarBorder, Border.BorderBrushProperty, "BorderColorBrush");
 
@@ -1023,7 +1592,9 @@ namespace Workspace1C
                     active ? "AccentBrush" : "CardBackgroundBrush"));
             _titleForegroundSub = _appTitleText.Bind(TextBlock.ForegroundProperty,
                 new Avalonia.Markup.Xaml.MarkupExtensions.DynamicResourceExtension(
-                    active ? "ButtonTextBrush" : "TextPrimaryColorBrush"));
+                    // Заголовок «на акценте» контрастен фактическому акценту (issue #26):
+                    // при тёмном пользовательском акценте белый, при светлом — чёрный.
+                    active ? "AccentTextBrush" : "TextPrimaryColorBrush"));
 
             foreach (var button in _windowControlButtons)
                 button.SetOnAccent(active);
@@ -1039,7 +1610,19 @@ namespace Workspace1C
             var panel = new StackPanel
             {
                 Orientation = Orientation.Horizontal,
-                VerticalAlignment = VerticalAlignment.Center
+                // Горизонтальный промежуток между кнопками — общая метрика (issue #179,
+                // уточнение 7OH 1.0.1.136): тот же, что у диалогов (ModalWindowBase),
+                // поэтому кнопки главного окна больше не стоят «раздуто».
+                Spacing = UiMetrics.WindowButtonSpacing,
+                VerticalAlignment = VerticalAlignment.Center,
+                // Единый правый отступ группы кнопок (issue #179, 1.0.1.130): тот же,
+                // что у диалогов (ModalWindowBase.BuildTitleStrip). С 1.0.1.145 отступ
+                // выведен из видимого глифа (issue #194, п.3):
+                // RightInset = (Width − GlyphSize) / 2. Кнопки стоят вплотную, глиф
+                // центрирован в кнопке, поэтому видимый промежуток между глифами равен
+                // Width − GlyphSize и совпадает с зазором до правого края
+                // (RightInset + (Width − GlyphSize) / 2) — все промежутки равны.
+                Margin = new Thickness(0, 0, UiMetrics.WindowButtonRightInset, 0)
             };
 
             // Список пересобирается вместе с шапкой: старые кнопки уже не в дереве.
@@ -1047,12 +1630,14 @@ namespace Workspace1C
 
             var minimize = new WindowControlButton(this, WindowControlKind.Minimize);
             ToolTip.SetTip(minimize, LocalizationManager.T("Window.Minimize"));
+            UiAutomation.SetNameFromTip(minimize);
             minimize.Click += (_, _) => WindowState = WindowState.Minimized;
             panel.Children.Add(minimize);
             _windowControlButtons.Add(minimize);
 
             var maximize = new WindowControlButton(this, WindowControlKind.Maximize);
             ToolTip.SetTip(maximize, LocalizationManager.T("Window.Maximize"));
+            UiAutomation.SetNameFromTip(maximize);
             maximize.Click += (_, _) =>
             {
                 WindowState = WindowState == WindowState.Maximized
@@ -1066,6 +1651,7 @@ namespace Workspace1C
             // прятать ли окно в трей (CloseToTray) или завершать приложение.
             var close = new WindowControlButton(this, WindowControlKind.Close);
             ToolTip.SetTip(close, LocalizationManager.T("Common.Close"));
+            UiAutomation.SetNameFromTip(close);
             close.Click += (_, _) => Close();
             panel.Children.Add(close);
             _windowControlButtons.Add(close);
@@ -1272,7 +1858,7 @@ namespace Workspace1C
             var panel = new StackPanel { Orientation = Orientation.Horizontal };
 
             var allSeg = new SegmentButton("IconDatabase", LocalizationManager.T("Main.AllBases"), "ItemHoverBrush", "ItemSelectedBrush",
-                iconSize: UiMetrics.Scaled(14), cornerRadius: 8)
+                iconSize: UiMetrics.Scaled(UiMetrics.IconControl), cornerRadius: 8)
             {
                 Padding = new Thickness(12, 5),
                 Margin = new Thickness(0, 0, 4, 0),
@@ -1283,7 +1869,7 @@ namespace Workspace1C
             panel.Children.Add(allSeg);
 
             var favSeg = new SegmentButton("IconStar", LocalizationManager.T("Main.Favorites"), "ItemHoverBrush", "ItemSelectedBrush",
-                iconSize: UiMetrics.Scaled(14), cornerRadius: 8)
+                iconSize: UiMetrics.Scaled(UiMetrics.IconControl), cornerRadius: 8)
             {
                 Padding = new Thickness(12, 5),
                 Margin = new Thickness(0, 0, 4, 0),
@@ -1294,7 +1880,7 @@ namespace Workspace1C
             panel.Children.Add(favSeg);
 
             var recSeg = new SegmentButton("IconHistory", LocalizationManager.T("Main.Recent"), "ItemHoverBrush", "ItemSelectedBrush",
-                iconSize: UiMetrics.Scaled(14), cornerRadius: 8)
+                iconSize: UiMetrics.Scaled(UiMetrics.IconControl), cornerRadius: 8)
             {
                 Padding = new Thickness(12, 5),
                 Margin = new Thickness(0),
@@ -1325,7 +1911,7 @@ namespace Workspace1C
         {
             var border = new Border
             {
-                CornerRadius = new CornerRadius(10),
+                CornerRadius = new CornerRadius(12),
                 Padding = new Thickness(8, 4),
                 VerticalAlignment = VerticalAlignment.Center,
                 Margin = new Thickness(0, 0, 12, 0),
@@ -1337,7 +1923,7 @@ namespace Workspace1C
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-            var searchIcon = IconHelper.MakeIcon("IconSearch", 16, "TextSecondaryBrush");
+            var searchIcon = IconHelper.MakeIcon("IconSearch", UiMetrics.IconControl, "TextSecondaryBrush");
             searchIcon.Margin = new Thickness(2, 0, 6, 0);
             grid.Children.Add(searchIcon);
             Grid.SetColumn(searchIcon, 0);
@@ -1359,13 +1945,14 @@ namespace Workspace1C
             var clearBtn = new Button
             {
                 // Крестик очистки поиска в разметке 12 (MainWindow.xaml:220).
-                Content = IconHelper.MakeIcon("IconClose", 12, "TextSecondaryBrush"),
+                Content = IconHelper.MakeIcon("IconClose", UiMetrics.IconInline, "TextSecondaryBrush"),
                 Background = Brushes.Transparent,
                 BorderThickness = new Thickness(0),
                 Padding = new Thickness(6, 0),
                 Cursor = new Cursor(StandardCursorType.Hand)
             };
             ToolTip.SetTip(clearBtn, LocalizationManager.T("Main.ClearSearch"));
+            UiAutomation.SetNameFromTip(clearBtn);
             clearBtn.Bind(Button.CommandProperty, new Binding("ClearSearchCommand"));
             grid.Children.Add(clearBtn);
             Grid.SetColumn(clearBtn, 2);
@@ -1395,6 +1982,7 @@ namespace Workspace1C
                 HorizontalContentAlignment = HorizontalAlignment.Center
             };
             ToolTip.SetTip(button, tooltip);
+            UiAutomation.SetNameFromTip(button);
             return button;
         }
 
@@ -1409,12 +1997,12 @@ namespace Workspace1C
             Control icon;
             if (colorHex is null)
             {
-                icon = IconHelper.MakeIcon(iconKey, UiMetrics.Scaled(18), themeBrushKey);
+                icon = IconHelper.MakeIcon(iconKey, UiMetrics.Scaled(UiMetrics.IconToolbar), themeBrushKey);
             }
             else
             {
-                icon = IconHelper.MakeIcon(iconKey, UiMetrics.Scaled(18),
-                    new SolidColorBrush(Color.Parse(colorHex)));
+                icon = IconHelper.MakeIcon(iconKey, UiMetrics.Scaled(UiMetrics.IconToolbar),
+                    Themes.ThemeBrushes.FromSpec(colorHex));
             }
 
             // Оформление берёт тема IconButton разметки (LightTheme.xaml:561
@@ -1431,6 +2019,7 @@ namespace Workspace1C
             };
             button.Styled(Themes.ControlThemes.IconButton);
             ToolTip.SetTip(button, tooltip);
+            UiAutomation.SetNameFromTip(button);
             return button;
         }
 
@@ -1444,11 +2033,14 @@ namespace Workspace1C
             {
                 BorderThickness = new Thickness(0)
             };
-            // Фон списка баз — «стеклянная» версия фона рабочей области из темы:
-            // полупрозрачный, чтобы acrylic/размытие проступали и в области списка,
-            // а не только за верхней панелью (иначе стекло выглядело бы пятнами).
+            // Issue #170: фон списка баз — НЕПРОЗРАЧНЫЙ цвет рабочей области из темы.
+            // Прежний полупрозрачный фон (alpha ~0xE8) поверх acrylic давал «видео-
+            // артефакты»/смазывание строк при прокрутке и ресайзе: контент списка
+            // композитился с пересоздаваемым системным backdrop. Стеклянный эффект
+            // остаётся у окна (шапка и фон рабочей области), а строки списка рисуются
+            // на стабильной непрозрачной подложке.
             ThemeBrushes.Observe(_tree, "ContentBackgroundColorBrush",
-                brush => _tree.Background = ThemeBrushes.WithAlpha(brush, GlassBackgroundAlpha));
+                brush => _tree.Background = brush);
             // Внутренняя горизонтальная полоса дерева скрыта, но контенту разрешено
             // быть шире области (Hidden, а не Disabled): строки растягиваются по сумме
             // ширин колонок, а горизонтальную прокрутку ведёт внешний ScrollViewer
@@ -1481,12 +2073,30 @@ namespace Workspace1C
             // может измениться и самый левый отступ, по которому выровнен заголовок.
             // Счётчик созданных контейнеров — диагностика переключения вкладок
             // (issue #21, Этап E; CM_TREESWITCH): сколько строк реально пересоздано.
-            _tree.ContainerPrepared += (_, _) =>
+            _tree.ContainerPrepared += (_, e) =>
             {
                 _containersCreated++;
                 QueueHeaderAlign();
+                // Стабильный набор корней (issue #21, Этап F): скрытые корни остаются
+                // в GroupNodes, но не отображаются — переключение вкладки меняет только
+                // видимость, а не состав коллекции (нет Reset, контейнеры не пересоздаются).
+                if (e.Container is TreeViewItem item && item.DataContext is GroupNodeViewModel node)
+                    item.Bind(Visual.IsVisibleProperty, new Binding("IsVisible"));
             };
             _tree.ContainerClearing += (_, _) => _containersCleared++;
+
+            // Issue #130 (7OH): разворот/сворачивание группы меняет набор строк и их
+            // низы — высоту вертикальных линий пересчитываем после раскладки, иначе
+            // после сворачивания они остаются высотой развёрнутого дерева и «уходят
+            // в самый низ». Событие всплывает от любого вложенного контейнера, поэтому
+            // подписка одна, на дерево. Дерево пересоздаётся вместе с окном
+            // (BuildMainArea), поэтому подписки не накапливаются; при закрытии окна
+            // они снимаются явно (DetachGridLinesTreeHandlers).
+            _gridLinesGroupExpansionHandler = OnMainTreeGroupExpansionChanged;
+            _tree.AddHandler(TreeViewItem.ExpandedEvent, _gridLinesGroupExpansionHandler,
+                Avalonia.Interactivity.RoutingStrategies.Bubble);
+            _tree.AddHandler(TreeViewItem.CollapsedEvent, _gridLinesGroupExpansionHandler,
+                Avalonia.Interactivity.RoutingStrategies.Bubble);
 
             // Ширина шапки приравнивается ширине содержимого списка, а колонка
             // «Название» звёздная: любая разница общей ширины уходит в неё и
@@ -1508,6 +2118,15 @@ namespace Workspace1C
                 (item, _) => BuildTreeRow(item),
                 item => item is GroupNodeViewModel g ? g.Items : Array.Empty<object>());
             _tree.SelectionChanged += OnTreeSelectionChanged;
+
+            // issue #182 (1.0.1.135): раскрытие группы с большим числом элементов
+            // перерабатывает контейнеры строк несколькими проходами раскладки. На каждом
+            // проходе возвращаем подсветку выбранной строки, если она ещё не восстановлена
+            // (без прокрутки — позиция списка сохраняется). Подписка снимается явно:
+            // дерево пересоздаётся вместе с окном (BuildMainArea).
+            _tree.LayoutUpdated -= OnTreeLayoutUpdatedForSelection;
+            _tree.LayoutUpdated += OnTreeLayoutUpdatedForSelection;
+            Closed += (_, _) => DetachTreeSelectionHighlightHandler();
 
             // Перетаскивание баз и групп. Нажатие ловится по туннелю: TreeView
             // помечает PointerPressed обработанным, обновляя выделение, и
@@ -1541,6 +2160,29 @@ namespace Workspace1C
             Grid.SetRow(columnHeader, 0);
             _listContent.Children.Add(leftInner);
             Grid.SetRow(leftInner, 1);
+
+            // Issue #130 (v1.0.1.65): единый слой вертикальных линий сетки поверх
+            // заголовка и строк. Позиции считаются по ширинам колонок заголовка
+            // (единственный источник истины), поэтому Padding и отступ уровня
+            // строки группы линии больше не сдвигают. Мышь слой не перехватывает.
+            _gridLinesOverlay = new Canvas
+            {
+                IsHitTestVisible = false,
+                ClipToBounds = true,
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                VerticalAlignment = VerticalAlignment.Stretch
+            };
+            Grid.SetRow(_gridLinesOverlay, 0);
+            Grid.SetRowSpan(_gridLinesOverlay, 2);
+            _gridLinesOverlay.ZIndex = 10;
+            _listContent.Children.Add(_gridLinesOverlay);
+            // Пересчёт при изменении размеров области списка и масштаба DPI:
+            // толщина линии — один физический пиксель (1 / scale).
+            _listContent.GetObservable(Visual.BoundsProperty)
+                .Subscribe(new PropertyObserver<Rect>(_ => RefreshGridLinesOverlay()));
+            // Смена масштаба DPI (переезд окна на другой монитор): толщина линии
+            // пересчитывается, чтобы она оставалась ровно один физический пиксель.
+            ScalingChanged += (_, _) => RefreshGridLinesOverlay();
 
             var listArea = new ScrollViewer
             {
@@ -1759,6 +2401,16 @@ namespace Workspace1C
                         UpdateEmptyState();
                         QueueHeaderAlign();
                     }
+                    // Чистое переключение вкладки (issue #21, Этап F): GroupNodes не меняет
+                    // состав (стабильный набор корней), поэтому событие коллекции не
+                    // срабатывает — обновляем заглушку пустого списка по смене режима.
+                    if (e.PropertyName is nameof(MainViewModel.IsListModeAll)
+                        or nameof(MainViewModel.IsListModeFavorites)
+                        or nameof(MainViewModel.IsListModeRecent)
+                        or nameof(MainViewModel.IsListModeRunning))
+                    {
+                        UpdateEmptyState();
+                    }
                     // Меню трея показывает выбранную базу и недавние: без этого
                     // оно осталось бы таким, каким было собрано при запуске.
                     if (e.PropertyName == nameof(MainViewModel.SelectedInfobase)
@@ -1768,6 +2420,12 @@ namespace Workspace1C
                     // при уведомлении о колонках: иначе сохранённые ширина и состав
                     // применились бы к строкам, но не к уже собранному заголовку.
                     if (e.PropertyName is not null && e.PropertyName.Contains("Column", StringComparison.Ordinal))
+                        QueueColumnHeaderRefresh();
+                    // Issue #130: линии сетки в заголовке зависят от своих настроек —
+                    // имена свойств не содержат «Column», поэтому обновляем шапку явно.
+                    // Строки пересобираются вьюмоделью (treeAffected в ApplyDisplaySettings).
+                    if (e.PropertyName is nameof(MainViewModel.ShowHorizontalGridLines)
+                        or nameof(MainViewModel.ShowVerticalGridLines))
                         QueueColumnHeaderRefresh();
                     // Кнопки групп живут в заголовке и видны только при группировке.
                     if (e.PropertyName == nameof(MainViewModel.ShowExpandCollapseButtons))
@@ -1899,7 +2557,7 @@ namespace Workspace1C
                 HorizontalAlignment = HorizontalAlignment.Center
             };
 
-            _emptyIconHost = IconHelper.MakeIcon("IconDatabase", 44, out _emptyIcon);
+            _emptyIconHost = IconHelper.MakeIcon("IconDatabase", UiMetrics.IconEmptyLarge, out _emptyIcon);
             ThemeBrushes.Bind(_emptyIcon, Avalonia.Controls.Shapes.Path.FillProperty, "TextSecondaryBrush");
             _emptyIconHost.HorizontalAlignment = HorizontalAlignment.Center;
             _emptyIconHost.Margin = new Thickness(0, 0, 0, 6);
@@ -1947,7 +2605,9 @@ namespace Workspace1C
             if (_vm is null)
                 return;
 
-            var hasItems = _vm.GroupNodes.Count > 0 || _vm.FlatItems.Count > 0;
+            // Стабильный набор корней (issue #21, Этап F): GroupNodes не пуст даже в
+            // плоском режиме (скрытые группы), поэтому считаем только видимые корни.
+            var hasItems = _vm.GroupNodes.Any(n => n.IsVisible) || _vm.FlatItems.Count > 0;
             if (hasItems)
             {
                 _emptyState.IsVisible = false;
@@ -2011,7 +2671,7 @@ namespace Workspace1C
                 _vm?.ShowAppUnlockDialog();
             };
 
-            var icon = IconHelper.MakeIcon("IconExitToApp", 34, out _);
+            var icon = IconHelper.MakeIcon("IconExitToApp", UiMetrics.IconEmpty, out _);
             icon.HorizontalAlignment = HorizontalAlignment.Center;
 
             var title = new TextBlock
@@ -2078,7 +2738,7 @@ namespace Workspace1C
         {
             var message = new TextBlock
             {
-                FontSize = 14,
+                FontSize = ThemeManager.FontSizeSubtitle,
                 FontWeight = FontWeight.SemiBold,
                 Margin = new Thickness(0, 0, 0, 16),
                 TextWrapping = TextWrapping.Wrap,
@@ -2108,7 +2768,7 @@ namespace Workspace1C
 
             var card = new Border
             {
-                CornerRadius = new CornerRadius(10),
+                CornerRadius = new CornerRadius(12),
                 Padding = new Thickness(32, 26),
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Center,
@@ -2135,40 +2795,185 @@ namespace Workspace1C
         private Control BuildStatusBar()
         {
             var grid = new Grid();
+            // Issue #168: ровно пять колонок — одна растягивающаяся (*) слева под все
+            // информационные надписи и четыре Auto справа под кнопки и версию.
+            // Индексы: 0 — информация, 1 — отмена загрузок, 2 — значок обновления +
+            // версия, 3 — колокольчик/«Текущая сессия», 4 — правая панель.
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
+            // Информационная область (issue #168): ИД базы, итог синхронизации и
+            // индикатор загрузок живут в одной *-колонке и обрезаются многоточием,
+            // поэтому длинные надписи не сдвигают версию и кнопки управления.
+            // ClipToBounds: при очень узком окне Auto-дети информационной области не
+            // должны «наезжать» на правый кластер с версией и кнопками.
+            var infoPanel = new Grid { Margin = new Thickness(0, 0, 8, 0), ClipToBounds = true };
+            infoPanel.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            infoPanel.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            infoPanel.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
             _statusInfo = new TextBlock { FontSize = 12, TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center };
-            ThemeBrushes.Bind(_statusInfo, TextBlock.ForegroundProperty, "TextOnAccentBrush");
+            ThemeBrushes.Bind(_statusInfo, TextBlock.ForegroundProperty, "SidebarTextBrush");
             _statusInfo.Bind(TextBlock.TextProperty, new Binding("StatusBarInfo"));
+            // Issue #114: запоминаем координату курсора по X (координаты окна) при
+            // входе, движении и нажатии кнопки мыши — по ней Custom-размещение
+            // центрирует tooltip/контекстное меню.
+            _statusInfo.PointerEntered += (_, e) => _statusPointerX = e.GetPosition(this).X;
+            _statusInfo.PointerMoved += (_, e) => _statusPointerX = e.GetPosition(this).X;
+            _statusInfo.PointerPressed += (_, e) => _statusPointerX = e.GetPosition(this).X;
             // Подсказка показывает строку целиком: в нижней панели она обрезается
             // многоточием. Контекстное меню с копированием строки подключения
             // взято из разметки WPF (MainWindow.xaml:2288-2292).
-            _statusInfo.Bind(ToolTip.TipProperty, new Binding("StatusBarInfo"));
+            // Issue #114: собственный ToolTip с TextWrapping=Wrap — длинный путь и
+            // ИД переносятся и не усекаются экраном; текст с переносом строки перед
+            // ИД (StatusBarInfoTip).
+            // Issue #114 (уточнение 7OH): по X popup должен открываться У КУРСОРА.
+            // Элемент _statusInfo растянут на всю ширину статус-бара, поэтому
+            // PlacementMode.Top центрировал popup по цели — «всегда по середине окна».
+            // Решение: PlacementMode.Custom + CustomPopupPlacementCallback (как у
+            // меню выбора окна загрузок) — центр popup по X ставится под курсор
+            // (_statusPointerX, обновляется в PointerEntered/PointerMoved/
+            // PointerPressed) с зажимом в границы окна (PopupBoundsMath.ClampCenteredX),
+            // по Y popup остаётся НАД элементом панели. AnchorRectangle callback'а —
+            // прямоугольник _statusInfo в координатах окна, Offset прибавляется к
+            // якорной точке (TopLeft).
+            var statusTipText = new TextBlock { TextWrapping = TextWrapping.Wrap, MaxWidth = 480 };
+            statusTipText.Bind(TextBlock.TextProperty, new Binding("StatusBarInfoTip"));
+            var statusTip = new ToolTip { Content = statusTipText };
+            ToolTip.SetTip(_statusInfo, statusTip);
+            ToolTip.SetPlacement(_statusInfo, PlacementMode.Custom);
+            ToolTip.SetCustomPopupPlacementCallback(_statusInfo, StatusPopupPlacementCallback);
             if (_vm is not null)
             {
                 var statusMenu = new ContextMenu().Styled(Themes.ControlThemes.ModernContextMenu);
+                // Issue #114 (уточнение 7OH): меню открывается НАД элементом строки
+                // состояния по Y и ПОД КУРСОРОМ по X — Custom-размещение с тем же
+                // callback'ом, что и у tooltip (см. выше).
+                statusMenu.PlacementTarget = _statusInfo;
+                statusMenu.Placement = PlacementMode.Custom;
+                statusMenu.CustomPopupPlacementCallback = StatusPopupPlacementCallback;
+                // Копирование ИД базы (issue #110): явный пункт меню + двойной клик.
+                statusMenu.Items.Add(MenuAction("Main.StatusIdCopy", _vm.CopyInfobaseIdCommand, iconKey: "IconCopy"));
                 statusMenu.Items.Add(MenuAction("Main.CopyPath", _vm.CopyConnectionStringCommand, iconKey: "IconCopy"));
                 _statusInfo.ContextMenu = statusMenu;
+                // Двойной клик по строке состояния — копировать ИД выделенной базы.
+                _statusInfo.DoubleTapped += (_, _) =>
+                {
+                    if (_vm.CopyInfobaseIdCommand.CanExecute(null))
+                        _vm.CopyInfobaseIdCommand.Execute(null);
+                };
             }
-            grid.Children.Add(_statusInfo);
+            infoPanel.Children.Add(_statusInfo);
             Grid.SetColumn(_statusInfo, 0);
 
-            _syncMessage = new TextBlock { FontSize = 12, Margin = new Thickness(16, 0, 8, 0), VerticalAlignment = VerticalAlignment.Center };
-            ThemeBrushes.Bind(_syncMessage, TextBlock.ForegroundProperty, "TextOnAccentBrush");
+            // Issue #168: итог синхронизации — слева от всех кнопок; ширина ограничена,
+            // полный текст доступен в подсказке.
+            _syncMessage = new TextBlock
+            {
+                FontSize = 12,
+                Margin = new Thickness(16, 0, 0, 0),
+                MaxWidth = 260,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            ThemeBrushes.Bind(_syncMessage, TextBlock.ForegroundProperty, "SidebarTextBrush");
             _syncMessage.Bind(TextBlock.TextProperty, new Binding("SyncMessage"));
-            ToolTip.SetTip(_syncMessage, LocalizationManager.T("Main.SyncResultTooltip"));
-            grid.Children.Add(_syncMessage);
+            _syncMessage.Bind(ToolTip.TipProperty, new Binding("SyncMessage"));
+            infoPanel.Children.Add(_syncMessage);
             Grid.SetColumn(_syncMessage, 1);
+
+            // Версия приложения и значок обновления (issue #116): значок стоит СЛЕВА
+            // от версии; клик по версии — окно «Что нового». Значок виден во всех
+            // режимах обновления (v1.0.1.61); его состояния (стрелки синхронизации /
+            // «внимание» / зелёная галочка готовности) расставляет
+            // RefreshFooterUpdateState.
+            var footerPanel = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(16, 0, 0, 0)
+            };
+
+            // Значок обновления (issue #116 п.3 v1.0.1.50): вместо двух текстовых
+            // ссылок — один интерактивный элемент со стрелками синхронизации
+            // («IconSync» — тот же glyph, что у синхронизации списка баз) или
+            // значком «внимание» («IconWarning», восклицательный знак в треугольнике)
+            // в акцентном цвете при доступном релизе — issue #116 v1.0.1.54:
+            // красные «!!!» вводили в заблуждение (красный «!!» в логах = серьёзные
+            // ошибки). Состояния переключает RefreshFooterUpdateState; клик —
+            // единая ручная проверка.
+            _footerUpdateIcon = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                Spacing = 4,
+                VerticalAlignment = VerticalAlignment.Center,
+                // Issue #166 (Linux): прозрачный фон — паритет с WPF
+                // (MainWindow.xaml:3866-3869). Без Background клик по пустому месту
+                // контейнера не попадал в элемент — работали только сами глифы.
+                Background = Brushes.Transparent,
+                Cursor = new Cursor(StandardCursorType.Hand),
+                IsVisible = false
+            };
+            // Issue #166: перегрузка MakeIcon(string, double, string) трактует третий
+            // аргумент как ключ ресурса-кисти для DynamicResource, а «@AccentBrush» —
+            // это спецификация ThemeBrushes.FromSpec: ключа с префиксом «@» в
+            // ресурсах нет, Fill не разрешался и значок оставался невидимым.
+            _footerUpdateSyncIcon = IconHelper.MakeIcon("IconSync", UiMetrics.Scaled(UiMetrics.IconControl), ThemeBrushes.FromSpec("@AccentBrush"));
+            _footerUpdateWarningIcon = IconHelper.MakeIcon("IconWarning", UiMetrics.Scaled(16), ThemeBrushes.FromSpec("@AccentBrush"));
+            _footerUpdateWarningIcon.IsVisible = false;
+            // Состояние «готов к установке» (issue #116 v1.0.1.58): зелёная галочка —
+            // файл обновления уже скачан в фоне, клик сразу открывает установку.
+            _footerUpdateReadyIcon = IconHelper.MakeIcon("IconCheck", UiMetrics.Scaled(16), ThemeBrushes.FromSpec("@SuccessBrush"));
+            _footerUpdateReadyIcon.IsVisible = false;
+            _footerUpdateIcon.Children.Add(_footerUpdateSyncIcon);
+            _footerUpdateIcon.Children.Add(_footerUpdateWarningIcon);
+            _footerUpdateIcon.Children.Add(_footerUpdateReadyIcon);
+            _footerUpdateIcon.PointerReleased += (_, _) => _ = RunFooterCheckUpdatesAsync();
+            footerPanel.Children.Add(_footerUpdateIcon);
+
+            _footerVersionText = new TextBlock
+            {
+                // Issue #129: при включённом «Считать версию прошлой» показываем
+                // реальную сборку и эффективную (понижённую) версию.
+                Text = "v" + EffectiveVersionService.FormatVersionForDisplay(
+                    VersionInfo.Display(),
+                    EffectiveVersionService.CurrentForUpdates,
+                    LocalizationManager.T("Common.VersionEffective")),
+                FontSize = 12,
+                Margin = new Thickness(10, 0, 0, 0),
+                VerticalAlignment = VerticalAlignment.Center,
+                Cursor = new Cursor(StandardCursorType.Hand)
+            };
+            ThemeBrushes.Bind(_footerVersionText, TextBlock.ForegroundProperty, "SidebarTextBrush");
+            ToolTip.SetTip(_footerVersionText, LocalizationManager.T("Main.Footer.WhatsNewTooltip"));
+            _footerVersionText.PointerReleased += (_, _) => ShowWhatsNewFromFooter();
+            footerPanel.Children.Add(_footerVersionText);
+
+            grid.Children.Add(footerPanel);
+            Grid.SetColumn(footerPanel, 2);
+
+            // Issue #131 (уточнение 7OH): переключатель уведомлений о длительных
+            // операциях стоит в подвале рядом с кнопкой «Текущая сессия», а не в
+            // блоке действий правой панели. Колокольчик — включены, перечёркнутый —
+            // выключены (см. BuildLongOperationAlarmToggle).
+            var sessionPanel = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            sessionPanel.Children.Add(BuildLongOperationAlarmToggle());
 
             var sessionToggleBtn = StatusBarIconButton("IconRecent");
             ToolTip.SetTip(sessionToggleBtn, LocalizationManager.T("Main.CurrentSession"));
+            UiAutomation.SetNameFromTip(sessionToggleBtn);
             sessionToggleBtn.Bind(Button.CommandProperty, new Binding("ToggleSessionLaunchPanelCommand"));
-            grid.Children.Add(sessionToggleBtn);
-            Grid.SetColumn(sessionToggleBtn, 2);
+            sessionPanel.Children.Add(sessionToggleBtn);
+
+            grid.Children.Add(sessionPanel);
+            Grid.SetColumn(sessionPanel, 3);
 
             var toggleBtn = StatusBarIconButton("IconPageLayoutSidebarRight");
             // Подсказка меняется вместе с состоянием панели, как в разметке
@@ -2176,7 +2981,7 @@ namespace Workspace1C
             toggleBtn.Bind(ToolTip.TipProperty, new Binding("RightPanelToggleTooltip"));
             toggleBtn.Bind(Button.CommandProperty, new Binding("ToggleRightPanelDetailsCommand"));
             grid.Children.Add(toggleBtn);
-            Grid.SetColumn(toggleBtn, 3);
+            Grid.SetColumn(toggleBtn, 4);
 
             // Индикатор фоновых загрузок (issue #334 п.1): скачивание платформы и цепочек
             // продолжается после закрытия окон; здесь — текст статуса, прогресс и отмена.
@@ -2197,7 +3002,7 @@ namespace Workspace1C
                 VerticalAlignment = VerticalAlignment.Center,
                 Cursor = new Cursor(StandardCursorType.Hand)
             };
-            ThemeBrushes.Bind(downloadsText, TextBlock.ForegroundProperty, "TextOnAccentBrush");
+            ThemeBrushes.Bind(downloadsText, TextBlock.ForegroundProperty, "SidebarTextBrush");
             downloadsText.Bind(TextBlock.TextProperty, new Binding("DownloadsStatusText"));
             downloadsText.Bind(ToolTip.TipProperty, new Binding("DownloadsStatusText"));
             // Клик по тексту (паритет с разметкой WPF, issue #359): при загрузках из разных
@@ -2225,24 +3030,266 @@ namespace Workspace1C
                 Margin = new Thickness(6, 0, 0, 0),
                 VerticalAlignment = VerticalAlignment.Center
             };
-            ThemeBrushes.Bind(downloadsEtaText, TextBlock.ForegroundProperty, "TextOnAccentBrush");
+            ThemeBrushes.Bind(downloadsEtaText, TextBlock.ForegroundProperty, "SidebarTextBrush");
             downloadsEtaText.Bind(TextBlock.TextProperty, new Binding("DownloadsEtaText"));
             downloadsPanel.Children.Add(downloadsEtaText);
 
+            // Индикатор загрузок — в информационной области (колонка 2 infoPanel),
+            // слева от всех кнопок. Раньше панель ставилась в несуществующую колонку 5
+            // (создавалось всего пять колонок 0–4) — это ломало раскладку при активной
+            // загрузке (issue #168).
+            infoPanel.Children.Add(downloadsPanel);
+            Grid.SetColumn(downloadsPanel, 2);
+
+            grid.Children.Add(infoPanel);
+            Grid.SetColumn(infoPanel, 0);
+
+            // Отмена фоновых загрузок (issue #168): единственный элемент управления
+            // в левой группе — стоит сразу за информационной областью, рядом с прогрессом.
             var cancelDownloadsBtn = StatusBarIconButton("IconClose");
             ToolTip.SetTip(cancelDownloadsBtn, LocalizationManager.T("Main.Downloads.Cancel"));
+            UiAutomation.SetNameFromTip(cancelDownloadsBtn);
             cancelDownloadsBtn.Bind(Button.CommandProperty, new Binding("CancelDownloadsCommand"));
-            downloadsPanel.Children.Add(cancelDownloadsBtn);
-
-            grid.Children.Add(downloadsPanel);
-            Grid.SetColumn(downloadsPanel, 4);
+            cancelDownloadsBtn.Bind(Control.IsVisibleProperty, new Binding("HasActiveDownloads"));
+            grid.Children.Add(cancelDownloadsBtn);
+            Grid.SetColumn(cancelDownloadsBtn, 1);
 
             // Фон панели и цвет текста в разметке заданы явно (MainWindow.xaml:2300):
             // тёмная полоса SidebarBrush с контрастным текстом, а не прозрачная
             // область с обычным текстом.
             var bar = new Border { Child = grid, Name = "StatusBarBorder", Padding = new Thickness(12, 6) };
             ThemeBrushes.Bind(bar, Border.BackgroundProperty, "SidebarBrush");
+
+            // Состояние «доступна новая версия» (issue #116): подписка на службу
+            // обновления. Событие приходит из фоновой проверки (чужой поток) —
+            // обновление UI через Dispatcher.
+            // Issue #129: переключение галки «Считать версию прошлой» (trace.json)
+            // сразу меняет подпись версии и состояние значка — без перезапуска.
+            TraceFlags.SettingsSaved += OnTraceSettingsSaved;
+            Closed += (_, _) => TraceFlags.SettingsSaved -= OnTraceSettingsSaved;
+
+            try
+            {
+                var updateService = AppServices.TryGetService<UpdateService>();
+                if (updateService is not null)
+                {
+                    updateService.AvailableReleaseChanged += () =>
+                        Dispatcher.UIThread.Post(RefreshFooterUpdateState);
+                    // Состояние «файл обновления скачан и готов к установке»
+                    // (issue #116 v1.0.1.58) меняется из той же фоновой загрузки.
+                    updateService.ReadyStateChanged += () =>
+                        Dispatcher.UIThread.Post(RefreshFooterUpdateState);
+                }
+            }
+            catch (Exception ex)
+            {
+                // Issue #166: сбой подписки не должен скрывать значок — ручная
+                // проверка остаётся доступной. В лог пишем только тип исключения.
+                LogFooterUpdateWarning(ex);
+            }
+
+            // Issue #166: начальное состояние значка выставляем всегда, в том числе
+            // когда службы обновления нет (раньше RefreshFooterUpdateState не
+            // вызывался вовсе и IsVisible=false из инициализатора оставался навсегда).
+            RefreshFooterUpdateState();
+
             return bar;
+        }
+
+        /// <summary>
+        /// Расставляет состояния значка обновления в статус-баре (issue #116).
+        /// С v1.0.1.61 значок виден во <b>всех</b> режимах обновления: в авто-режимах
+        /// без доступного релиза он больше не скрывается, поэтому ручная проверка
+        /// доступна всегда. Состояния: стрелки синхронизации — релиза нет и файл
+        /// ещё не готов; значок «внимание» в акцентном цвете — есть доступный релиз
+        /// (issue #116 v1.0.1.54: красные «!!!» вводили в заблуждение); зелёная
+        /// галочка — файл скачан и готов к установке (issue #116 v1.0.1.58).
+        /// Tooltip меняется вместе с состоянием.
+        /// </summary>
+        private void RefreshFooterUpdateState()
+        {
+            // Issue #129: подпись версии тоже зависит от «Считать версию прошлой».
+            RefreshFooterVersionText();
+
+            // Issue #166: значок доступен во всех режимах и не зависит от службы
+            // обновления. До расчёта состояния показываем стрелки и не скрываем
+            // контейнер — иначе при отсутствии службы или исключении кнопка
+            // исчезала бы навсегда (IsVisible=false из инициализатора).
+            _footerUpdateIcon.IsVisible = true;
+            _footerUpdateSyncIcon.IsVisible = true;
+
+            try
+            {
+                var updateService = AppServices.TryGetService<UpdateService>();
+                if (updateService is null)
+                {
+                    // Службы нет — оставляем ручную проверку с базовой подсказкой.
+                    ToolTip.SetTip(_footerUpdateIcon, LocalizationManager.T("Main.Footer.CheckUpdates"));
+                    return;
+                }
+
+                // Состояние «файл обновления скачан и готов к установке» (issue #116,
+                // v1.0.1.58): зелёная галочка вместо «внимания», клик — сразу диалог
+                // установки готового файла (без сетевой проверки). Issue #116 (17.11.2026):
+                // готовым считается только файл ДОСТУПНОГО релиза — пока в фоне качается
+                // более новая версия, старый скачанный файл не показываем как готовый.
+                var isReady = updateService.IsReadyFor(updateService.AvailableRelease);
+                var hasRelease = updateService.AvailableRelease is not null;
+                // v1.0.1.61: видимость значка больше не зависит от режима обновления —
+                // в авто-режимах без релиза он тоже доступен для ручной проверки.
+                var state = FooterUpdateIndicatorState.Resolve(updateService.Mode, hasRelease, isReady);
+
+                _footerUpdateIcon.IsVisible = state.IsVisible;
+                _footerUpdateSyncIcon.IsVisible = state.ShowSyncIcon;
+                _footerUpdateWarningIcon.IsVisible = state.ShowWarningIcon;
+                _footerUpdateReadyIcon.IsVisible = state.ShowReadyIcon;
+
+                ToolTip.SetTip(_footerUpdateIcon, isReady
+                    ? string.Format(
+                        LocalizationManager.T("Main.Footer.UpdateReadyTooltip"),
+                        updateService.ReadyRelease!.TagName)
+                    : hasRelease
+                        ? string.Format(
+                            LocalizationManager.T("Main.Footer.UpdateAvailableTooltip"),
+                            updateService.AvailableRelease!.TagName)
+                        : LocalizationManager.T("Main.Footer.CheckUpdates"));
+            }
+            catch (Exception ex)
+            {
+                // Issue #166: не скрываем значок навсегда — ручная проверка остаётся
+                // доступной. В лог пишем только тип исключения: сообщения службы
+                // обновления могут содержать URL с токенами.
+                LogFooterUpdateWarning(ex);
+            }
+        }
+
+        /// <summary>
+        /// Issue #166: предупреждение о сбое состояния значка обновления. В лог
+        /// попадает только тип исключения — сообщения службы обновления могут
+        /// содержать URL с токенами.
+        /// </summary>
+        private static void LogFooterUpdateWarning(Exception ex)
+        {
+            try
+            {
+                AppServices.TryGetService<Services.IAppLogger>()?.Warn(
+                    "FooterUpdateState: сбой обновления значка обновления (" + ex.GetType().Name + ")");
+            }
+            catch
+            {
+                // Логгер недоступен — диагностика не критична для работы окна.
+            }
+        }
+
+        /// <summary>
+        /// Обновляет подпись версии в подвале (issue #129): при включённом «Считать
+        /// версию прошлой» показываются реальная сборка и эффективная (понижённая)
+        /// версия. Вызывается при инициализации и после изменения флагов trace.json.
+        /// </summary>
+        private void RefreshFooterVersionText()
+        {
+            try
+            {
+                if (_footerVersionText is null)
+                    return;
+                _footerVersionText.Text = "v" + EffectiveVersionService.FormatVersionForDisplay(
+                    VersionInfo.Display(),
+                    EffectiveVersionService.CurrentForUpdates,
+                    LocalizationManager.T("Common.VersionEffective"));
+            }
+            catch
+            {
+                // Подпись версии не критична для работы окна.
+            }
+        }
+
+        /// <summary>
+        /// Реакция на сохранение флагов диагностики (issue #129): при смене
+        /// <see cref="TraceFlags.PrevVersionFlag"/> пересчитываем версию и значок.
+        /// </summary>
+        private void OnTraceSettingsSaved(TraceSettingsSavedEventArgs args)
+        {
+            if (args is null || !args.Contains(TraceFlags.PrevVersionFlag))
+                return;
+            try
+            {
+                Dispatcher.UIThread.Post(RefreshFooterUpdateState);
+            }
+            catch
+            {
+                // Окно уже закрывается — обновлять нечего.
+            }
+        }
+
+        /// <summary>Клик по версии в подвале — окно «Что нового» (issue #116).</summary>
+        private void ShowWhatsNewFromFooter()
+        {
+            try
+            {
+                var settings = AppServices.GetRequiredService<Services.IInfobaseRepository>().LoadSettings();
+                var dialog = new WhatsNewWindow(settings);
+                dialog.ShowDialogSync(this);
+            }
+            catch
+            {
+                // Диалог не должен ронять приложение.
+            }
+        }
+
+        /// <summary>
+        /// Клик по ссылкам «Обновить»/«Проверить обновления» в подвале (issue #116):
+        /// та же ручная проверка, что и в «О программе» — для доступного релиза она
+        /// открывает диалог обновления.
+        /// </summary>
+        private async System.Threading.Tasks.Task RunFooterCheckUpdatesAsync()
+        {
+            try
+            {
+                var updateService = AppServices.GetRequiredService<UpdateService>();
+                // Issue #116: готовый файл — только у ДОСТУПНОГО релиза, иначе проверяем новую.
+                if (updateService.IsReadyFor(updateService.ReadyRelease)
+                    && updateService.IsReadyFor(updateService.AvailableRelease))
+                {
+                    await updateService.OpenReadyInstallAsync();
+                    return;
+                }
+                await updateService.CheckForUpdatesManualAsync();
+            }
+            catch
+            {
+                // Внутренние ошибки уже показаны в UpdateService; здесь только страхуемся.
+            }
+        }
+
+        /// <summary>
+        /// Custom-размещение popup над строкой состояния с центровкой ПОД КУРСОРОМ
+        /// по оси X (issue #114, уточнение 7OH). Используется и tooltip, и контекстным
+        /// меню элемента <c>_statusInfo</c> (у ToolTip в Avalonia 11 callback —
+        /// attached-свойство на элементе-владельце). По Y popup остаётся НАД элементом
+        /// панели (как в v1.0.1.44 — «по вертикали нормально»), по X центр ставится
+        /// в координату курсора <see cref="_statusPointerX"/> с зажимом в границы окна
+        /// (<see cref="PopupBoundsMath.PlaceAboveCenteredAtCursorClamped"/>): курсор
+        /// остаётся внутри подсказки/меню, popup не выезжает за края окна.
+        /// AnchorRectangle callback'а — прямоугольник цели (PlacementTarget) в
+        /// координатах окна, Offset прибавляется к якорной точке (TopLeft).
+        /// </summary>
+        private void StatusPopupPlacementCallback(CustomPopupPlacement parameters)
+        {
+            var origin = parameters.AnchorRectangle.TopLeft;
+            var (left, top) = PopupBoundsMath.PlaceAboveCenteredAtCursorClamped(
+                origin.X,
+                origin.Y,
+                _statusPointerX,
+                parameters.PopupSize.Width,
+                parameters.PopupSize.Height,
+                Bounds.Width,
+                Bounds.Height,
+                PopupBoundsMath.DefaultMargin,
+                PopupBoundsMath.DefaultGap);
+            parameters.Anchor = PopupAnchor.TopLeft;
+            parameters.Gravity = PopupGravity.BottomRight;
+            parameters.ConstraintAdjustment = PopupPositionerConstraintAdjustment.None;
+            parameters.Offset = new Point(left - origin.X, top - origin.Y);
         }
 
         /// <summary>
@@ -2287,7 +3334,7 @@ namespace Workspace1C
         /// <summary>
         /// Панель выбора окна у индикатора загрузок (issue #359). Фон и цвет текста —
         /// как у нижней строки состояния главного окна: <c>StatusBarBorder</c> (сборка
-        /// ниже) залит кистью <c>SidebarBrush</c>, текст в строке — <c>TextOnAccentBrush</c>;
+        /// ниже) залит кистью <c>SidebarBrush</c>, текст в строке — <c>SidebarTextBrush</c>;
         /// рамка, скругление 6 и тень остаются от темы <c>ModernContextMenu</c>. Панель
         /// ограничена по ширине и высоте размером окна, а позицию считает callback для
         /// <c>Placement=Custom</c>: панель стоит над индикатором, X зажат в границах окна —
@@ -2333,7 +3380,7 @@ namespace Workspace1C
             {
                 menu.Background = bg;
             }
-            if (Application.Current?.TryFindResource("TextOnAccentBrush", out var foreground) == true
+            if (Application.Current?.TryFindResource("SidebarTextBrush", out var foreground) == true
                 && foreground is IBrush fg)
             {
                 menu.Foreground = fg;
@@ -2344,7 +3391,7 @@ namespace Workspace1C
 
         /// <summary>
         /// Цвета пунктов панели выбора окна (issue #359): текст — как в строке состояния
-        /// (<c>TextOnAccentBrush</c>), подсветка — <c>SidebarHoverBrush</c>. Пункты лежат на
+        /// (<c>SidebarTextBrush</c>), подсветка — <c>SidebarHoverBrush</c>. Пункты лежат на
         /// тёмном фоне <c>SidebarBrush</c>, поэтому <c>TextPrimaryBrush</c> светлой темы
         /// (чёрный) и <c>ItemHoverBrush</c> светлой темы (бледно-жёлтый) не годятся.
         /// Подсветка и цвет подписи в шаблоне пункта красятся DynamicResource'ом, а
@@ -2354,7 +3401,7 @@ namespace Workspace1C
         private void ApplyDownloadsPickerItemTheme(MenuItem item)
         {
             var app = Application.Current;
-            if (app?.TryFindResource("TextOnAccentBrush", out var text) == true && text is IBrush tb)
+            if (app?.TryFindResource("SidebarTextBrush", out var text) == true && text is IBrush tb)
             {
                 item.Foreground = tb;
                 item.Resources["TextPrimaryBrush"] = tb;
@@ -2375,7 +3422,7 @@ namespace Workspace1C
         {
             var button = new Button
             {
-                Content = IconHelper.MakeIcon(iconKey, 18, "TextOnAccentBrush"),
+                Content = IconHelper.MakeIcon(iconKey, UiMetrics.IconToolbar, "SidebarTextBrush"),
                 Margin = new Thickness(4, 0, 0, 0),
                 MinWidth = 0,
                 MinHeight = 0,
@@ -2412,6 +3459,11 @@ namespace Workspace1C
         private void ApplySystemDecorations()
         {
             SystemDecorations = _useSystemTitleBar ? SystemDecorations.Full : SystemDecorations.None;
+
+            // Issue #179: при системной рамке ставим цвета системного заголовка из темы
+            // (на Windows — DWM; на Linux метод no-op, caption зависит от DE).
+            if (_useSystemTitleBar)
+                AvaloniaWindowCaptionTheme.Apply(this);
 
             // На X11 без композитора (или в виртуализации на программном рендере) любое
             // «прозрачное» окно заставляет оконный менеджер непрерывно перерисовывать фон,
@@ -2473,10 +3525,38 @@ namespace Workspace1C
         }
 
         /// <summary>
+        /// Issue #171: сохранённое состояние окна, которое нужно подтвердить после
+        /// показа окна (<see cref="EnsureSavedWindowState"/>).
+        /// </summary>
+        private WindowRestoreState _pendingWindowState = WindowRestoreState.None;
+
+        /// <summary>
+        /// Issue #188: снимок restore-bounds (в DIP) на момент перехода окна в
+        /// <c>Maximized</c>. У Avalonia нет <c>RestoreBounds</c>, поэтому нормальная
+        /// геометрия запоминается на ходу (<see cref="RememberNormalBounds"/>), а этот
+        /// снимок фиксирует её до разворота и переживает сворачивание в трей.
+        /// </summary>
+        private WindowLayoutBounds? _lastRestoreBounds;
+
+        /// <summary>
+        /// Issue #188: нужно ли повторно подтвердить <c>Maximized</c> на ApplicationIdle
+        /// после показа окна (ограничители рабочей области могли сбросить состояние).
+        /// </summary>
+        private bool _maximizedReconfirmPending;
+
+        /// <summary>
         /// Восстанавливает сохранённые размер, позицию и состояние окна.
         /// Настройки читаются здесь из репозитория, а не из модели: она
         /// загружает их только в Initialize по событию Loaded, то есть уже
         /// после того, как окно построено и показано.
+        /// <para>
+        /// Issue #171: решение «применять ли сохранённый <c>WindowState</c> и какие границы
+        /// восстанавливать» принимает общая с WPF чистая политика
+        /// <see cref="WindowStateRestorePolicy"/>. Состояние выставляется последним и
+        /// подтверждается после показа окна (OnOpened): ограничитель рабочей области
+        /// выставлял <c>Width</c>/<c>Height</c> уже развёрнутому окну, из-за чего окно
+        /// открывалось «размером как развёрнутое», но в состоянии <c>Normal</c>.
+        /// </para>
         /// </summary>
         private void ApplySavedWindowLayout()
         {
@@ -2498,32 +3578,169 @@ namespace Workspace1C
                 return;
             }
 
-            if (settings.WindowWidth > 0 && settings.WindowHeight > 0)
-            {
-                Width = settings.WindowWidth;
-                Height = settings.WindowHeight;
-            }
+            var plan = WindowStateRestorePolicy.PlanRestore(settings.WindowState);
+            var saved = new WindowLayoutBounds(
+                settings.WindowWidth, settings.WindowHeight,
+                settings.WindowLeft, settings.WindowTop);
 
-            var left = settings.WindowLeft;
-            var top = settings.WindowTop;
-            if (left == 0 && top == 0)
+            if (plan.ApplyBounds && WindowStateRestorePolicy.IsValidBounds(saved))
             {
-                WindowStartupLocation = WindowStartupLocation.CenterScreen;
+                // issue #71: восстановленный из профиля размер не должен сужать окно
+                // ниже MinWidth/MinHeight (профиль мог сохранить размер из старой версии
+                // или с маленького экрана — окно открылось бы «сжатым»).
+                Width = Math.Max(saved.Width, MinWidth);
+                Height = Math.Max(saved.Height, MinHeight);
+
+                if (saved.Left == 0 && saved.Top == 0)
+                {
+                    WindowStartupLocation = WindowStartupLocation.CenterScreen;
+                }
+                else
+                {
+                    WindowStartupLocation = WindowStartupLocation.Manual;
+                    Position = ClampToScreen(new PixelPoint(
+                        (int)Math.Round(saved.Left), (int)Math.Round(saved.Top)));
+                }
             }
             else
             {
-                WindowStartupLocation = WindowStartupLocation.Manual;
-                Position = ClampToScreen(new PixelPoint((int)Math.Round(left), (int)Math.Round(top)));
+                // Границы не сохранены или невалидны — окно открывается по центру.
+                WindowStartupLocation = WindowStartupLocation.CenterScreen;
             }
 
-            // IsDefined обязателен: TryParse принимает и числовую строку, даже
-            // когда числа нет среди членов перечисления, и «999» дошло бы
-            // до окна. Тот же класс ошибки уже стрелял на разборе клавиш.
-            if (Enum.TryParse<WindowState>(settings.WindowState, out var state)
-                && Enum.IsDefined(state)
-                && state != WindowState.Minimized)
+            // Issue #171: состояние — ПОСЛЕ границ (для Maximized применённые размер и
+            // позиция играют роль restore-bounds). Свёрнутое состояние не
+            // восстанавливается: PlanRestore возвращает для него None.
+            _pendingWindowState = plan.State;
+
+            // Issue #188: сохранённые границы развёрнутого окна — restore-bounds;
+            // запоминаем снимок в DIP (позиция приводится из физических пикселей).
+            if (plan.State == WindowRestoreState.Maximized
+                && WindowStateRestorePolicy.IsValidBounds(saved))
             {
-                WindowState = state;
+                var scaling = GetWindowScaling();
+                _lastRestoreBounds = new WindowLayoutBounds(
+                    saved.Width, saved.Height,
+                    saved.Left / scaling, saved.Top / scaling);
+            }
+
+            EnsureSavedWindowState();
+        }
+
+        /// <summary>
+        /// Issue #188: масштаб текущего экрана (DIP → физические пиксели). В Avalonia
+        /// <c>Position</c> задан в физических пикселях, а размеры — в DIP.
+        /// </summary>
+        private double GetWindowScaling()
+        {
+            try
+            {
+                var screen = Screens.ScreenFromWindow(this) ?? Screens.Primary;
+                if (screen is { Scaling: > 0 })
+                    return screen.Scaling;
+            }
+            catch
+            {
+                // Сведения об экранах может не отдать Wayland — считаем 100 %.
+            }
+            return 1.0;
+        }
+
+        /// <summary>
+        /// Issue #188: рабочая область текущего экрана в DIP (размеры — DIP, позиция —
+        /// DIP, приведённая из физических пикселей) для проверки maximized-размеров.
+        /// </summary>
+        private WindowLayoutBounds? GetCurrentWorkAreaDip()
+        {
+            try
+            {
+                var screen = Screens.ScreenFromWindow(this) ?? Screens.Primary;
+                if (screen is null)
+                    return null;
+                var area = screen.WorkingArea;
+                var scaling = screen.Scaling > 0 ? screen.Scaling : 1.0;
+                return new WindowLayoutBounds(
+                    area.Width / scaling, area.Height / scaling,
+                    area.X / scaling, area.Y / scaling);
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        /// <summary>
+        /// Issue #188: снимок нормальной геометрии при переходе в <c>Maximized</c>.
+        /// Кандидат, совпадающий с рабочей областью, не запоминается — это уже не
+        /// нормальный размер, а развёрнутый.
+        /// </summary>
+        private void RememberLastRestoreBounds()
+        {
+            if (_normalBounds is not { } normal)
+                return;
+
+            var scaling = GetWindowScaling();
+            var restore = new WindowLayoutBounds(
+                normal.Width, normal.Height,
+                normal.Position.X / scaling, normal.Position.Y / scaling);
+
+            var workArea = GetCurrentWorkAreaDip();
+            if (workArea is { } area
+                && WindowStateRestorePolicy.IsMaximizedSizedBounds(restore, area, tolerance: 2))
+            {
+                return;
+            }
+
+            _lastRestoreBounds = restore;
+        }
+
+        /// <summary>
+        /// Issue #171: подтверждает сохранённое состояние окна после того, как платформа
+        /// завершила размещение и ограничители размера/рабочей области отработали.
+        /// Без этого окно открывалось размером как развёрнутое, но в состоянии Normal.
+        /// </summary>
+        private void EnsureSavedWindowState()
+        {
+            var state = _pendingWindowState;
+            if (state == WindowRestoreState.None)
+                return;
+
+            try
+            {
+                if (WindowState != WindowState.Minimized)
+                {
+                    var target = state == WindowRestoreState.Maximized
+                        ? WindowState.Maximized
+                        : WindowState.Normal;
+                    if (WindowState != target)
+                        WindowState = target;
+                }
+            }
+            catch
+            {
+                // Геометрия окна — вспомогательная возможность: сбой не должен мешать запуску.
+            }
+        }
+
+        /// <summary>
+        /// Issue #188: одноразовое подтверждение <c>Maximized</c> на ApplicationIdle после
+        /// показа окна. Ограничители рабочей области/минимального размера могли сбросить
+        /// состояние в <c>Normal</c> уже после <c>OnOpened</c>.
+        /// </summary>
+        private void ReconfirmMaximizedState()
+        {
+            if (!_maximizedReconfirmPending)
+                return;
+            _maximizedReconfirmPending = false;
+
+            try
+            {
+                if (WindowState == WindowState.Normal)
+                    WindowState = WindowState.Maximized;
+            }
+            catch
+            {
+                // Геометрия окна — вспомогательная возможность: сбой не должен мешать запуску.
             }
         }
 
@@ -2535,15 +3752,77 @@ namespace Workspace1C
         protected override void OnOpened(EventArgs e)
         {
             base.OnOpened(e);
+
+            // Issue #171: ограничители размера/рабочей области уже отработали (они
+            // подписаны на Opened раньше) — окончательно подтверждаем сохранённое
+            // состояние и снимаем ожидание восстановления.
+            var pending = _pendingWindowState;
+            EnsureSavedWindowState();
+            _pendingWindowState = WindowRestoreState.None;
+
+            // Issue #188: после OnOpened ограничители рабочей области могут ещё раз
+            // сбросить Maximized в Normal — подтверждаем состояние на ApplicationIdle.
+            if (pending == WindowRestoreState.Maximized)
+            {
+                _maximizedReconfirmPending = true;
+                Dispatcher.UIThread.Post(
+                    ReconfirmMaximizedState, DispatcherPriority.ApplicationIdle);
+            }
+
             if (WindowStartupLocation == WindowStartupLocation.Manual
                 && WindowState == WindowState.Normal)
             {
                 Position = ClampToScreen(Position);
             }
 
+            // Глобальная горячая клавиша «показать главное окно» (issue #82): регистрируем
+            // X11-захват после первого показа и перерегистрируем при изменении настройки.
+            try { RegisterGlobalShowWindowHotkey(); } catch { /* не блокируем показ */ }
+            if (_vm is not null)
+                _vm.PropertyChanged += OnGlobalShowWindowHotkeyChanged;
+            Closed += (_, _) =>
+            {
+                if (_vm is not null)
+                    _vm.PropertyChanged -= OnGlobalShowWindowHotkeyChanged;
+                try { _globalHotkey?.Dispose(); } catch { /* ignore */ }
+                _globalHotkey = null;
+            };
+
             // Монитор запущенных баз (индикатор «зелёная точка»): первый опрос
             // сразу, далее раз в 10 секунд, пока окно открыто.
             _vm?.StartRunningBasesMonitor();
+            // Общие списки баз отдела (1.0.0.69): синхронизация при запуске и по интервалу.
+            _vm?.StartSharedListsAutoSync();
+        }
+
+        /// <summary>Регистрирует глобальную клавишу «показать главное окно» (issue #82).</summary>
+        private void RegisterGlobalShowWindowHotkey()
+        {
+            if (_vm is null)
+                return;
+            if (_globalHotkey is null)
+            {
+                _globalHotkey = new Services.GlobalHotkeyServiceAvalonia();
+                // Нажатие приходит из фонового X11-цикла — действие окна доставляем
+                // на UI-поток диспетчером Avalonia.
+                _globalHotkey.HotkeyPressed = () =>
+                {
+                    try
+                    {
+                        Avalonia.Threading.Dispatcher.UIThread.Post(ShowAndActivate);
+                    }
+                    catch { /* ignore */ }
+                };
+            }
+            _globalHotkey.SetGesture(_vm.GlobalShowWindowHotkey);
+        }
+
+        /// <summary>Перерегистрация при изменении настройки в окне «Настройки».</summary>
+        private void OnGlobalShowWindowHotkeyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
+        {
+            if (e.PropertyName != nameof(ViewModels.MainViewModel.GlobalShowWindowHotkey))
+                return;
+            try { RegisterGlobalShowWindowHotkey(); } catch { /* ignore */ }
         }
 
         /// <summary>
@@ -2586,6 +3865,14 @@ namespace Workspace1C
         /// <summary>
         /// Сохраняет размер, позицию и состояние окна. Позиция пишется в физических
         /// пикселях: в Avalonia Position задан в них, в отличие от Left и Top в WPF.
+        /// <para>
+        /// Issue #171: что сохранять, решает общая с WPF чистая политика
+        /// <see cref="WindowStateRestorePolicy"/>. Развёрнутое окно сохраняется
+        /// состоянием <c>Maximized</c>, а размером/позицией — restore-bounds (или ранее
+        /// сохранёнными, если окно развёрнуто с самого старта). Состояние сохраняется
+        /// всегда: раньше отсутствие restore-bounds отменяло запись целиком, и на диск
+        /// оставалось прежнее состояние <c>Normal</c>.
+        /// </para>
         /// </summary>
         private void SaveWindowLayout()
         {
@@ -2611,34 +3898,62 @@ namespace Workspace1C
             if (!IsVisible)
                 return;
 
-            if (WindowState == WindowState.Normal)
-            {
-                RememberNormalBounds();
-            }
-            else if (WindowState == WindowState.Minimized)
+            // Issue #188: политика сравнивает границы с рабочей областью, поэтому все
+            // кандидаты приводятся к одним единицам — DIP (Position в Avalonia задан в
+            // физических пикселях, ClientSize — в DIP). При записи позиция возвращается
+            // в физические пиксели.
+            var scaling = GetWindowScaling();
+            var saved = new WindowLayoutBounds(
+                _vm.SavedWindowWidth, _vm.SavedWindowHeight,
+                _vm.SavedWindowLeft / scaling, _vm.SavedWindowTop / scaling);
+            var actual = new WindowLayoutBounds(
+                ClientSize.Width, ClientSize.Height, Position.X / scaling, Position.Y / scaling);
+            WindowLayoutBounds? restore = _normalBounds is { } normal
+                ? new WindowLayoutBounds(
+                    normal.Width, normal.Height,
+                    normal.Position.X / scaling, normal.Position.Y / scaling)
+                : null;
+
+            var plan = WindowStateRestorePolicy.PlanSave(
+                WindowState.ToString(),
+                actual,
+                restore,
+                saved,
+                // Issue #188: снимок restore-bounds, рабочая область и минимальные
+                // размеры — чтобы при Normal с maximized-размерами сохранить
+                // нормальный размер, а не «развёрнутый».
+                _lastRestoreBounds,
+                GetCurrentWorkAreaDip(),
+                tolerance: 2,
+                minWidth: MinWidth,
+                minHeight: MinHeight);
+            if (!plan.Save)
             {
                 // Свёрнутое окно ничего не говорит о своей геометрии.
                 return;
             }
 
-            // Развёрнутое окно сохраняется своим состоянием, но размером
-            // и положением обычного: иначе следующий запуск взял бы размер
-            // во весь экран как обычный. Так же устроена версия для Windows
-            // (MainWindow.Events.cs, ветка Maximized и RestoreBounds).
-            if (_normalBounds is not { } bounds)
-                return;
+            if (plan.State == WindowRestoreState.Normal)
+                RememberNormalBounds();
+
+            var bounds = plan.BoundsValid ? plan.Bounds : default;
+            var state = WindowStateRestorePolicy.ToStateName(plan.State);
+
+            // Позиция возвращается из DIP в физические пиксели (размеры остаются DIP).
+            var saveWidth = plan.BoundsValid ? bounds.Width : 0;
+            var saveHeight = plan.BoundsValid ? bounds.Height : 0;
+            var saveLeft = plan.BoundsValid ? bounds.Left * scaling : 0;
+            var saveTop = plan.BoundsValid ? bounds.Top * scaling : 0;
 
             // Ничего не изменилось: лишняя запись настроек при закрытии не нужна.
-            var state = WindowState.ToString();
-            if (bounds.Width == _vm.SavedWindowWidth && bounds.Height == _vm.SavedWindowHeight
-                && bounds.Position.X == _vm.SavedWindowLeft && bounds.Position.Y == _vm.SavedWindowTop
+            if (saveWidth == _vm.SavedWindowWidth && saveHeight == _vm.SavedWindowHeight
+                && saveLeft == _vm.SavedWindowLeft && saveTop == _vm.SavedWindowTop
                 && string.Equals(state, _vm.SavedWindowState, StringComparison.Ordinal))
             {
                 return;
             }
 
-            _vm.SaveWindowLayout(bounds.Width, bounds.Height,
-                bounds.Position.X, bounds.Position.Y, state);
+            _vm.SaveWindowLayout(saveWidth, saveHeight, saveLeft, saveTop, state);
         }
 
         /// <summary>Геометрия окна в обычном состоянии, чтобы развёрнутое
@@ -2662,6 +3977,10 @@ namespace Workspace1C
         {
             base.OnClosing(e);
             SaveWindowLayout();
+            // issue #182: принудительно сбрасываем отложенное сохранение настроек,
+            // чтобы последняя активная строка гарантированно попала в settings.json
+            // (как при уходе в трей, так и при полном выходе).
+            _vm?.FlushPendingSettingsSave();
             if (_allowCloseToTray && _vm is { CloseToTray: true } && CanRestoreHiddenWindow
                 && e.CloseReason == WindowCloseReason.WindowClosing)
             {

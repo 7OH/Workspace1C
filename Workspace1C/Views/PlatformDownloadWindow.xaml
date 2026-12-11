@@ -8,77 +8,25 @@
         xmlns:vm="clr-namespace:Workspace1C.ViewModels"
         Title="{loc:Loc PlatformDownload.WindowTitle}"
         Icon="{StaticResource AppIcon}"
-        Width="980" Height="700"
+        Width="980" Height="680"
         MinHeight="560" MinWidth="760"
         WindowStartupLocation="CenterOwner"
         ResizeMode="CanResizeWithGrip"
-        FontFamily="Segoe UI"
         FontSize="13"
         ShowInTaskbar="False"
         Background="{DynamicResource ContentBackgroundBrush}">
 
     <Window.Resources>
         <win:PlatformDownloadTypeToTextConverter x:Key="DownloadTypeConv"/>
+        <!-- issue #167: строка выбора раздела видима только при наличии разделов (HasSections). -->
+        <BooleanToVisibilityConverter x:Key="BoolToVis"/>
 
         <Style TargetType="TextBlock">
             <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}"/>
         </Style>
 
-        <Style x:Key="PrimaryButtonStyle" TargetType="Button">
-            <Setter Property="Background" Value="#16A34A"/>
-            <Setter Property="BorderThickness" Value="0"/>
-            <Setter Property="Cursor" Value="Hand"/>
-            <Setter Property="Foreground" Value="White"/>
-            <Setter Property="FontWeight" Value="SemiBold"/>
-            <Setter Property="Padding" Value="14,8"/>
-            <Setter Property="Template">
-                <Setter.Value>
-                    <ControlTemplate TargetType="Button">
-                        <Border x:Name="bd" Background="{TemplateBinding Background}" CornerRadius="8" Padding="14,8">
-                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                        </Border>
-                        <ControlTemplate.Triggers>
-                            <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="bd" Property="Background" Value="#15803D"/>
-                            </Trigger>
-                            <Trigger Property="IsPressed" Value="True">
-                                <Setter TargetName="bd" Property="Opacity" Value="0.7"/>
-                            </Trigger>
-                            <Trigger Property="IsEnabled" Value="False">
-                                <Setter TargetName="bd" Property="Opacity" Value="0.45"/>
-                            </Trigger>
-                        </ControlTemplate.Triggers>
-                    </ControlTemplate>
-                </Setter.Value>
-            </Setter>
-        </Style>
-
-        <Style x:Key="OutlineButtonStyle" TargetType="Button">
-            <Setter Property="Background" Value="Transparent"/>
-            <Setter Property="BorderThickness" Value="1.5"/>
-            <Setter Property="BorderBrush" Value="{DynamicResource BorderBrushColor}"/>
-            <Setter Property="Cursor" Value="Hand"/>
-            <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}"/>
-            <Setter Property="Padding" Value="10,4"/>
-            <Setter Property="VerticalContentAlignment" Value="Center"/>
-            <Setter Property="Template">
-                <Setter.Value>
-                    <ControlTemplate TargetType="Button">
-                        <Border x:Name="bd" Background="{TemplateBinding Background}"
-                                BorderBrush="{TemplateBinding BorderBrush}"
-                                BorderThickness="{TemplateBinding BorderThickness}"
-                                CornerRadius="8" Padding="10,4">
-                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                        </Border>
-                        <ControlTemplate.Triggers>
-                            <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="bd" Property="Background" Value="{DynamicResource ItemHoverBrush}"/>
-                            </Trigger>
-                        </ControlTemplate.Triggers>
-                    </ControlTemplate>
-                </Setter.Value>
-            </Setter>
-        </Style>
+        <!-- Кнопки — единый контракт (issue #26): акцентная ModernButton и вторичная
+             SecondaryButton. Имена PrimaryButtonStyle/SecondaryButton сохранены. -->
     </Window.Resources>
 
     <Grid Margin="16">
@@ -145,13 +93,13 @@
                              компактные иконки (как в главном окне), за которыми не теряется
                              поле поиска. Назначение поясняют подсказки (тултипы). -->
                         <Button Grid.Column="1" Margin="6,0,0,0" VerticalAlignment="Center"
-                                Command="{Binding ExpandAllCommand}" Style="{StaticResource OutlineButtonStyle}"
+                                Command="{Binding ExpandAllCommand}" Style="{StaticResource SecondaryButton}"
                                 Padding="6,4" ToolTip="{loc:Loc PlatformDownload.ExpandAll}">
                             <Path Data="{DynamicResource IconExpandAll}" Width="16" Height="16"
                                   Stretch="Uniform" Fill="{DynamicResource TextPrimaryBrush}"/>
                         </Button>
                         <Button Grid.Column="2" Margin="6,0,0,0" VerticalAlignment="Center"
-                                Command="{Binding CollapseAllCommand}" Style="{StaticResource OutlineButtonStyle}"
+                                Command="{Binding CollapseAllCommand}" Style="{StaticResource SecondaryButton}"
                                 Padding="6,4" ToolTip="{loc:Loc PlatformDownload.CollapseAll}">
                             <Path Data="{DynamicResource IconCollapseAll}" Width="16" Height="16"
                                   Stretch="Uniform" Fill="{DynamicResource TextPrimaryBrush}"/>
@@ -193,25 +141,50 @@
                               VerticalAlignment="Center" Margin="0,0,0,4"
                               IsChecked="{Binding IncludeTestVersions, Mode=TwoWay}"/>
 
-                    <!-- Разрядность -->
-                    <Grid>
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="Auto"/>
-                            <ColumnDefinition Width="*"/>
-                        </Grid.ColumnDefinitions>
-                        <TextBlock Grid.Column="0" Text="{loc:Loc PlatformDownload.Architecture}"
-                                   VerticalAlignment="Center" Margin="0,0,8,0" Foreground="{DynamicResource TextSecondaryBrush}"/>
-                        <ComboBox Grid.Column="1" Width="160" Height="30" HorizontalAlignment="Left"
-                                  VerticalContentAlignment="Center"
+                    <!-- Issue #167 (1.0.1.124): фильтры разрядности и раздела — в ОДНОЙ
+                         строке. Галочка разрядности стоит слева от надписи «Разрядность»,
+                         галочка раздела — слева от надписи «Раздел». У поля «Файл»
+                         галочки нет. -->
+                    <StackPanel Orientation="Horizontal" Margin="0,0,0,4">
+                        <!-- Разрядность: галочка + надпись + выбор x64/x86 -->
+                        <CheckBox VerticalAlignment="Center" Margin="0,0,6,0"
+                                  ToolTip="{loc:Loc PlatformDownload.FilterArchitectureTooltip}"
+                                  IsChecked="{Binding FilterByArchitecture, Mode=TwoWay}"/>
+                        <TextBlock Text="{loc:Loc PlatformDownload.Architecture}"
+                                   VerticalAlignment="Center" Margin="0,0,8,0"
+                                   Foreground="{DynamicResource TextSecondaryBrush}"/>
+                        <ComboBox Width="110" Height="30" VerticalContentAlignment="Center"
                                   SelectedValue="{Binding Is64Bit}" SelectedValuePath="Tag">
                             <ComboBoxItem Content="x64" Tag="True"/>
                             <ComboBoxItem Content="x86" Tag="False"/>
                         </ComboBox>
-                    </Grid>
 
-                    <!-- Файл дистрибутива (варианты для текущей ОС, issue #330) -->
-                    <TextBlock Text="{loc:Loc PlatformDownload.File}" Margin="0,10,0,4"
-                               Foreground="{DynamicResource TextSecondaryBrush}"/>
+                        <!-- Раздел страницы загрузок: виден только при HasSections -->
+                        <StackPanel Orientation="Horizontal" Margin="16,0,0,0"
+                                    Visibility="{Binding HasSections, Converter={StaticResource BoolToVis}}">
+                            <CheckBox VerticalAlignment="Center" Margin="0,0,6,0"
+                                      ToolTip="{loc:Loc PlatformDownload.FilterSectionTooltip}"
+                                      IsChecked="{Binding FilterBySection, Mode=TwoWay}"/>
+                            <TextBlock Text="{loc:Loc PlatformDownload.Section}"
+                                       VerticalAlignment="Center" Margin="0,0,8,0"
+                                       Foreground="{DynamicResource TextSecondaryBrush}"/>
+                            <!-- issue #167 (1.0.1.126): в списке выбора раздела показываются
+                                 исходные названия разделов без пометки « (раздел)». -->
+                            <ComboBox MinWidth="150" Height="30"
+                                      HorizontalAlignment="Left" VerticalContentAlignment="Center"
+                                      ItemsSource="{Binding AvailableSections}"
+                                      SelectedItem="{Binding SelectedSection, Mode=TwoWay}"
+                                      IsEnabled="{Binding FilterBySection}"/>
+                        </StackPanel>
+                    </StackPanel>
+
+                    <!-- Файл дистрибутива (варианты для текущей ОС, issue #330).
+                         Issue #167 (1.0.1.124): галочка фильтра разрядности переехала
+                         к надписи «Разрядность» — здесь остаётся только заголовок поля. -->
+                    <StackPanel Orientation="Horizontal" Margin="0,10,0,4">
+                        <TextBlock Text="{loc:Loc PlatformDownload.File}" VerticalAlignment="Center"
+                                   Foreground="{DynamicResource TextSecondaryBrush}"/>
+                    </StackPanel>
                     <!-- issue #330 п.2/#334 п.2: список файлов сгруппирован по заголовкам
                          групп страницы релиза (PlatformFileGroupHeaderItem — строка-разделитель,
                          PlatformDistributionOption — выбираемый вариант). -->
@@ -252,18 +225,28 @@
                         </Grid.ColumnDefinitions>
                         <TextBlock Grid.Column="0" Text="{loc:Loc PlatformDownload.Account}"
                                    VerticalAlignment="Center" Margin="0,0,8,0" Foreground="{DynamicResource TextSecondaryBrush}"/>
-                        <TextBlock Grid.Column="1" VerticalAlignment="Center">
-                            <TextBlock.Style>
-                                <Style TargetType="TextBlock">
-                                    <Setter Property="Text" Value="{loc:Loc PlatformDownload.NoAccount}"/>
-                                    <Style.Triggers>
-                                        <DataTrigger Binding="{Binding HasAccount}" Value="True">
-                                            <Setter Property="Text" Value="{Binding AccountName}"/>
-                                        </DataTrigger>
-                                    </Style.Triggers>
-                                </Style>
-                            </TextBlock.Style>
-                        </TextBlock>
+                        <!-- issue #162: значение учётной записи ИТС — в рамке и с явной кистью
+                             первичного текста. Локальный Style ниже перекрывает неявный стиль
+                             TextBlock окна, поэтому Foreground задан на самом элементе — иначе
+                             в тёмной теме текст оставался чёрным на тёмном фоне. -->
+                        <Border Grid.Column="1" VerticalAlignment="Center"
+                                BorderBrush="{DynamicResource BorderBrushColor}" BorderThickness="1"
+                                CornerRadius="4" Padding="6,4"
+                                Background="{DynamicResource ContentBackgroundBrush}">
+                            <TextBlock VerticalAlignment="Center"
+                                       Foreground="{DynamicResource TextPrimaryBrush}">
+                                <TextBlock.Style>
+                                    <Style TargetType="TextBlock">
+                                        <Setter Property="Text" Value="{loc:Loc PlatformDownload.NoAccount}"/>
+                                        <Style.Triggers>
+                                            <DataTrigger Binding="{Binding HasAccount}" Value="True">
+                                                <Setter Property="Text" Value="{Binding AccountName}"/>
+                                            </DataTrigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </TextBlock.Style>
+                            </TextBlock>
+                        </Border>
                     </Grid>
 
                     <!-- Папка загрузки + кнопка «Выбрать…» -->
@@ -276,12 +259,19 @@
                         <TextBlock Grid.Column="0" Text="{loc:Loc PlatformDownload.Directory}"
                                    VerticalAlignment="Center" Margin="0,0,8,0" Foreground="{DynamicResource TextSecondaryBrush}"/>
                         <!-- issue #330: кнопка «Выбрать…» не обрезается по вертикали —
-                             выравнивание по центру, без жёсткой высоты у TextBox -->
+                             выравнивание по центру, без жёсткой высоты у TextBox.
+                             issue #162: явные кисти фона/текста/рамки — в тёмной теме
+                             поле было тёмным на тёмном и без рамки. -->
                         <TextBox Grid.Column="1" Text="{Binding TargetDirectory, UpdateSourceTrigger=PropertyChanged}"
-                                 MinHeight="30" VerticalContentAlignment="Center" IsReadOnly="False"/>
+                                 MinHeight="30" VerticalContentAlignment="Center" IsReadOnly="False"
+                                 Padding="6,0" BorderThickness="1"
+                                 Background="{DynamicResource ContentBackgroundBrush}"
+                                 Foreground="{DynamicResource TextPrimaryBrush}"
+                                 CaretBrush="{DynamicResource TextPrimaryBrush}"
+                                 BorderBrush="{DynamicResource BorderBrushColor}"/>
                         <Button Grid.Column="2" Margin="8,0,0,0" VerticalAlignment="Center"
                                 Content="{loc:Loc PlatformDownload.ChooseDirectory}"
-                                Command="{Binding ChooseDirectoryCommand}" Style="{StaticResource OutlineButtonStyle}"/>
+                                Command="{Binding ChooseDirectoryCommand}" Style="{StaticResource SecondaryButton}"/>
                     </Grid>
 
                     <!-- Действия после скачивания: только «Открыть папку» — дистрибутив
@@ -289,7 +279,7 @@
                          (issue #330, комментарий 7OH от 2026-10-08). -->
                     <StackPanel Orientation="Horizontal" Margin="0,12,0,0">
                         <Button Content="{loc:Loc PlatformDownload.OpenFolder}"
-                                Command="{Binding OpenFolderCommand}" Style="{StaticResource PrimaryButtonStyle}"
+                                Command="{Binding OpenFolderCommand}" Style="{StaticResource PrimaryButton}"
                                 MinWidth="130"/>
                     </StackPanel>
 
@@ -335,14 +325,14 @@
                                VerticalAlignment="Center" Foreground="{DynamicResource TextSecondaryBrush}"/>
                     <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
                         <Button Content="{loc:Loc PlatformDownload.Download}"
-                                Command="{Binding DownloadCommand}" Style="{StaticResource PrimaryButtonStyle}"
+                                Command="{Binding DownloadCommand}" Style="{StaticResource PrimaryButton}"
                                 MinWidth="130"/>
                     </StackPanel>
                 </Grid>
 
                 <TextBox x:Name="LogBox" Margin="0,10,0,0" IsReadOnly="True" Height="96"
                          Text="{Binding LogText, Mode=OneWay}" TextWrapping="Wrap" AcceptsReturn="True"
-                         VerticalScrollBarVisibility="Auto" FontFamily="Consolas" FontSize="12"
+                         VerticalScrollBarVisibility="Auto" FontFamily="{DynamicResource UiMonospaceFontFamily}" FontSize="12"
                          Background="{DynamicResource ContentBackgroundBrush}"
                          Foreground="{DynamicResource TextPrimaryBrush}"/>
 
@@ -355,14 +345,14 @@
                          login.1c.ru в браузере, справочник учётных данных ИТС. -->
                     <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
                         <Button Content="{loc:Loc Updates.OpenLoginPage}"
-                                Click="OnOpenLoginClick" Style="{StaticResource OutlineButtonStyle}"
+                                Click="OnOpenLoginClick" Style="{StaticResource SecondaryButton}"
                                 Padding="12,6"/>
                         <Button Content="{loc:Loc Updates.OpenItsAccounts}"
-                                Click="OnItsAccountsClick" Style="{StaticResource OutlineButtonStyle}"
+                                Click="OnItsAccountsClick" Style="{StaticResource SecondaryButton}"
                                 Margin="8,0,0,0" Padding="12,6"/>
                     </StackPanel>
                     <Button Grid.Column="1" Content="{loc:Loc PlatformDownload.RefreshCatalog}"
-                            Command="{Binding LoadCatalogCommand}" Style="{StaticResource OutlineButtonStyle}"/>
+                            Command="{Binding LoadCatalogCommand}" Style="{StaticResource SecondaryButton}"/>
                 </Grid>
             </StackPanel>
         </Border>

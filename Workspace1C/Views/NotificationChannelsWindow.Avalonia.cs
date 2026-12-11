@@ -45,11 +45,24 @@ public sealed class NotificationChannelsWindow : ModalWindowBase
     private readonly CheckBox _onUpdates = new CheckBox().Styled(ControlThemes.CacheCleanCheckBox);
     private readonly CheckBox _onlyProblems = new CheckBox().Styled(ControlThemes.CacheCleanCheckBox);
 
+    /// <summary>Порог «свободных лицензий меньше N» (п.5, 1.0.0.87); 0 — отключено.</summary>
+    private readonly TextBox _licenseThreshold = new TextBox { Width = 110 }.Styled(ControlThemes.ModernTextBox);
+
+    /// <summary>Период повторных оповещений о нехватке лицензий, часов.</summary>
+    private readonly TextBox _licenseRepeat = new TextBox { Width = 110 }.Styled(ControlThemes.ModernTextBox);
+
+    /// <summary>Порог «диск под копиями закончится через N дней» (п.7, 1.0.0.89); 0 — отключено.</summary>
+    private readonly TextBox _diskForecastThreshold = new TextBox { Width = 110 }.Styled(ControlThemes.ModernTextBox);
+
+    /// <summary>Период повторных оповещений о прогнозе диска, дней.</summary>
+    private readonly TextBox _diskForecastRepeat = new TextBox { Width = 110 }.Styled(ControlThemes.ModernTextBox);
+
     public NotificationChannelsWindow()
     {
         Title = T("Notifications.Title");
+        // Issue #119 (T3): целевой стартовый размер из таблицы 1.4 (паритет с WPF).
         Width = 620;
-        Height = 720;
+        Height = 660;
         MinWidth = 520;
         MinHeight = 480;
         FontSize = 13;
@@ -80,7 +93,7 @@ public sealed class NotificationChannelsWindow : ModalWindowBase
         var header = new TextBlock
         {
             Text = text,
-            FontSize = 14,
+            FontSize = ThemeManager.FontSizeSubtitle,
             FontWeight = Avalonia.Media.FontWeight.SemiBold,
             Margin = new Thickness(0, 12, 0, 2)
         };
@@ -162,6 +175,20 @@ public sealed class NotificationChannelsWindow : ModalWindowBase
         panel.Children.Add(_onUpdates);
         panel.Children.Add(_onlyProblems);
 
+        // ===== Лицензии (п.5 «Мониторинг лицензий», выпуск 1.0.0.87) =====
+        panel.Children.Add(Header(T("Notifications.LicensesHeader")));
+        panel.Children.Add(Hint(T("Notifications.LicensesHint")));
+        panel.Children.Add(Row(T("Notifications.LicenseThreshold"), _licenseThreshold));
+        panel.Children.Add(Row(T("Notifications.LicenseRepeatHours"), _licenseRepeat));
+        panel.Children.Add(Hint(T("Notifications.LicenseRepeatHint")));
+
+        // ===== Прогноз диска под копиями (п.7 «История размеров», 1.0.0.89) =====
+        panel.Children.Add(Header(T("Notifications.DiskForecastHeader")));
+        panel.Children.Add(Hint(T("Notifications.DiskForecastHint")));
+        panel.Children.Add(Row(T("Notifications.DiskForecastThreshold"), _diskForecastThreshold));
+        panel.Children.Add(Row(T("Notifications.DiskForecastRepeatDays"), _diskForecastRepeat));
+        panel.Children.Add(Hint(T("Notifications.DiskForecastRepeatHint")));
+
         var bottom = new StackPanel
         {
             Orientation = Orientation.Horizontal,
@@ -229,6 +256,10 @@ public sealed class NotificationChannelsWindow : ModalWindowBase
         _onScheduled.IsChecked = s.NotifyOnScheduledTasks;
         _onUpdates.IsChecked = s.NotifyOnUpdates;
         _onlyProblems.IsChecked = s.OnlyProblems;
+        _licenseThreshold.Text = s.LicenseFreeThreshold.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        _licenseRepeat.Text = s.LicenseAlertRepeatHours.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        _diskForecastThreshold.Text = s.DiskForecastThresholdDays.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        _diskForecastRepeat.Text = s.DiskForecastAlertRepeatDays.ToString(System.Globalization.CultureInfo.InvariantCulture);
     }
 
     private NotificationChannelSettings Collect()
@@ -251,8 +282,20 @@ public sealed class NotificationChannelsWindow : ModalWindowBase
             NotifyOnScheduledTasks = _onScheduled.IsChecked == true,
             NotifyOnUpdates = _onUpdates.IsChecked == true,
             OnlyProblems = _onlyProblems.IsChecked == true,
+            LicenseFreeThreshold = ParseNonNegative(_licenseThreshold.Text, 0),
+            LicenseAlertRepeatHours = int.TryParse(_licenseRepeat.Text?.Trim(), out var repeat) && repeat > 0
+                ? repeat
+                : 24,
+            DiskForecastThresholdDays = ParseNonNegative(_diskForecastThreshold.Text, 0),
+            DiskForecastAlertRepeatDays = int.TryParse(_diskForecastRepeat.Text?.Trim(), out var repeatDays) && repeatDays > 0
+                ? repeatDays
+                : 1,
         });
     }
+
+    private static int ParseNonNegative(string? text, int fallback) =>
+        int.TryParse(text, System.Globalization.NumberStyles.Integer,
+            System.Globalization.CultureInfo.InvariantCulture, out var v) && v >= 0 ? v : fallback;
 
     private static NotificationMessage TestMessage() => new()
     {

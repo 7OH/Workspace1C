@@ -166,7 +166,12 @@ public static class IbasesV8iImporter
                 // явно указана суффиксом версии «(32)/(64)».
                 if (imported.Architecture is "32" or "64")
                     existing.Architecture = imported.Architecture;
-                if (!string.IsNullOrWhiteSpace(imported.LaunchMode))
+                // Режим запуска переносим ТОЛЬКО если в файле задан явный режим
+                // (App/DefaultApp распознаны): «Auto»/пусто не должны затирать режим,
+                // заданный пользователем в приложении (issue #59). MapLaunchMode всегда
+                // возвращал «Автоматический», из-за чего стартовая синхронизация сбрасывала
+                // «Толстый клиент» обратно в «Авто».
+                if (entry.HasExplicitLaunchMode)
                     existing.LaunchMode = imported.LaunchMode;
                 if (!string.IsNullOrWhiteSpace(imported.LaunchParameters))
                     existing.LaunchParameters = imported.LaunchParameters;
@@ -1018,14 +1023,9 @@ public static class IbasesV8iImporter
     /// <summary>Пишет информационное сообщение импорта в файловый лог (issue #165).</summary>
     private static void LogInfo(string message)
     {
-        try
-        {
-            AppServices.GetRequiredService<IAppLogger>().Info(message);
-        }
-        catch
-        {
-            // Логирование не должно ломать импорт.
-        }
+        // issue #80 «Настройка логирования»: импорт ibases.v8i — направление CM_IBASES
+        // (INFO пишется при включённых категории и общем выключателе CM_ON).
+        Log.Info(LogCategory.Ibases, message);
     }
 
 }

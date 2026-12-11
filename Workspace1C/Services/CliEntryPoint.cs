@@ -1,6 +1,6 @@
 using System;
 using Workspace1C.Models;
-using Microsoft.Extensions.DependencyInjection;
+using Workspace1C.Services.Mcp;
 
 namespace Workspace1C.Services;
 
@@ -32,6 +32,8 @@ public static class CliEntryPoint
             // Порядок повторяет App.OnStartup (App.xaml.cs, строки 65–80), но без локализации
             // и окна входа: команды читают данные активного профиля напрямую.
             AppServices.Configure();
+            // Журнал аудита: действия этого процесса — из командной строки (или MCP).
+            Audit.AuditHub.DefaultSource = parsed.Kind == CliCommandKind.Mcp ? Audit.AuditSources.Mcp : Audit.AuditSources.Cli;
             try { PortablePaths.EnsurePortableData(); }
             catch { /* портативный режим — вспомогательная возможность */ }
 
@@ -59,7 +61,32 @@ public static class CliEntryPoint
                 }
             }
 
+            // MCP-сервер по stdio (п.6 «MCP-сервер и расширение CLI», выпуск 1.0.0.88):
+            // работает ДО инициализации UI (обе платформы) в том же headless-процессе.
+            // В stdout пишутся ТОЛЬКО JSON-RPC сообщения; диагностика — в stderr
+            // (внутри McpServer); сервисы инструментов берутся из AppServices.
+            if (parsed.Kind == CliCommandKind.Mcp)
+            {
+                // MCP-сервер — функция редакции ПРО (docs/pro/PRO-EDITION.md).
+                if (!Licensing.EditionService.Has(Licensing.ProFeature.Mcp))
+                {
+                    exitCode = CliLicenseCommands.ProRequired(CommandName(parsed.Kind), Licensing.ProFeature.Mcp, parsed.Options.Json);
+                    return true;
+                }
+                var confirmationService = AppServices.TryGetService<TelegramConfirmationService>();
+                var server = new McpServer(
+                    output: Console.Out,
+                    diagnostics: Console.Error,
+                    safetyGate: new McpSafetyGate(confirmationService));
+                exitCode = server.Run(Console.In);
+                return true;
+            }
+
             exitCode = CliCommands.Execute(parsed);
+            if (parsed.Kind is not (CliCommandKind.List or CliCommandKind.Help or CliCommandKind.Status
+                or CliCommandKind.LicenseInfo or CliCommandKind.Check))
+                Audit.AuditHub.Write(Audit.AuditActions.CliCommand, parsed.Target ?? string.Empty,
+                    exitCode == CliExitCodes.Success, CommandName(parsed.Kind) + "; exit=" + exitCode);
             return true;
         }
         catch (Exception ex)

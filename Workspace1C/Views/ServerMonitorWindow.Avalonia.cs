@@ -12,6 +12,8 @@ using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
 using Avalonia.Controls.Templates;
 using Avalonia.Data;
+using Avalonia.Input;
+using Avalonia.Interactivity;
 using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Styling;
@@ -57,24 +59,68 @@ namespace Workspace1C
         /// </summary>
         private readonly Action<ManagementServer?, Guid?>? _openClusterImport;
 
+        /// <summary>
+        /// Открытие «Миграции между кластерами 1С» (issue #41): делегат MainViewModel —
+        /// окно монитора к репозиторию напрямую не обращается.
+        /// </summary>
+        private readonly Action<ManagementServer?, Guid?>? _openClusterMigration;
+
         /// <summary>Заголовки вкладок с количеством строк (обновляются по PropertyChanged).</summary>
         private readonly List<(TabItem Tab, string Property)> _dynamicTabHeaders = new();
+
+        /// <summary>
+        /// Настройки окна «Серверы 1С» (issue #75): загружаются в конструкторе, при закрытии
+        /// в них сохраняются ширины колонок вкладок (переживают закрытие программы).
+        /// </summary>
+        private Models.AppSettings _windowSettings = new();
+
+        /// <summary>
+        /// Текущие фактические ширины колонок по вкладкам (issue #75): ключ — вкладка
+        /// (Sessions/Connections/Locks/Processes), значение — пиксельные ширины (0 —
+        /// гибкая/не сохранявшаяся колонка). Заполняется при перетаскивании границ
+        /// колонок и сохраняется в настройки при закрытии окна.
+        /// </summary>
+        private readonly Dictionary<string, double[]> _columnWidths = new();
 
         /// <summary>Фоновое обновление кэша статусов служб (5 с; issue #3, часть 2).</summary>
         private System.Threading.Timer? _servicesStatusTimer;
 
         private static readonly TimeSpan ServicesStatusRefreshInterval = TimeSpan.FromSeconds(5);
 
+        /// <summary>
+        /// Ширина «ручки»-зоны захвата границы колонки, px (issue #75, 1.0.1.4): 21 px + выступ
+        /// 3 px за правый край колонки (Margin 0,0,-3,0) = 24 px — та же зона перетаскивания,
+        /// что в WPF-версии (<c>HeaderResizeHotZone</c>=24). Прежняя ручка 7 px была слишком
+        /// узкой: пользователи целятся в границу и по краю заголовка, узкая зона пропускала
+        /// часть кликов в сортировку вместо перетаскивания (комментарий 7OH, issue #75).
+        /// </summary>
+        private const double ColumnGripWidth = 21.0;
+
+        /// <summary>
+        /// Диагностика CM_COLUMNS (issue #75): первая попытка перетаскивания границы
+        /// колонок уже залогирована (лог под гейтом CM_RAC + CM_ON — без спама).
+        /// </summary>
+        private bool _columnDragDiagLogged;
+
         /// <param name="openClusterImport">
         /// Открытие окна импорта с сервером, текущим на момент нажатия «Импорт»
         /// (issue #27); null — кнопка «Импорт» под списком баз не показывает импорт.
         /// </param>
-        public ServerMonitorWindow(Action<ManagementServer?, Guid?>? openClusterImport = null)
+        /// <param name="openClusterMigration">
+        /// Открытие окна миграции с сервером, текущим на момент нажатия «Миграция»
+        /// (issue #41); null — кнопка «Миграция» под списком баз не показывает миграцию.
+        /// </param>
+        public ServerMonitorWindow(
+            Action<ManagementServer?, Guid?>? openClusterImport = null,
+            Action<ManagementServer?, Guid?>? openClusterMigration = null)
         {
             _openClusterImport = openClusterImport;
+            _openClusterMigration = openClusterMigration;
             Title = LocalizationManager.T("ServerMonitor.Title");
-            Width = 1400;
-            Height = 760;
+            // Issue #119 (T3): целевой стартовый размер из таблицы 1.4 (паритет с WPF).
+            // MinWidth = 1120 не меняется — его держит страховка Issue55AdaptiveLayout.
+            Width = 1200;
+            Height = 680;
             MinWidth = 1120;
             MinHeight = 560;
             FontSize = 13;
@@ -85,20 +131,53 @@ namespace Workspace1C
             var rac = AppServices.GetRequiredService<IRacClient>();
             var dialogs = AppServices.GetRequiredService<IDialogService>();
             var serverListStore = AppServices.GetRequiredService<IServerListStore>();
+            // п.5 «Мониторинг лицензий» (1.0.0.87): установленные программные лицензии
+            // (ring/licensetool) и порог «свободно меньше N» из настроек уведомлений.
+            var ringLicenses = AppServices.GetRequiredService<IRingLicenseService>();
+            var licenseAlerts = AppServices.GetRequiredService<Workspace1C.Services.LicenseManager>();
+            var licenseSettings = AppServices.GetRequiredService<INotificationSettingsStore>().Load();
 
+            // issue #69: диалог повтора удаления базы открывается из VM (после неудачного
+            // rac «infobase drop») — колбэк реализует окно, чтобы VM оставалась тестируемой.
             _vm = new ServerMonitorViewModel(
                 rac,
                 dialogs,
                 action => Dispatcher.UIThread.Post(action),
-                serverListStore);
+                serverListStore,
+                (errorText, login, password) =>
+                {
+                    var retry = new RacInfobaseDropRetryWindow(errorText, login, password);
+                    return retry.ShowSync(this)
+                        ? new ViewModels.DropRetryResult(
+                            retry.Retry, retry.User, retry.Password,
+                            retry.TerminateSessions, retry.BlockScheduledJobs)
+                        : ViewModels.DropRetryResult.Cancel;
+                },
+                ringLicenses,
+                licenseAlerts,
+                licenseSettings.LicenseFreeThreshold,
+                licenseSettings.LicenseAlertRepeatHours,
+                dropProgress: () =>
+                {
+                    // issue #205: модальное блокирующее окно прогресса удаления базы —
+                    // интерфейс окна монитора блокируется (IsEnabled=false) на время
+                    // операции; окно закрывается и снимает блокировку по завершении.
+                    var progress = new InfobaseDropProgressWindow(this);
+                    progress.Show(this);
+                    IsEnabled = false;
+                    return progress;
+                });
 
             DataContext = _vm;
             _vm.PropertyChanged += OnVmPropertyChanged;
 
             // Состояние окна запоминается (issue #3, комментарий 7OH): максимизировано или нет.
+            // Ширины колонок вкладок (issue #75): загружаются при открытии, сохраняются
+            // при закрытии (переживают закрытие программы).
             try
             {
                 var settings = AppServices.GetRequiredService<IInfobaseRepository>().LoadSettings();
+                _windowSettings = settings;
                 if (settings.ServerMonitorMaximized)
                     WindowState = WindowState.Maximized;
             }
@@ -115,9 +194,10 @@ namespace Workspace1C
                 _vm.Dispose();
                 try
                 {
-                    var settings = AppServices.GetRequiredService<IInfobaseRepository>().LoadSettings();
-                    settings.ServerMonitorMaximized = WindowState == WindowState.Maximized;
-                    AppServices.GetRequiredService<IInfobaseRepository>().SaveSettings(settings);
+                    _windowSettings.ServerMonitorMaximized = WindowState == WindowState.Maximized;
+                    foreach (var (tabKey, widths) in _columnWidths)
+                        ServerMonitorColumnWidthsStore.Save(_windowSettings, tabKey, widths);
+                    AppServices.GetRequiredService<IInfobaseRepository>().SaveSettings(_windowSettings);
                 }
                 catch
                 {
@@ -135,7 +215,7 @@ namespace Workspace1C
                     var text = new TextBlock
                     {
                         Text = server.Description,
-                        FontSize = 14,
+                        FontSize = ThemeManager.FontSizeBody,
                         TextTrimming = TextTrimming.CharacterEllipsis,
                         VerticalAlignment = VerticalAlignment.Center
                     };
@@ -170,20 +250,24 @@ namespace Workspace1C
                 if (_serversList.SelectedItem is ManagementServer server)
                     _ = _vm.ConnectToServerAsync(server);
             };
+            // issue #205, пожелание 1: постоянная рамка списка «Сервера управления» —
+            // видна ВСЕГДА (до/во время/после диалога прогресса удаления), а не только
+            // когда окно-владелец заблокировано (IsEnabled=false).
+            ApplyPermanentBorder(_serversList);
 
             // Кнопки управления серверами — иконками без надписей (issue #3, комментарий
             // 7OH 20.10): Добавить, Изменить | Вверх, Вниз | Удалить (как у списка баз).
             var addServerButton = BuildIconButton(
-                "＋", LocalizationManager.T("ServerMonitor.Servers.Add"), OnAddServer);
+                "IconAdd", LocalizationManager.T("ServerMonitor.Servers.Add"), OnAddServer);
             var editServerButton = BuildIconButton(
-                "✎", LocalizationManager.T("ServerMonitor.Servers.Edit"), OnEditServer);
+                "IconEdit", LocalizationManager.T("ServerMonitor.Servers.Edit"), OnEditServer);
             var moveUpServerButton = BuildIconButton(
-                "↑", LocalizationManager.T("ServerMonitor.Servers.MoveUp"), _vm.MoveServerUp);
+                "IconArrowUp", LocalizationManager.T("ServerMonitor.Servers.MoveUp"), _vm.MoveServerUp);
             var moveDownServerButton = BuildIconButton(
-                "↓", LocalizationManager.T("ServerMonitor.Servers.MoveDown"), _vm.MoveServerDown);
+                "IconArrowDown", LocalizationManager.T("ServerMonitor.Servers.MoveDown"), _vm.MoveServerDown);
             // Кнопке «Удалить» — красная иконка (issue #3, комментарий 7OH).
             var deleteServerButton = BuildIconButton(
-                "🗑", LocalizationManager.T("ServerMonitor.Servers.Delete"), OnDeleteServer,
+                "IconDelete", LocalizationManager.T("ServerMonitor.Servers.Delete"), OnDeleteServer,
                 red: true);
 
             // Доступность «Вверх»/«Вниз» зависит от позиции выбранной строки (issue #3).
@@ -256,14 +340,14 @@ namespace Workspace1C
             var infobasesPanel = BuildInfobasesPanel();
 
             // ---- Первая строка панели (issue #3): «Подключиться», «Обновить», «Диагностика». ----
-            var connectButton = BuildActionButton(LocalizationManager.T("ServerMonitor.Connect"), "🔗",
+            var connectButton = BuildActionButton(LocalizationManager.T("ServerMonitor.Connect"), "IconLink",
                 () => _vm.ConnectCommand.Execute(null));
-            var refreshButton = BuildActionButton(LocalizationManager.T("ServerMonitor.Refresh"), "⟳", _vm.Refresh);
+            var refreshButton = BuildActionButton(LocalizationManager.T("ServerMonitor.Refresh"), "IconRefresh", _vm.Refresh);
 
             // «Диагностика сети…» (0.3.9.232, функция 12): DNS/ICMP/TCP-проверка
             // адреса:порт монитора и стандартных портов 1С. Работает до подключения rac.
             var diagnosticsButton = BuildActionButton(
-                LocalizationManager.T("ServerMonitor.NetworkDiagnostics"), "🛜", OpenNetworkDiagnostics);
+                LocalizationManager.T("ServerMonitor.NetworkDiagnostics"), "IconNetwork", OpenNetworkDiagnostics);
 
             var actionPanel = new StackPanel
             {
@@ -309,7 +393,9 @@ namespace Workspace1C
 
             var status = new TextBlock { FontSize = 12, Opacity = 0.65, VerticalAlignment = VerticalAlignment.Center };
             status.Bind(TextBlock.TextProperty, new Binding("StatusText"));
-            var error = new TextBlock { FontSize = 12, Foreground = new SolidColorBrush(Color.Parse("#DC2626")), TextWrapping = TextWrapping.Wrap };
+            // Ошибка — на семантической кисти темы (аудит UI, п. 2.9).
+            var error = new TextBlock { FontSize = 12, TextWrapping = TextWrapping.Wrap };
+            ThemeBrushes.Bind(error, TextBlock.ForegroundProperty, "ErrorBrush");
             error.Bind(TextBlock.TextProperty, new Binding("ErrorMessage"));
 
             var clusterPanel = new StackPanel
@@ -319,7 +405,7 @@ namespace Workspace1C
                 Margin = new Thickness(0, 0, 0, 10),
                 Children =
                 {
-                    new TextBlock { Text = LocalizationManager.T("ServerMonitor.Cluster"), VerticalAlignment = VerticalAlignment.Center },
+                    ClusterLabel(),
                     _clusterCombo,
                     // Автообновление + интервал (issue #324): рядом с выбором кластера.
                     autoRefreshCheck,
@@ -338,31 +424,57 @@ namespace Workspace1C
             // Тема вкладок (issue #3, комментарий 7OH 20.10): в тёмном режиме вкладки
             // были белыми и надписи не читались — применяем тему с фоном/текстом из темы.
             tabs.Styled(ControlThemes.ServerMonitorTabControl);
+            // issue #72: мультивыделение сеансов (Ctrl — инверсия, Shift — диапазон) —
+            // ListBox в режиме SelectionMode.Multiple, набор выбранных строк синхронизируется
+            // в ViewModel, кнопка «Завершить сеансы» действует на весь список.
+            var terminateButton = BuildActionButton(
+                LocalizationManager.T("ServerMonitor.TerminateSession"), "IconClose",
+                () => _vm.TerminateSessionCommand.Execute(null));
+            terminateButton.Bind(Button.IsEnabledProperty, new Binding("CanTerminateSessions"));
             var sessionsTab = CreateTab(_vm.SessionsTabText,
                 BuildTabWithAction(
-                    BuildSortableTable(_vm.FilteredSessions, SessionColumns, BuildSessionRow, "SelectedSession"),
-                    BuildActionButton(LocalizationManager.T("ServerMonitor.TerminateSession"), "✕",
-                        () => _vm.TerminateSessionCommand.Execute(null))));
+                    BuildSortableTable(_vm.FilteredSessions, SessionColumns, BuildSessionRow,
+                        multiSelect: true,
+                        selectionSource: () => _vm.SelectedSessions,
+                        selectionHandler: items => _vm.SelectedSessions = items.OfType<RacSessionRow>().ToList(),
+                        tabKey: ServerMonitorColumnWidthsStore.SessionsKey),
+                    terminateButton));
+
+            // issue #72: то же для соединений («Разорвать соединения» — по всем выбранным).
+            var disconnectButton = BuildActionButton(
+                LocalizationManager.T("ServerMonitor.DisconnectConnection"), "IconClose",
+                () => _vm.DisconnectConnectionCommand.Execute(null));
+            disconnectButton.Bind(Button.IsEnabledProperty, new Binding("CanDisconnectConnections"));
             var connectionsTab = CreateTab(_vm.ConnectionsTabText,
                 BuildTabWithAction(
-                    BuildSortableTable(_vm.FilteredConnections, ConnectionColumns, BuildConnectionRow, "SelectedConnection"),
-                    BuildActionButton(LocalizationManager.T("ServerMonitor.DisconnectConnection"), "⛓",
-                        () => _vm.DisconnectConnectionCommand.Execute(null))));
+                    BuildSortableTable(_vm.FilteredConnections, ConnectionColumns, BuildConnectionRow,
+                        multiSelect: true,
+                        selectionSource: () => _vm.SelectedConnections,
+                        selectionHandler: items => _vm.SelectedConnections = items.OfType<RacConnectionRow>().ToList(),
+                        tabKey: ServerMonitorColumnWidthsStore.ConnectionsKey),
+                    disconnectButton));
             var locksTab = CreateTab(_vm.LocksTabText,
-                BuildSortableTable(_vm.FilteredLocks, LockColumns, BuildLockRow));
+                BuildSortableTable(_vm.FilteredLocks, LockColumns, BuildLockRow,
+                    tabKey: ServerMonitorColumnWidthsStore.LocksKey));
             var processesTab = CreateTab(_vm.ProcessesTabText,
-                BuildContent(() => BuildSortableTable(_vm.Processes, ProcessColumns, BuildProcessRow)));
+                BuildContent(() => BuildSortableTable(_vm.Processes, ProcessColumns, BuildProcessRow,
+                    tabKey: ServerMonitorColumnWidthsStore.ProcessesKey)));
+            // issue #83 (комментарий 7OH): вкладка «Лицензии» идёт ПЕРЕД «Информация о
+            // кластере» — данные по лицензиям интереснее свойств кластера (п.5, 1.0.0.87).
+            var licensesTab = CreateTab(_vm.LicensesTabText, BuildLicensesPane());
             var infoTab = CreateTab(LocalizationManager.T("ServerMonitor.Tabs.Info"), BuildInfoPane());
             tabs.Items.Add(sessionsTab);
             tabs.Items.Add(connectionsTab);
             tabs.Items.Add(locksTab);
             tabs.Items.Add(processesTab);
+            tabs.Items.Add(licensesTab);
             tabs.Items.Add(infoTab);
             // Заголовки с количеством строк обновляются при изменении коллекций.
             RegisterTabHeader(sessionsTab, nameof(ServerMonitorViewModel.SessionsTabText));
             RegisterTabHeader(connectionsTab, nameof(ServerMonitorViewModel.ConnectionsTabText));
             RegisterTabHeader(locksTab, nameof(ServerMonitorViewModel.LocksTabText));
             RegisterTabHeader(processesTab, nameof(ServerMonitorViewModel.ProcessesTabText));
+            RegisterTabHeader(licensesTab, nameof(ServerMonitorViewModel.LicensesTabText));
 
             // Индикатор фильтра по базе (issue #3, 7OH от 2026-10-17): надпись и кнопка
             // «Сбросить» видны ВСЕГДА; при снятом фильтре — «Без фильтра». Фильтрация
@@ -375,7 +487,7 @@ namespace Workspace1C
                 [!TextBlock.TextProperty] = new Binding("InfobaseFilterText")
             };
             var clearFilterButton = BuildActionButton(
-                LocalizationManager.T("ServerMonitor.Infobase.FilterReset"), "✕", _vm.ClearInfobaseFilter);
+                LocalizationManager.T("ServerMonitor.Infobase.FilterReset"), "IconClose", _vm.ClearInfobaseFilter);
             var filterPanel = new StackPanel
             {
                 Orientation = Orientation.Horizontal,
@@ -429,9 +541,284 @@ namespace Workspace1C
         {
             Header = header,
             Padding = new Thickness(14, 6),
-            FontSize = 12.5,
+            FontSize = ThemeManager.FontSizeBody,
             Content = content
         }.Styled(ControlThemes.ServerMonitorTabItem);
+
+        /// <summary>
+        /// Вкладка «Лицензии» (п.5 «Мониторинг лицензий», выпуск 1.0.0.87): сводка,
+        /// занятые сеансами лицензии («session list --licenses») и установленные
+        /// программные лицензии («ring license list» / licensetool). Простые таблицы
+        /// без сортировки — ListBox со строкой-Grid по фиксированным колонкам.
+        /// </summary>
+        private Control BuildLicensesPane()
+        {
+            var summary = new TextBlock { FontSize = 13, FontWeight = FontWeight.SemiBold, Margin = new Thickness(0, 2, 0, 4) };
+            summary.Bind(TextBlock.TextProperty, new Binding("LicenseSummaryText"));
+            var status = new TextBlock
+            {
+                FontSize = 12,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 0, 0, 4),
+                Foreground = Themes.ThemeBrushes.Get("WarningBrush", "#D97706")
+            };
+            status.Bind(TextBlock.TextProperty, new Binding("LicenseStatusText"));
+            // issue #83: предупреждение о недоступности утилиты лицензий показывается,
+            // когда текст непустой (при пустом — не занимает место).
+            status.Bind(TextBlock.IsVisibleProperty, new Binding("LicenseStatusText")
+            {
+                Converter = Avalonia.Data.Converters.StringConverters.IsNotNullOrEmpty
+            });
+
+            var headerPanel = new StackPanel { Spacing = 2, Margin = new Thickness(0, 0, 0, 8), Children = { summary, status } };
+
+            var inUseTitle = new TextBlock
+            {
+                Text = LocalizationManager.T("ServerMonitor.Licenses.InUseHeader"),
+                FontWeight = FontWeight.SemiBold,
+                Margin = new Thickness(0, 2, 0, 4)
+            };
+            // Issue #83 (v1.0.1.29, вопрос 7OH «что за колонки „Пользователь"/„Состояние"
+            // и откуда данные»): источник данных колонок указан в подсказке заголовка —
+            // rac/ring; отсутствующее у источника поле — пустая ячейка.
+            ToolTip.SetTip(inUseTitle,
+                LocalizationManager.T("ServerMonitor.Licenses.ColumnsSourceHint"));
+            // Ширины колонок: отрицательные — «звёздные» (1 / -w), положительные — пиксели.
+            var inUseWidths = new[] { -1.3, -1.3, -1.0, -1.8, 80d, 90d, 90d };
+            var inUseTable = BuildLicenseList(
+                _vm.LicensedSessions,
+                new[] { "User", "InfobaseName", "Host", "LicenseDescription", "LicensesUsedText", "MaxLicensesText", "AppId" },
+                inUseWidths,
+                fixedHeight: 240);
+
+            var installedTitle = new TextBlock
+            {
+                Text = LocalizationManager.T("ServerMonitor.Licenses.InstalledHeader"),
+                FontWeight = FontWeight.SemiBold,
+                Margin = new Thickness(0, 6, 0, 4)
+            };
+            // Issue #83 (v1.0.1.27): состав колонок — Serial / Module / Type / Version /
+            // Owner / Expiry / Users; «Пользователь» и «Состояние» убраны (у файловых
+            // лицензий всегда пустовали; данные — в тултипе и окне деталей). Колонки
+            // «Серийный номер» (окно деталей) и «Модуль» (открыть папку с файлом)
+            // кликабельны — курсор-хенд и акцентный цвет задаются в BuildLicenseList.
+            // Issue #83 (v1.0.1.31, 7OH): «Серийный номер» (−1.5) и «Модуль» (−1.0) были
+            // чрезмерно широкими и сжимали остальные колонки — сужены до −1.25/−0.65,
+            // освободившееся место отдано «Владельцу» (−1.1 → −1.4).
+            var installedWidths = new[] { -1.25, -0.65, 110d, 90d, -1.4, 100d, 80d };
+            var installedTable = BuildLicenseList(
+                _vm.InstalledLicenses,
+                new[] { "SerialNumber", "Module", "Type", "Version", "Owner", "ExpiryDate", "LicenseCount" },
+                installedWidths,
+                fixedHeight: 200,
+                rowTooltipPath: "RawDetails");
+
+            var panel = new DockPanel { Margin = new Thickness(0, 8, 0, 0) };
+            DockPanel.SetDock(headerPanel, Dock.Top);
+            panel.Children.Add(headerPanel);
+            DockPanel.SetDock(inUseTitle, Dock.Top);
+            panel.Children.Add(inUseTitle);
+            DockPanel.SetDock(inUseTable, Dock.Top);
+            panel.Children.Add(inUseTable);
+            // Issue #83 (v1.0.1.25): заголовок «Установленные программные лицензии»
+            // стоит НАД своей таблицей (раньше Dock.Bottom уводил его под неё).
+            DockPanel.SetDock(installedTitle, Dock.Top);
+            panel.Children.Add(installedTitle);
+            panel.Children.Add(installedTable);
+            return panel;
+        }
+
+        /// <summary>Таблица лицензий: строка-заголовок + ListBox со строками-Grid.</summary>
+        private Control BuildLicenseList<T>(
+            ObservableCollection<T> items, IReadOnlyList<string> propertyPaths,
+            IReadOnlyList<double> widths, double fixedHeight = 0, string? rowTooltipPath = null)
+        {
+            var headerCells = propertyPaths.Select(p =>
+            {
+                // Значения T/ProgamLicense отображаются напрямую; лицензионные строки
+                // сеансов локализованы в модели строки. Заголовки — по ключам локализации.
+                return p switch
+                {
+                    "User" => LocalizationManager.T("ServerMonitor.Licenses.Columns.User"),
+                    "InfobaseName" => LocalizationManager.T("ServerMonitor.Licenses.Columns.Infobase"),
+                    "Host" => LocalizationManager.T("ServerMonitor.Licenses.Columns.Host"),
+                    "LicType" or "LicenseDescription" => LocalizationManager.T("ServerMonitor.Licenses.Columns.Type"),
+                    "LicensesUsedText" => LocalizationManager.T("ServerMonitor.Licenses.Columns.Used"),
+                    "MaxLicensesText" => LocalizationManager.T("ServerMonitor.Licenses.Columns.Max"),
+                    "AppId" => LocalizationManager.T("ServerMonitor.Licenses.Columns.App"),
+                    "SerialNumber" => LocalizationManager.T("ServerMonitor.Licenses.Columns.Serial"),
+                    "Type" => LocalizationManager.T("ServerMonitor.Licenses.Columns.Type"),
+                    "Version" => LocalizationManager.T("ServerMonitor.Licenses.Columns.Version"),
+                    "Owner" => LocalizationManager.T("ServerMonitor.Licenses.Columns.Owner"),
+                    "Module" => LocalizationManager.T("ServerMonitor.Licenses.Columns.Module"),
+                    "State" => LocalizationManager.T("ServerMonitor.Licenses.Columns.State"),
+                    "ExpiryDate" => LocalizationManager.T("ServerMonitor.Licenses.Columns.Expiry"),
+                    // Issue #83 (v1.0.1.27): новая колонка «Пользователей» (из *.lic).
+                    "LicenseCount" => LocalizationManager.T("ServerMonitor.Licenses.Columns.Users"),
+                    _ => p
+                };
+            }).ToList();
+
+            // Issue #83 (v1.0.1.27): кликабельные колонки «Серийный номер» (окно деталей)
+            // и «Модуль» (открыть папку с файлом лицензии) — только для таблицы
+            // установленных лицензий (у сеансов таких колонок нет).
+            // У IReadOnlyList<string> нет IndexOf — ищем индекс вручную.
+            static int IndexOfPath(IReadOnlyList<string> list, string value)
+            {
+                for (var i = 0; i < list.Count; i++)
+                {
+                    if (list[i] == value) return i;
+                }
+                return -1;
+            }
+            var serialIndex = IndexOfPath(propertyPaths, "SerialNumber");
+            var moduleIndex = IndexOfPath(propertyPaths, "Module");
+            IReadOnlyList<int> clickableColumns = serialIndex >= 0 || moduleIndex >= 0
+                ? new[] { serialIndex, moduleIndex }.Where(i => i >= 0).ToList()
+                : Array.Empty<int>();
+
+            var list = new ListBox
+            {
+                ItemsSource = items,
+                Margin = new Thickness(0, 0, 0, 4),
+                FontSize = ThemeManager.FontSizeBody
+            };
+            // Разная высота двух таблиц задаётся вызывающим кодом (по умолчанию — авто).
+            if (fixedHeight > 0)
+                list.Height = fixedHeight;
+            list.ItemTemplate = new FuncDataTemplate<object>((item, _) =>
+            {
+                var row = LicenseRow(
+                    propertyPaths.Select(p => FormatCell(item, p)).ToList(),
+                    widths,
+                    header: false,
+                    clickableColumns,
+                    i => OnLicenseCellClick(item, i, serialIndex, moduleIndex));
+                // Issue #83 (v1.0.1.26): тултип строки — выжимка файла *.lic (RawDetails).
+                if (rowTooltipPath is not null)
+                {
+                    var tooltip = item?.GetType().GetProperty(rowTooltipPath)?.GetValue(item) as string;
+                    if (!string.IsNullOrEmpty(tooltip))
+                        ToolTip.SetTip(row, tooltip);
+                }
+                return row;
+            });
+
+            var headerRow = LicenseRow(headerCells, widths, header: true);
+            var root = new StackPanel { Children = { headerRow, list } };
+            // issue #205, пожелание 1: постоянная рамка таблицы лицензий (паритет с WPF).
+            return ApplyPermanentTableBorder(root);
+        }
+
+        /// <summary>Значение ячейки таблицы лицензий (по пути свойства или текст года).</summary>
+        private static string FormatCell(object item, string propertyPath)
+        {
+            if (item is RacLicensedSessionRow row)
+            {
+                return propertyPath switch
+                {
+                    "User" => row.User,
+                    "InfobaseName" => row.InfobaseName,
+                    "Host" => row.Host,
+                    "LicType" => row.LicType,
+                    "LicenseDescription" => row.LicenseDescription,
+                    "LicensesUsedText" => row.LicensesUsedText,
+                    "MaxLicensesText" => row.MaxLicensesText,
+                    "AppId" => row.AppId,
+                    _ => string.Empty
+                };
+            }
+            if (item is ProgramLicense license)
+            {
+                return propertyPath switch
+                {
+                    "SerialNumber" => license.SerialNumber,
+                    "Type" => license.Type,
+                    "Version" => license.Version,
+                    "Owner" => license.Owner,
+                    "Module" => license.Module,
+                    "User" => license.User,
+                    "State" => license.State,
+                    // Issue #83 (v1.0.1.27): отсутствующие в *.lic поля — пустые ячейки.
+                    // Issue #83 (v1.0.1.29): формат «dd.MM.yyyy HH:mm:ss» без AM/PM
+                    // (когда в файле есть время), иначе «dd.MM.yyyy».
+                    "ExpiryDate" => license.ExpiryDateText,
+                    "LicenseCount" => license.LicenseCount > 0 ? license.LicenseCount.ToString() : string.Empty,
+                    _ => string.Empty
+                };
+            }
+            return Convert.ToString(item) ?? string.Empty;
+        }
+
+        /// <summary>
+        /// Обработка клика по ячейке таблицы установленных лицензий (issue #83,
+        /// v1.0.1.27): «Серийный номер» — окно деталей, «Модуль» — открыть папку
+        /// с файлом лицензии (тихое сообщение в статус, если файл не найден).
+        /// </summary>
+        private void OnLicenseCellClick(object? item, int columnIndex, int serialIndex, int moduleIndex)
+        {
+            if (item is not ProgramLicense license)
+                return;
+            if (columnIndex == serialIndex)
+            {
+                ShowLicenseDetails(license);
+            }
+            else if (columnIndex == moduleIndex)
+            {
+                if (!LicenseFolderOpener.TryOpenFolderWithFile(license.FilePath))
+                    _vm.ShowTransientLicenseStatus(string.Format(
+                        LocalizationManager.T("ServerMonitor.Licenses.FileNotFound"), license.FilePath));
+            }
+        }
+
+        /// <summary>Окно с читабельной информацией из файла лицензии (issue #83, v1.0.1.27).</summary>
+        private void ShowLicenseDetails(ProgramLicense license)
+        {
+            var details = new LicenseDetailsWindow(license);
+            details.ShowDialogSync(this);
+        }
+
+        /// <summary>Строка таблицы лицензий: Grid с ячейками по ширинам колонок.</summary>
+        private static Control LicenseRow(IReadOnlyList<string> cells, IReadOnlyList<double> widths, bool header,
+            IReadOnlyList<int>? clickableColumns = null, Action<int>? cellClick = null)
+        {
+            var grid = new Grid { Margin = new Thickness(0, 1, 0, 1) };
+            foreach (var width in widths)
+            {
+                grid.ColumnDefinitions.Add(width < 0
+                    ? new ColumnDefinition(new GridLength(1, GridUnitType.Star))
+                    : new ColumnDefinition(new GridLength(width, GridUnitType.Pixel)));
+            }
+            for (var i = 0; i < cells.Count && i < widths.Count; i++)
+            {
+                var cell = new TextBlock
+                {
+                    Text = cells[i],
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Margin = new Thickness(4, 0),
+                    TextTrimming = TextTrimming.CharacterEllipsis,
+                    FontWeight = header ? FontWeight.SemiBold : FontWeight.Normal,
+                    FontSize = header ? 12 : 12.5
+                };
+                // Issue #83 (v1.0.1.27): кликабельная ячейка — курсор-хенд, акцентный
+                // цвет и подчёркивание, как у ссылок.
+                if (!header && clickableColumns is not null && cellClick is not null && clickableColumns.Contains(i))
+                {
+                    ThemeBrushes.Bind(cell, TextBlock.ForegroundProperty, "AccentBrush");
+                    cell.TextDecorations = TextDecorations.Underline;
+                    cell.Cursor = new Cursor(StandardCursorType.Hand);
+                    var index = i;
+                    cell.Tapped += (_, _) => cellClick(index);
+                }
+                else
+                {
+                    ThemeBrushes.Bind(cell, TextBlock.ForegroundProperty, "TextPrimaryColorBrush");
+                }
+                Grid.SetColumn(cell, i);
+                grid.Children.Add(cell);
+            }
+            return grid;
+        }
 
         /// <summary>Регистрирует заголовок вкладки для обновления при смене количества строк.</summary>
         private void RegisterTabHeader(TabItem tab, string property)
@@ -449,6 +836,7 @@ namespace Workspace1C
                     nameof(ServerMonitorViewModel.SessionsTabText) => _vm.SessionsTabText,
                     nameof(ServerMonitorViewModel.ConnectionsTabText) => _vm.ConnectionsTabText,
                     nameof(ServerMonitorViewModel.LocksTabText) => _vm.LocksTabText,
+                    nameof(ServerMonitorViewModel.LicensesTabText) => _vm.LicensesTabText,
                     _ => _vm.ProcessesTabText
                 };
             }
@@ -480,8 +868,38 @@ namespace Workspace1C
             grid.Children.Add(control);
         }
 
-        /// <summary>Колонка таблицы: заголовок, свойство отображения, свойство сортировки (может быть null), ширина.</summary>
-        private sealed record TableColumn(string Header, string DisplayPath, string? SortPath, GridLength Width);
+        /// <summary>
+        /// Постоянная рамка списка (issue #205, пожелание 1): граница цвета темы
+        /// (<c>BorderBrushColor</c>) толщиной 1 видна ВСЕГДА — до/во время/после диалога
+        /// прогресса удаления, а не только когда окно-владелец заблокировано
+        /// (IsEnabled=false). Раньше рамку давало только disabled-оформление Fluent,
+        /// поэтому в обычном состоянии списки «Сервера»/«Базы» выглядели «безрамными».
+        /// Паритет с WPF (ListBox.BorderBrush=BorderBrushColor, BorderThickness=1).
+        /// </summary>
+        private static T ApplyPermanentBorder<T>(T control) where T : TemplatedControl
+        {
+            control.BorderThickness = new Thickness(1);
+            ThemeBrushes.Bind(control, TemplatedControl.BorderBrushProperty, "BorderBrushColor");
+            return control;
+        }
+
+        /// <summary>
+        /// Постоянная рамка вокруг таблицы вкладки/лицензий (issue #205, пожелание 1):
+        /// обрамляет заголовок и строки — паритет с WPF DataGrid (BorderThickness=1).
+        /// </summary>
+        private static Control ApplyPermanentTableBorder(Control content)
+        {
+            var border = new Border { Child = content, BorderThickness = new Thickness(1) };
+            ThemeBrushes.Bind(border, Border.BorderBrushProperty, "BorderBrushColor");
+            return border;
+        }
+
+        /// <summary>
+        /// Колонка таблицы: заголовок, свойство отображения, свойство сортировки (может быть null),
+        /// ширина и минимальная ширина (issue #75): нижний предел, достаточный для заголовка
+        /// и стрелки сортировки (расчёт — <see cref="ServerMonitorColumnWidthsStore.HeaderMinWidth"/>).
+        /// </summary>
+        private sealed record TableColumn(string Header, string DisplayPath, string? SortPath, GridLength Width, double MinWidth = 0);
 
         /// <summary>
         /// Таблица с заголовками колонок и сортировкой по клику (issue #3): шапка из
@@ -493,21 +911,45 @@ namespace Workspace1C
             ObservableCollection<T> source,
             IReadOnlyList<TableColumn> columns,
             Func<object, Control> rowFactory,
-            string? selectedBinding = null)
+            string? selectedBinding = null,
+            bool multiSelect = false,
+            Func<IEnumerable<object>>? selectionSource = null,
+            Action<IReadOnlyList<object>>? selectionHandler = null,
+            string? tabKey = null)
         {
             // Текущие ширины колонок (issue #3, 7OH 17.10): общие для шапки и всех строк,
             // меняются перетаскиванием границы заголовка. Строки создаются шаблоном и
             // получают ширины отсюда — свои ColumnDefinitions построителей перекрываются.
-            var widths = columns.Select(c => c.Width).ToArray();
+            // issue #75: при наличии сохранённых ширин вкладки они применяются (пиксельные),
+            // иначе — дефолтные ширины из спецификации колонки (звёздные делят свободное место).
+            var widths = ResolveTableWidths(tabKey, columns);
             var liveRows = new List<WeakReference<Grid>>();
             Grid? headerGridRef = null;
+            // Горизонтальная прокрутка таблицы (issue #75): заголовок и строки лежат в общем
+            // горизонтальном ScrollViewer, поэтому колонки прокручиваются за границу области
+            // вместе с заголовком. Минимальная ширина контента — не меньше суммы ширин колонок
+            // (чтобы колонки не «схлопывались») и не меньше вьюпорта (при широком окне колонки
+            // по-прежнему занимают всю ширину области).
+            double contentMinWidth = 0;
+            DockPanel? tableLayout = null;
+            ScrollViewer? tableScroll = null;
+
+            void UpdateTableMinWidth()
+            {
+                if (tableLayout is null || tableScroll is null)
+                    return;
+                tableLayout.MinWidth = Math.Max(contentMinWidth, tableScroll.Viewport.Width);
+            }
 
             void ApplyWidths()
             {
                 if (headerGridRef is not null)
                 {
                     for (var i = 0; i < widths.Length && i < headerGridRef.ColumnDefinitions.Count; i++)
+                    {
                         headerGridRef.ColumnDefinitions[i].Width = widths[i];
+                        headerGridRef.ColumnDefinitions[i].MinWidth = columns[i].MinWidth;
+                    }
                 }
                 liveRows.RemoveAll(r => !r.TryGetTarget(out _));
                 foreach (var weak in liveRows)
@@ -515,8 +957,16 @@ namespace Workspace1C
                     if (!weak.TryGetTarget(out var rowGrid))
                         continue;
                     for (var i = 0; i < widths.Length && i < rowGrid.ColumnDefinitions.Count; i++)
+                    {
                         rowGrid.ColumnDefinitions[i].Width = widths[i];
+                        rowGrid.ColumnDefinitions[i].MinWidth = columns[i].MinWidth;
+                    }
                 }
+                // Минимальная ширина контента таблицы (issue #75): сумма дефолтных/сохранённых
+                // ширин (для звёздных — их MinWidth), чтобы при узком окне содержимое не
+                // «схлопывалось», а прокручивалось вместе с заголовком.
+                contentMinWidth = ComputeContentMinWidth(columns, widths);
+                UpdateTableMinWidth();
             }
 
             var list = new ListBox
@@ -527,7 +977,11 @@ namespace Workspace1C
                     if (control is Grid rowGrid && rowGrid.ColumnDefinitions.Count == widths.Length)
                     {
                         for (var i = 0; i < widths.Length; i++)
+                        {
                             rowGrid.ColumnDefinitions[i].Width = widths[i];
+                            // issue #75: строки не «схлопываются» ниже минимума, как шапка.
+                            rowGrid.ColumnDefinitions[i].MinWidth = columns[i].MinWidth;
+                        }
                         // Вертикальные линии между колонками (issue #3, 7OH 17.10).
                         AddColumnLines(rowGrid, widths.Length);
                         // «_» здесь — параметр шаблона (INameScope), поэтому не discard.
@@ -538,6 +992,10 @@ namespace Workspace1C
                     return control;
                 })
             };
+            // issue #72: мультивыделение (Ctrl — инверсия, Shift — диапазон) — так же,
+            // как WPF DataGrid SelectionMode=Extended на вкладках «Сеансы»/«Соединения».
+            if (multiSelect)
+                list.SelectionMode = SelectionMode.Multiple;
             // Строка занимает всю высоту контейнера (линии колонок — от края до края),
             // тексты ячеек центрируются сами (issue #324: единая высота строки 36).
             // Нулевой отступ контейнера — чтобы колонки строк совпадали с шапкой.
@@ -557,7 +1015,6 @@ namespace Workspace1C
             // Пересобирает ItemsSource с учётом текущей сортировки (или возвращает источник).
             void Rebuild()
             {
-                var previous = list.SelectedItem;
                 IReadOnlyList<object> items;
                 if (sortPath is null)
                 {
@@ -574,18 +1031,36 @@ namespace Workspace1C
                 }
 
                 list.ItemsSource = items;
-                // Восстанавливаем выбор, если объект остался в списке (после автообновления
-                // выбор по идентификатору восстанавливает сама ViewModel).
-                if (previous is not null && items.Contains(previous))
+                if (multiSelect)
+                {
+                    // issue #72: множественный выбор восстанавливается из ViewModel (набор
+                    // строк после автообновления) и текущих SelectedItems, оставшихся в списке.
+                    var keep = ((selectionSource?.Invoke() ?? list.SelectedItems.Cast<object>())
+                            .Concat(list.SelectedItems.Cast<object>()))
+                        .Distinct()
+                        .Where(items.Contains)
+                        .ToList();
+                    list.SelectedItems.Clear();
+                    foreach (var item in keep)
+                        list.SelectedItems.Add(item);
+                }
+                else if (list.SelectedItem is { } previous && items.Contains(previous))
+                {
+                    // Восстанавливаем одиночный выбор, если объект остался в списке
+                    // (после автообновления выбор по идентификатору делает сама ViewModel).
                     list.SelectedItem = previous;
+                }
             }
 
             // Заголовки-кнопки: клик сортирует по колонке (повторный клик меняет направление).
             var headerGrid = new Grid { Margin = new Thickness(0, 0, 0, 4) };
             headerGridRef = headerGrid;
-            foreach (var width in widths)
-                headerGrid.ColumnDefinitions.Add(new ColumnDefinition(width));
-            var arrows = new Dictionary<TableColumn, TextBlock>();
+            for (var i = 0; i < columns.Count; i++)
+            {
+                // issue #75: MinWidth колонки — заголовок и стрелка сортировки не обрезаются.
+                headerGrid.ColumnDefinitions.Add(new ColumnDefinition(widths[i]) { MinWidth = columns[i].MinWidth });
+            }
+            var arrows = new Dictionary<TableColumn, Avalonia.Controls.Shapes.Path>();
 
             for (var i = 0; i < columns.Count; i++)
             {
@@ -593,15 +1068,16 @@ namespace Workspace1C
                 // Стрелка сортировки (issue #3): акцентный цвет, не переносится и не
                 // «съедается» длинным заголовком — заголовок усекается (TextTrimming),
                 // а стрелка всегда видна справа в отдельной авто-колонке.
-                var arrow = new TextBlock
+                // P1b: стрелка сортировки — векторная иконка, не текстовые «▲/▼».
+                var arrow = new Avalonia.Controls.Shapes.Path
                 {
-                    Text = string.Empty,
-                    FontSize = 10,
+                    Width = UiMetrics.IconInline,
+                    Height = UiMetrics.IconInline,
+                    Stretch = Stretch.Uniform,
                     Margin = new Thickness(4, 0, 0, 0),
-                    VerticalAlignment = VerticalAlignment.Center,
-                    TextWrapping = TextWrapping.NoWrap
+                    VerticalAlignment = VerticalAlignment.Center
                 };
-                ThemeBrushes.Bind(arrow, TextBlock.ForegroundProperty, "AccentBrush");
+                ThemeBrushes.Bind(arrow, Avalonia.Controls.Shapes.Shape.FillProperty, "AccentBrush");
                 arrows[col] = arrow;
                 var headerText = new TextBlock
                 {
@@ -642,18 +1118,23 @@ namespace Workspace1C
                         sortDescending = false;
                     }
                     foreach (var pair in arrows)
-                        pair.Value.Text = pair.Key == col
-                            ? (sortDescending ? "▼" : "▲")
-                            : string.Empty;
+                        pair.Value.Data = pair.Key == col
+                            ? IconHelper.Geometry(sortDescending ? "IconArrowDown" : "IconArrowUp")
+                            : null;
                     Rebuild();
                 };
                 Grid.SetColumn(button, i);
                 headerGrid.Children.Add(button);
 
                 // Граница колонки в заголовке (issue #3, 7OH 17.10): видимая вертикальная
-                // линия + «ручка» шириной 7 px — перетаскиванием меняется ширина колонки
-                // в шапке и во всех строках.
+                // линия + «ручка»-зона захвата — перетаскиванием меняется ширина колонки
+                // в шапке и во всех строках. Ширина зоны — ColumnGripWidth (21 px) + выступ
+                // 3 px = 24 px, та же зона, что в WPF (HeaderResizeHotZone=24, issue #75, 1.0.1.4).
                 var index = i;
+                // Граница, рассчитанная по координате клика (issue #75): используется
+                // в PointerMoved (применение ширин) вместо «колонки грипа» — паритет
+                // с WPF, где граница определяется чистой функцией по координате.
+                var dragIndex = index;
                 var line = new Border
                 {
                     Width = 1,
@@ -663,7 +1144,7 @@ namespace Workspace1C
                 ThemeBrushes.Bind(line, Border.BackgroundProperty, "BorderColorBrush");
                 var grip = new Border
                 {
-                    Width = 7,
+                    Width = ColumnGripWidth,
                     Background = Brushes.Transparent,
                     HorizontalAlignment = HorizontalAlignment.Right,
                     Margin = new Thickness(0, 0, -3, 0),
@@ -673,55 +1154,183 @@ namespace Workspace1C
                 ToolTip.SetTip(grip, LocalizationManager.T("ServerMonitor.ColumnResizeHint"));
                 var dragging = false;
                 var startX = 0d;
-                var startWidth = 0d;
+                var startWidths = Array.Empty<double>();
+                var ctrlMode = false;
                 grip.PointerPressed += (_, e) =>
                 {
                     dragging = true;
                     startX = e.GetPosition(headerGrid).X;
-                    startWidth = headerGrid.ColumnDefinitions[index].ActualWidth;
+                    startWidths = headerGrid.ColumnDefinitions.Select(d => d.ActualWidth).ToArray();
+                    ctrlMode = e.KeyModifiers.HasFlag(Avalonia.Input.KeyModifiers.Control);
+                    // issue #75 (репорт 7OH от 2026-10-30): индекс границы определяется
+                    // ПО КООРДИНАТЕ X клика той же чистой функцией, что и в WPF
+                    // (ResolveDragBoundary) — паритет платформ: граница колонки i —
+                    // правый край колонки i; при промахе (ширины не измерены) —
+                    // колонка грипа, как раньше.
+                    var resolved = ServerMonitorColumnWidthsStore.ResolveDragBoundary(
+                        startWidths, startX, ColumnGripWidth);
+                    dragIndex = resolved >= 0 ? resolved : index;
+                    // issue #75 (1.0.0.96): обычное перетаскивание — как в 1С: граница
+                    // двигается, ВСЕ колонки справа едут как блок (ширины не меняются).
+                    // «Заморозка» гибких (звёздных) колонок фактической шириной: иначе
+                    // звёздные колонки перераспределяли бы ширину на себя («двигает одну-две,
+                    // упираются в третью»), а ширину контента надо РАСТИТЬ — тогда появится
+                    // горизонтальная прокрутка и границу можно двигать дальше.
+                    if (!ctrlMode)
+                    {
+                        for (var j = 0; j < widths.Length; j++)
+                        {
+                            if (widths[j].IsStar)
+                                widths[j] = new GridLength(headerGrid.ColumnDefinitions[j].ActualWidth, GridUnitType.Pixel);
+                        }
+                        ApplyWidths();
+                    }
                     e.Pointer.Capture(grip);
+                    // Диагностика (issue #75, усиленная): какая граница определена —
+                    // под гейтом CM_RAC + CM_ON (выключен по умолчанию), первая попытка.
+                    if (!_columnDragDiagLogged)
+                    {
+                        Log.Info(LogCategory.Rac,
+                            $"CM_COLUMNS: старт перетаскивания границы колонки {dragIndex} " +
+                            $"(по координате x={Math.Round(startX, 1)}, грип колонки {index}, " +
+                            $"resolved={resolved}, Ctrl: {ctrlMode}).");
+                        _columnDragDiagLogged = true;
+                    }
                     e.Handled = true;
                 };
                 grip.PointerMoved += (_, e) =>
                 {
                     if (!dragging)
                         return;
-                    var newWidth = Math.Max(30, startWidth + e.GetPosition(headerGrid).X - startX);
-                    widths[index] = new GridLength(newWidth, GridUnitType.Pixel);
+                    var dx = e.GetPosition(headerGrid).X - startX;
+                    // issue #75: единая с WPF семантика «как в 1С» из чистой математики
+                    // ServerMonitorColumnWidthsStore: обычное перетаскивание двигает ВСЕ
+                    // колонки справа как блок (ширины не меняются, при переполнении области
+                    // появляется горизонтальная прокрутка), с Ctrl меняются только ДВЕ
+                    // смежные колонки. Минимальные ширины колонок не дают сжать заголовок.
+                    var minWidths = columns.Select(c => (double)Math.Max(30, c.MinWidth)).ToArray();
+                    var newWidths = ctrlMode && dragIndex + 1 < columns.Count
+                        ? ServerMonitorColumnWidthsStore.ApplyDragResizePair(startWidths, dragIndex, dx, minWidths)
+                        : ServerMonitorColumnWidthsStore.ApplyDragMoveBlock(startWidths, dragIndex, dx, minWidths);
+                    for (var j = 0; j < widths.Length; j++)
+                        widths[j] = new GridLength(newWidths[j], GridUnitType.Pixel);
                     ApplyWidths();
                     e.Handled = true;
                 };
-                grip.PointerReleased += (_, e) =>
+                grip.PointerReleased += (_, e) => FinishGripDrag(e);
+                // Обрыв захвата (переключение окна, отмена системы) — обязательно закрывает
+                // цикл перетаскивания: без этого после потери захвата ширины «замирают».
+                // Повторный вызов (после штатного PointerReleased) безопасен: dragging уже false.
+                grip.PointerCaptureLost += (_, _) => FinishGripDrag();
+
+                void FinishGripDrag(Avalonia.Input.PointerEventArgs? e = null)
                 {
+                    if (!dragging)
+                        return;
                     dragging = false;
-                    e.Pointer.Capture(null);
-                    e.Handled = true;
-                };
+                    e?.Pointer.Capture(null);
+                    // issue #75: фиксируем фактические ширины вкладки — при закрытии окна
+                    // они сохранятся в настройки (переживают закрытие программы). Гибкие
+                    // колонки записываются нулём («не сохранять» — останутся звёздными).
+                    if (tabKey is not null)
+                    {
+                        _columnWidths[tabKey] = widths
+                            .Select(w => w.IsStar ? 0.0 : w.Value)
+                            .ToArray();
+                    }
+                }
                 Grid.SetColumn(line, i);
                 Grid.SetColumn(grip, i);
                 headerGrid.Children.Add(line);
                 headerGrid.Children.Add(grip);
             }
 
-            // Исходная коллекция меняется (автообновление/переключение баз) — применяем сортировку заново.
+            // Исходная коллекция меняется (автообновление/переключение баз): при сортировке
+            // применяем её заново; при мультивыделении пересборка нужна и без сортировки —
+            // чтобы восстановить выбор по обновлённым строкам (issue #72).
             if (source is INotifyCollectionChanged notify)
             {
                 notify.CollectionChanged += (_, _) =>
                 {
-                    if (sortPath is not null)
+                    if (sortPath is not null || multiSelect)
                         Rebuild();
                 };
             }
 
             list.ItemsSource = source;
-            if (selectedBinding is not null)
+            if (selectedBinding is not null && !multiSelect)
                 list.Bind(ListBox.SelectedItemProperty, new Binding(selectedBinding, BindingMode.TwoWay));
 
+            // issue #72: изменение набора выбранных строк (Ctrl/Shift) синхронизируется в VM.
+            if (multiSelect && selectionHandler is not null)
+            {
+                list.SelectionChanged += (_, _) =>
+                    selectionHandler(list.SelectedItems.Cast<object>().ToList());
+            }
+
+            // issue #75: горизонтальная прокрутка таблицы — заголовок и строки лежат в общем
+            // ScrollViewer, поэтому колонки прокручиваются за границу области вместе с
+            // заголовком (как DataGrid), вертикальную прокрутку ведёт сам ListBox. Ширина
+            // контента держится не меньше суммы ширин колонок (колонки не «схлопываются»)
+            // и не меньше вьюпорта (при широком окне колонки занимают всю ширину области).
             var dock = new DockPanel { LastChildFill = true };
             DockPanel.SetDock(headerGrid, Dock.Top);
             dock.Children.Add(headerGrid);
             dock.Children.Add(list);
-            return dock;
+            tableLayout = dock;
+            var scroll = new ScrollViewer
+            {
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
+                VerticalScrollBarVisibility = ScrollBarVisibility.Disabled,
+                Content = dock
+            };
+            tableScroll = scroll;
+            scroll.GetObservable(ScrollViewer.ViewportProperty)
+                .Subscribe(new PropertyObserver<Size>(_ => UpdateTableMinWidth()));
+            // Применяем ширины/минимумы после создания контейнеров прокрутки.
+            ApplyWidths();
+            // issue #205, пожелание 1: постоянная рамка таблицы вкладки (паритет с WPF
+            // DataGrid, у которого BorderThickness=1) — видна ВСЕГДА, а не только в
+            // disabled-состоянии окна во время диалога прогресса.
+            return ApplyPermanentTableBorder(scroll);
+        }
+
+        /// <summary>
+        /// Собирает стартовые ширины колонок вкладки (issue #75): сохранённые пиксельные
+        /// ширины (валидные и не меньше минимума) либо дефолтные из спецификации колонки —
+        /// гибкие остаются звёздными и делят свободное место окна.
+        /// </summary>
+        private GridLength[] ResolveTableWidths(string? tabKey, IReadOnlyList<TableColumn> columns)
+        {
+            var saved = tabKey is not null
+                ? ServerMonitorColumnWidthsStore.TryLoad(_windowSettings, tabKey)
+                : null;
+            var result = new GridLength[columns.Count];
+            for (var i = 0; i < columns.Count; i++)
+            {
+                var col = columns[i];
+                var width = col.Width;
+                if (saved is not null && i < saved.Length && ServerMonitorColumnWidthsStore.IsValid(saved[i]))
+                    width = new GridLength(Math.Max(saved[i], col.MinWidth), GridUnitType.Pixel);
+                result[i] = width;
+            }
+            return result;
+        }
+
+        /// <summary>
+        /// Минимальная ширина контента таблицы (issue #75): сумма фактических ширин колонок;
+        /// для гибких (звёздных) берётся их MinWidth — заголовок и стрелка сортировки не
+        /// обрезаются, при узком окне появляется горизонтальная прокрутка.
+        /// </summary>
+        private static double ComputeContentMinWidth(IReadOnlyList<TableColumn> columns, IReadOnlyList<GridLength> widths)
+        {
+            double sum = 0;
+            for (var i = 0; i < columns.Count; i++)
+            {
+                var width = widths[i];
+                sum += width.IsStar || width.Value <= 0 ? columns[i].MinWidth : Math.Max(width.Value, columns[i].MinWidth);
+            }
+            return sum;
         }
 
         private static object? GetSortValue(object item, string path)
@@ -758,6 +1367,16 @@ namespace Workspace1C
                 StringComparison.CurrentCultureIgnoreCase);
         }
 
+        /// <summary>Простой наблюдатель значения свойства для асинхронных подписок (issue #75).</summary>
+        private sealed class PropertyObserver<T> : IObserver<T>
+        {
+            private readonly Action<T> _apply;
+            public PropertyObserver(Action<T> apply) => _apply = apply;
+            public void OnCompleted() { }
+            public void OnError(Exception error) { }
+            public void OnNext(T value) => _apply(value);
+        }
+
         /// <summary>Внутренний LayoutRoot обёртки (для прямого включения без SortableTable).</summary>
         private static Control BuildContent(Func<Control> factory) => factory();
 
@@ -774,11 +1393,11 @@ namespace Workspace1C
         }
 
         /// <summary>Кнопка действия: значок + подпись; <paramref name="red"/> — красные текст/иконка
-        /// (кнопки «Удалить», issue #3).</summary>
+        /// (кнопки «Удалить», issue #3). Ключ <c>Icon*</c> даёт векторную иконку набора (P1b).</summary>
         private static Button BuildActionButton(
             string text, string icon, System.Action onClick, bool red = false)
         {
-            var redBrush = new SolidColorBrush(Color.Parse("#EF4444"));
+            var redBrush = Themes.ThemeBrushes.Get("ErrorBrush", "#DC2626");
             var button = new Button
             {
                 Content = new StackPanel
@@ -787,12 +1406,7 @@ namespace Workspace1C
                     Spacing = 6,
                     Children =
                     {
-                        new TextBlock
-                        {
-                            Text = icon,
-                            VerticalAlignment = VerticalAlignment.Center,
-                            Foreground = red ? redBrush : null
-                        },
+                        BuildIconOrGlyph(icon, UiMetrics.IconControl, red ? redBrush : null),
                         new TextBlock
                         {
                             Text = text,
@@ -809,22 +1423,29 @@ namespace Workspace1C
             return button;
         }
 
+        /// <summary>Подпись поля «Кластер» (issue #61): единая кисть FormLabelBrush —
+        /// читаема в обеих темах и пользовательских схемах.</summary>
+        private static TextBlock ClusterLabel()
+        {
+            var block = new TextBlock
+            {
+                Text = LocalizationManager.T("ServerMonitor.Cluster"),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            ThemeBrushes.Bind(block, TextBlock.ForegroundProperty, "FormLabelBrush");
+            return block;
+        }
+
         /// <summary>Узкая кнопка-иконка (для строки управления базами, issue #3): только
-        /// значок, подсказка; красная — для «Удалить». MinWidth (комментарий 7OH 20.10):
-        /// «Вверх»/«Вниз» (глифы ↑/↓ уже соседних) получают ту же ширину, что и остальные.</summary>
+        /// значок, подсказка; красная — для «Удалить». Ключ <c>Icon*</c> — векторная
+        /// иконка набора (P1b), иначе текстовый глиф. MinWidth (комментарий 7OH 20.10):
+        /// «Вверх»/«Вниз» получают ту же ширину, что и остальные.</summary>
         private static Button BuildIconButton(string icon, string tooltip, System.Action onClick, bool red = false)
         {
-            var redBrush = new SolidColorBrush(Color.Parse("#EF4444"));
+            var redBrush = Themes.ThemeBrushes.Get("ErrorBrush", "#DC2626");
             var button = new Button
             {
-                Content = new TextBlock
-                {
-                    Text = icon,
-                    VerticalAlignment = VerticalAlignment.Center,
-                    Foreground = red ? redBrush : null,
-                    // Кнопки-иконки шире (issue #3, комментарий 7OH 20.10): раза в полтора.
-                    FontSize = 14
-                },
+                Content = BuildIconOrGlyph(icon, UiMetrics.IconControl, red ? redBrush : null),
                 Padding = new Thickness(9, 7),
                 MinWidth = 40
             };
@@ -835,66 +1456,97 @@ namespace Workspace1C
             return button;
         }
 
+        /// <summary>
+        /// Содержимое кнопки: ключ <c>Icon*</c> — векторная иконка активного набора,
+        /// иначе — текстовый глиф (команды служб пока остаются глифами).
+        /// </summary>
+        private static Control BuildIconOrGlyph(string icon, double size, IBrush? brush)
+        {
+            if (icon.StartsWith("Icon", StringComparison.Ordinal))
+                return brush is null
+                    ? IconHelper.MakeIcon(icon, size, "TextPrimaryBrush")
+                    : IconHelper.MakeIcon(icon, size, brush);
+            return new TextBlock
+            {
+                Text = icon,
+                VerticalAlignment = VerticalAlignment.Center,
+                FontSize = size,
+                Foreground = brush
+            };
+        }
+
         // ===================== Колонки вкладок =====================
 
         private static GridLength Px(double value) => new(value, GridUnitType.Pixel);
         private static GridLength Star(double value) => new(value, GridUnitType.Star);
 
-        /// <summary>Колонки вкладки «Рабочие процессы».</summary>
+        /// <summary>
+        /// Колонки вкладки «Рабочие процессы». Минимальные ширины (issue #75) — по длине
+        /// локализованного заголовка, худший случай ru/en плюс стрелка сортировки
+        /// (<see cref="ServerMonitorColumnWidthsStore.HeaderMinWidth"/>); «звёздные» колонки
+        /// не сжимают заголовок, при узком окне таблица прокручивается по горизонтали.
+        /// </summary>
         private static readonly IReadOnlyList<TableColumn> ProcessColumns = new[]
         {
-            new TableColumn(LocalizationManager.T("ServerMonitor.Columns.Process.Type"), "Type", "Type", Px(110)),
-            new TableColumn(LocalizationManager.T("ServerMonitor.Columns.Process.Host"), "Host", "Host", Star(1.2)),
-            new TableColumn("PID", "Pid", "Pid", Px(90)),
-            new TableColumn(LocalizationManager.T("ServerMonitor.Columns.Process.Port"), "Port", "Port", Px(80)),
-            new TableColumn(LocalizationManager.T("ServerMonitor.Columns.Process.StartedAt"), "StartedAtText", "StartedAtText", Px(150)),
-            new TableColumn(LocalizationManager.T("ServerMonitor.Columns.Process.Memory"), "MemorySizeText", "MemorySizeText", Px(110)),
-            new TableColumn(LocalizationManager.T("ServerMonitor.Columns.Process.Threads"), "Threads", "Threads", Px(100)),
-            new TableColumn(LocalizationManager.T("ServerMonitor.Columns.Process.Cpu"), "CpuText", "CpuText", Px(100)),
-            new TableColumn(LocalizationManager.T("ServerMonitor.Columns.Process.Running"), "RunningText", "Running", Px(100)),
-            new TableColumn(LocalizationManager.T("ServerMonitor.Columns.Process.Infobases"), "Infobases", "Infobases", Px(80)),
-            new TableColumn("●", string.Empty, null, Px(30))
+            new TableColumn(LocalizationManager.T("ServerMonitor.Columns.Process.Type"), "Type", "Type", Px(110), 70),
+            new TableColumn(LocalizationManager.T("ServerMonitor.Columns.Process.Host"), "Host", "Host", Star(1.2), 70),
+            new TableColumn("PID", "Pid", "Pid", Px(90), 60),
+            new TableColumn(LocalizationManager.T("ServerMonitor.Columns.Process.Port"), "Port", "Port", Px(80), 70),
+            new TableColumn(LocalizationManager.T("ServerMonitor.Columns.Process.StartedAt"), "StartedAtText", "StartedAtText", Px(150), 130),
+            new TableColumn(LocalizationManager.T("ServerMonitor.Columns.Process.Memory"), "MemorySizeText", "MemorySizeText", Px(110), 85),
+            new TableColumn(LocalizationManager.T("ServerMonitor.Columns.Process.Threads"), "Threads", "Threads", Px(100), 93),
+            new TableColumn(LocalizationManager.T("ServerMonitor.Columns.Process.Cpu"), "CpuText", "CpuText", Px(100), 63),
+            new TableColumn(LocalizationManager.T("ServerMonitor.Columns.Process.Running"), "RunningText", "Running", Px(100), 93),
+            new TableColumn(LocalizationManager.T("ServerMonitor.Columns.Process.Infobases"), "Infobases", "Infobases", Px(80), 63),
+            // P1b: колонка-индикатор без текстового «●» в заголовке (значок — в ячейке).
+            new TableColumn(string.Empty, string.Empty, null, Px(30))
         };
 
-        /// <summary>Колонки вкладки «Сеансы».</summary>
+        /// <summary>
+        /// Колонки вкладки «Сеансы» (MinWidth — issue #75, см. <see cref="ProcessColumns"/>).
+        /// </summary>
         private static readonly IReadOnlyList<TableColumn> SessionColumns = new[]
         {
-            new TableColumn(LocalizationManager.T("ServerMonitor.Columns.Session.User"), "User", "User", Star(1.2)),
-            new TableColumn(LocalizationManager.T("ServerMonitor.Columns.Session.Infobase"), "InfobaseName", "InfobaseName", Star(1.1)),
-            new TableColumn(LocalizationManager.T("ServerMonitor.Columns.Session.Host"), "Host", "Host", Star(1.1)),
-            new TableColumn(LocalizationManager.T("ServerMonitor.Columns.Session.App"), "AppId", "AppId", Px(110)),
-            new TableColumn(LocalizationManager.T("ServerMonitor.Columns.Session.StartedAt"), "StartedAtText", "StartedAtText", Px(150)),
-            new TableColumn(LocalizationManager.T("ServerMonitor.Columns.Session.LastActive"), "LastActiveAtText", "LastActiveAtText", Px(150)),
-            new TableColumn(LocalizationManager.T("ServerMonitor.Columns.Session.State"), "StateText", "State", Px(120)),
-            new TableColumn(LocalizationManager.T("ServerMonitor.Columns.Session.Blocked"), "BlockedSymbol", "BlockedByLs", Px(40)),
-            new TableColumn(LocalizationManager.T("ServerMonitor.Columns.Session.Memory"), "MemoryText", "MemoryText", Px(110)),
-            new TableColumn(LocalizationManager.T("ServerMonitor.Columns.Session.Duration"), "DurationAllText", "DurationAllText", Px(110)),
-            new TableColumn(LocalizationManager.T("ServerMonitor.Columns.Session.DurationCurrent"), "DurationCurrentText", "DurationCurrentText", Px(110)),
-            new TableColumn(LocalizationManager.T("ServerMonitor.Columns.Session.Hibernate"), "HibernateText", "Hibernate", Px(100))
+            new TableColumn(LocalizationManager.T("ServerMonitor.Columns.Session.User"), "User", "User", Star(1.2), 130),
+            new TableColumn(LocalizationManager.T("ServerMonitor.Columns.Session.Infobase"), "InfobaseName", "InfobaseName", Star(1.1), 183),
+            new TableColumn(LocalizationManager.T("ServerMonitor.Columns.Session.Host"), "Host", "Host", Star(1.1), 70),
+            new TableColumn(LocalizationManager.T("ServerMonitor.Columns.Session.App"), "AppId", "AppId", Px(123), 123),
+            new TableColumn(LocalizationManager.T("ServerMonitor.Columns.Session.StartedAt"), "StartedAtText", "StartedAtText", Px(150), 130),
+            new TableColumn(LocalizationManager.T("ServerMonitor.Columns.Session.LastActive"), "LastActiveAtText", "LastActiveAtText", Px(160), 160),
+            new TableColumn(LocalizationManager.T("ServerMonitor.Columns.Session.State"), "StateText", "State", Px(120), 108),
+            new TableColumn(LocalizationManager.T("ServerMonitor.Columns.Session.Blocked"), "BlockedSymbol", "BlockedByLs", Px(93), 93),
+            new TableColumn(LocalizationManager.T("ServerMonitor.Columns.Session.Memory"), "MemoryText", "MemoryText", Px(110), 85),
+            new TableColumn(LocalizationManager.T("ServerMonitor.Columns.Session.Duration"), "DurationAllText", "DurationAllText", Px(130), 130),
+            new TableColumn(LocalizationManager.T("ServerMonitor.Columns.Session.DurationCurrent"), "DurationCurrentText", "DurationCurrentText", Px(130), 130),
+            new TableColumn(LocalizationManager.T("ServerMonitor.Columns.Session.Hibernate"), "HibernateText", "Hibernate", Px(108), 108)
         };
 
-        /// <summary>Колонки вкладки «Соединения».</summary>
+        /// <summary>
+        /// Колонки вкладки «Соединения» (MinWidth — issue #75, см. <see cref="ProcessColumns"/>).
+        /// </summary>
         private static readonly IReadOnlyList<TableColumn> ConnectionColumns = new[]
         {
-            new TableColumn(LocalizationManager.T("ServerMonitor.Columns.Connection.Host"), "Host", "Host", Star(1.2)),
-            new TableColumn(LocalizationManager.T("ServerMonitor.Columns.Connection.Port"), "Port", "Port", Px(90)),
-            new TableColumn(LocalizationManager.T("ServerMonitor.Columns.Connection.Connector"), "Connector", "Connector", Px(120)),
-            new TableColumn(LocalizationManager.T("ServerMonitor.Columns.Connection.Established"), "EstablishedAtText", "EstablishedAtText", Px(150)),
-            new TableColumn(LocalizationManager.T("ServerMonitor.Columns.Connection.LastActive"), "LastConnectionTimeText", "LastConnectionTimeText", Px(150)),
-            new TableColumn(LocalizationManager.T("ServerMonitor.Columns.Connection.Duration"), "DurationText", "DurationText", Px(120)),
-            new TableColumn(LocalizationManager.T("ServerMonitor.Columns.Connection.Descr"), "Descr", "Descr", Star(1.3)),
-            new TableColumn(LocalizationManager.T("ServerMonitor.Columns.Connection.Blocked"), "BlockedText", "Blocked", Px(130))
+            new TableColumn(LocalizationManager.T("ServerMonitor.Columns.Connection.Host"), "Host", "Host", Star(1.2), 70),
+            new TableColumn(LocalizationManager.T("ServerMonitor.Columns.Connection.Port"), "Port", "Port", Px(90), 70),
+            new TableColumn(LocalizationManager.T("ServerMonitor.Columns.Connection.Connector"), "Connector", "Connector", Px(120), 108),
+            new TableColumn(LocalizationManager.T("ServerMonitor.Columns.Connection.Established"), "EstablishedAtText", "EstablishedAtText", Px(150), 123),
+            new TableColumn(LocalizationManager.T("ServerMonitor.Columns.Connection.LastActive"), "LastConnectionTimeText", "LastConnectionTimeText", Px(153), 153),
+            new TableColumn(LocalizationManager.T("ServerMonitor.Columns.Connection.Duration"), "DurationText", "DurationText", Px(130), 130),
+            new TableColumn(LocalizationManager.T("ServerMonitor.Columns.Connection.Descr"), "Descr", "Descr", Star(1.3), 123),
+            new TableColumn(LocalizationManager.T("ServerMonitor.Columns.Connection.Blocked"), "BlockedText", "Blocked", Px(138), 138)
         };
 
-        /// <summary>Колонки вкладки «Блокировки».</summary>
+        /// <summary>
+        /// Колонки вкладки «Блокировки» (MinWidth — issue #75, см. <see cref="ProcessColumns"/>).
+        /// </summary>
         private static readonly IReadOnlyList<TableColumn> LockColumns = new[]
         {
-            new TableColumn(LocalizationManager.T("ServerMonitor.Columns.Lock.Object"), "Object", "Object", Star(2)),
-            new TableColumn(LocalizationManager.T("ServerMonitor.Columns.Lock.Waiting"), "WaitingSymbol", "Waiting", Px(110)),
-            new TableColumn(LocalizationManager.T("ServerMonitor.Columns.Lock.Blocking"), "BlockingSymbol", "Blocking", Px(110)),
-            new TableColumn(LocalizationManager.T("ServerMonitor.Columns.Lock.Session"), "SessionId", "SessionId", Star(1.1)),
-            new TableColumn(LocalizationManager.T("ServerMonitor.Columns.Lock.Connection"), "ConnectionId", "ConnectionId", Star(1.1)),
-            new TableColumn(LocalizationManager.T("ServerMonitor.Columns.Lock.Transaction"), "TransactionId", "TransactionId", Star(1.1))
+            new TableColumn(LocalizationManager.T("ServerMonitor.Columns.Lock.Object"), "Object", "Object", Star(2), 85),
+            new TableColumn(LocalizationManager.T("ServerMonitor.Columns.Lock.Waiting"), "WaitingSymbol", "Waiting", Px(110), 93),
+            new TableColumn(LocalizationManager.T("ServerMonitor.Columns.Lock.Blocking"), "BlockingSymbol", "Blocking", Px(110), 108),
+            new TableColumn(LocalizationManager.T("ServerMonitor.Columns.Lock.Session"), "SessionId", "SessionId", Star(1.1), 93),
+            new TableColumn(LocalizationManager.T("ServerMonitor.Columns.Lock.Connection"), "ConnectionId", "ConnectionId", Star(1.1), 115),
+            new TableColumn(LocalizationManager.T("ServerMonitor.Columns.Lock.Transaction"), "TransactionId", "TransactionId", Star(1.1), 123)
         };
 
         // ===================== Вкладки-конструкторы =====================
@@ -909,7 +1561,7 @@ namespace Workspace1C
         private Control BuildInfoPane()
         {
             var saveButton = BuildActionButton(
-                LocalizationManager.T("ServerMonitor.Cluster.Save"), "💾",
+                LocalizationManager.T("ServerMonitor.Cluster.Save"), "IconSave",
                 () => _vm.SaveClusterPropertiesCommand.Execute(null));
 
             var panel = new StackPanel { Spacing = 2 };
@@ -932,7 +1584,7 @@ namespace Workspace1C
                         FontWeight = FontWeight.SemiBold,
                         FontSize = 13,
                         Margin = new Thickness(0, 10, 0, 4),
-                        Foreground = new SolidColorBrush(Color.Parse("#8B5CF6"))
+                        Foreground = Themes.ThemeBrushes.Get("PurpleAccentBrush", "#7C3AED") // fallback
                     });
                     foreach (var row in rows)
                         panel.Children.Add(BuildClusterPropertyRow(row));
@@ -1016,11 +1668,11 @@ namespace Workspace1C
         private Control BuildInfobasesPanel()
         {
             var addButton = BuildIconButton(
-                "＋", LocalizationManager.T("ServerMonitor.Infobase.Add"), OnAddInfobase);
+                "IconAdd", LocalizationManager.T("ServerMonitor.Infobase.Add"), OnAddInfobase);
             var editButton = BuildIconButton(
-                "✎", LocalizationManager.T("ServerMonitor.Infobase.Edit"), OnEditInfobase);
+                "IconEdit", LocalizationManager.T("ServerMonitor.Infobase.Edit"), OnEditInfobase);
             var deleteButton = BuildIconButton(
-                "🗑", LocalizationManager.T("ServerMonitor.Infobase.Delete"),
+                "IconDelete", LocalizationManager.T("ServerMonitor.Infobase.Delete"),
                 OnDeleteInfobase, red: true);
             // Кнопки «Изменить»/«Удалить» активны только при выбранной базе и подключении
             // (issue #3: раньше кнопка «Удалить» оставалась неактивной — CanDropInfobase
@@ -1051,10 +1703,11 @@ namespace Workspace1C
             _infobasesList.Bind(ListBox.SelectedItemProperty, new Binding("SelectedInfobase", BindingMode.TwoWay));
 
             // Сортировка списка баз (issue #3, 7OH 17.10): по алфавиту и обратная — иконки.
+            // Языконезависимые глифы сортировки (аудит UI, п. 4.4): «А↓/Я↓» → «A↓/Z↓».
             var sortAscButton = BuildIconButton(
-                "А↓", LocalizationManager.T("ServerMonitor.Infobase.SortAsc"), () => _vm.SortInfobases(false));
+                "IconSortAscending", LocalizationManager.T("ServerMonitor.Infobase.SortAsc"), () => _vm.SortInfobases(false));
             var sortDescButton = BuildIconButton(
-                "Я↓", LocalizationManager.T("ServerMonitor.Infobase.SortDesc"), () => _vm.SortInfobases(true));
+                "IconSortDescending", LocalizationManager.T("ServerMonitor.Infobase.SortDesc"), () => _vm.SortInfobases(true));
 
             // Порядок кнопок (issue #3): Добавить, Правка | А→Я, Я→А | Удалить.
             var toolbar = new StackPanel
@@ -1070,8 +1723,22 @@ namespace Workspace1C
                 }
             };
 
-            // Кнопка «Импорт» (issue #27): внизу панели баз, по аналогии с «Службы» под
-            // списком серверов; открывает «Импорт из кластера 1С» с текущим сервером.
+            // Прогресс создания базы (issue #197): «Поиск существующей базы…», «Проверка
+            // привязки к базе ИБ…», «Создание базы…» — виден на время CreateInfobaseAsync
+            // (IsCreating); текст этапа — CreateProgressText.
+            var createProgress = new TextBlock
+            {
+                FontSize = 12,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 0, 0, 6)
+            };
+            createProgress.Bind(TextBlock.TextProperty, new Binding("CreateProgressText"));
+            createProgress.Bind(TextBlock.IsVisibleProperty, new Binding("IsCreating"));
+            ThemeBrushes.Bind(createProgress, TextBlock.ForegroundProperty, "AccentBrush");
+
+            // Кнопки «Импорт» и «Миграция» (issue #41): внизу панели баз, по аналогии
+            // с «Службы» под списком серверов; открывают «Импорт из кластера 1С» /
+            // «Миграцию между кластерами 1С» с текущим сервером.
             var importButton = new Button
             {
                 Content = new TextBlock
@@ -1081,22 +1748,56 @@ namespace Workspace1C
                     FontWeight = FontWeight.SemiBold
                 },
                 Padding = new Thickness(0, 8),
-                Margin = new Thickness(0, 8, 0, 0),
                 HorizontalAlignment = HorizontalAlignment.Stretch
             };
             importButton.Styled(ControlThemes.ModernButton);
             ThemeBrushes.Bind(importButton, Button.BackgroundProperty, "ItemHoverBrush");
             importButton.Click += (_, _) => OpenInfobaseImport();
-            DockPanel.SetDock(importButton, Dock.Bottom);
+
+            var migrateButton = new Button
+            {
+                Content = new TextBlock
+                {
+                    Text = LocalizationManager.T("ServerMonitor.Infobase.Migrate"),
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    FontWeight = FontWeight.SemiBold
+                },
+                Padding = new Thickness(0, 8),
+                HorizontalAlignment = HorizontalAlignment.Stretch
+            };
+            migrateButton.Styled(ControlThemes.ModernButton);
+            ThemeBrushes.Bind(migrateButton, Button.BackgroundProperty, "ItemHoverBrush");
+            migrateButton.Click += (_, _) => OpenInfobaseMigration();
+
+            // Кнопки растягиваются и делят ширину колонки пополам с учётом отступа
+            // (issue #41, комментарий 7OH): в горизонтальном StackPanel Stretch не
+            // работает, контейнер — Grid с двумя звездными колонками.
+            var bottomButtons = new Grid
+            {
+                ColumnDefinitions =
+                {
+                    new ColumnDefinition(GridLength.Star),
+                    new ColumnDefinition(new GridLength(8, GridUnitType.Pixel)),
+                    new ColumnDefinition(GridLength.Star)
+                },
+                Margin = new Thickness(0, 8, 0, 0)
+            };
+            Grid.SetColumn(importButton, 0);
+            Grid.SetColumn(migrateButton, 2);
+            bottomButtons.Children.Add(importButton);
+            bottomButtons.Children.Add(migrateButton);
+            DockPanel.SetDock(bottomButtons, Dock.Bottom);
 
             var dock = new DockPanel { LastChildFill = true };
             DockPanel.SetDock(_infobasesTitle, Dock.Top);
             DockPanel.SetDock(toolbar, Dock.Top);
+            DockPanel.SetDock(createProgress, Dock.Top);
             DockPanel.SetDock(_infobasesEmptyHint, Dock.Top);
             dock.Children.Add(_infobasesTitle);
             dock.Children.Add(toolbar);
+            dock.Children.Add(createProgress);
             dock.Children.Add(_infobasesEmptyHint);
-            dock.Children.Add(importButton);
+            dock.Children.Add(bottomButtons);
             dock.Children.Add(_infobasesList);
             return dock;
         }
@@ -1122,6 +1823,27 @@ namespace Workspace1C
             _openClusterImport?.Invoke(server, _vm.SelectedClusterId);
         }
 
+        /// <summary>
+        /// «Миграция» (issue #41): открывает «Миграцию между кластерами 1С» с текущим
+        /// сервером — выбранный в списке, иначе подключённый, иначе первый из справочника.
+        /// При пустом справочнике — подсказка и выход. Сам перенос выполняет делегат
+        /// MainViewModel (логика добавления баз/групп — там, окно к репозиторию не ходит).
+        /// </summary>
+        private void OpenInfobaseMigration()
+        {
+            var server = _vm.SelectedServer ?? _vm.ConnectedServer ?? _vm.Servers.FirstOrDefault();
+            if (server is null)
+            {
+                AppServices.GetRequiredService<IDialogService>()
+                    .ShowInfo(
+                        LocalizationManager.T("ClusterImport.ServersEmpty"),
+                        LocalizationManager.T("ServerMonitor.Title"));
+                return;
+            }
+
+            _openClusterMigration?.Invoke(server, _vm.SelectedClusterId);
+        }
+
         /// <summary>Вертикальный разделитель групп кнопок панели баз (issue #3).</summary>
         private static Control BuildToolbarSeparator()
         {
@@ -1136,20 +1858,25 @@ namespace Workspace1C
         }
 
         /// <summary>Список баз: одна колонка с именем; выбор строки включает фильтр.</summary>
-        private ListBox BuildInfobaseList() => new()
+        private ListBox BuildInfobaseList()
         {
-            ItemTemplate = new FuncDataTemplate<RacInfobaseRow>((infobase, _) =>
+            var list = new ListBox
             {
-                var text = new TextBlock
+                ItemTemplate = new FuncDataTemplate<RacInfobaseRow>((infobase, _) =>
                 {
-                    Text = infobase.Name,
-                    FontSize = 13,
-                    TextTrimming = TextTrimming.CharacterEllipsis,
-                    VerticalAlignment = VerticalAlignment.Center
-                };
-                return text;
-            })
-        };
+                    var text = new TextBlock
+                    {
+                        Text = infobase.Name,
+                        FontSize = 13,
+                        TextTrimming = TextTrimming.CharacterEllipsis,
+                        VerticalAlignment = VerticalAlignment.Center
+                    };
+                    return text;
+                })
+            };
+            // issue #205, пожелание 1: постоянная рамка списка «Базы» (паритет с WPF).
+            return ApplyPermanentBorder(list);
+        }
 
         /// <summary>«Добавить базу»: диалог создания (rac «infobase create») → VM → обновление списков.</summary>
         private void OnAddInfobase()
@@ -1157,7 +1884,19 @@ namespace Workspace1C
             var dialog = new RacInfobaseCreateWindow();
             if (!dialog.ShowSync(this) || dialog.Result is not { } request)
                 return;
-            _ = _vm.CreateInfobaseAsync(request);
+            // issue #197: список баз приложения — источник учётных данных администратора
+            // ИБ для достоверного чтения привязки защищённых баз кластера (иначе rac
+            // «infobase info» без кредов привязку не отдаёт — проверка дубликата пропускает).
+            System.Collections.Generic.IEnumerable<Infobase>? bases = null;
+            try
+            {
+                bases = AppServices.GetRequiredService<IInfobaseRepository>().Load();
+            }
+            catch
+            {
+                // Список баз недоступен — привязки читаются без кредов администратора ИБ.
+            }
+            _ = _vm.CreateInfobaseAsync(request, bases);
         }
 
         /// <summary>«Изменить базу» (issue #3): диалог правки (поля предзаполнены,
@@ -1191,13 +1930,22 @@ namespace Workspace1C
         /// </summary>
         private async void OnDeleteInfobase()
         {
-            if (_vm.SelectedInfobase is not { } row)
-                return;
-            var dialog = new RacInfobaseDropWindow(
-                row.Name, ServerMonitorViewModel.CanDropDatabaseOnServer(row), row.Dbms, row.DbServer);
-            if (!dialog.ShowSync(this))
-                return;
-            await _vm.DropSelectedInfobaseAsync(dialog.DropDatabase);
+            // v100120: async void — исключение не должно уходить в глобальный обработчик
+            // без контекста операции (аудит async void, шаблон RelayCommand.Execute).
+            try
+            {
+                if (_vm.SelectedInfobase is not { } row)
+                    return;
+                var dialog = new RacInfobaseDropWindow(
+                    row.Name, ServerMonitorViewModel.CanDropDatabaseOnServer(row), row.Dbms, row.DbServer);
+                if (!dialog.ShowSync(this))
+                    return;
+                await _vm.DropSelectedInfobaseAsync(dialog.DropDatabase);
+            }
+            catch (Exception ex)
+            {
+                try { AppServices.TryGetService<Services.IAppLogger>()?.Error("Ошибка удаления базы кластера", ex); } catch { /* лог не роняет обработчик */ }
+            }
         }
 
         // ===================== Кнопка «СЛУЖБЫ» (issue #3, 18.10 08:57) =====================
@@ -1285,7 +2033,10 @@ namespace Workspace1C
                 case ServiceMenuItemKind.Settings:
                 {
                     var settings = new MenuItem { Header = item.Text }.Styled(Themes.ControlThemes.ModernMenuItem);
-                    settings.Icon = MenuIcon("⚙", "#6B7280");
+                    // Аудит UI P0-5: цвет из темы, не жёсткий #6B7280.
+                    // P1a: шестерёнка — векторная иконка активного набора, не текстовый глиф.
+                    settings.Icon = IconHelper.MakeIcon(
+                        "IconSettings", 16, Themes.ThemeBrushes.FromSpec("@TextSecondaryBrush"));
                     settings.Click += (_, _) => ShowServicesSettings();
                     return settings;
                 }
@@ -1302,7 +2053,7 @@ namespace Workspace1C
                     {
                         ServiceMenuItemKind.ServiceSubmenu => StatusCircle(item.StatusColorHex),
                         ServiceMenuItemKind.GroupSubmenu => MenuGroupIcon(item.StatusColorHex),
-                        _ => MenuIcon("☰", "#7C3AED")
+                        _ => MenuIcon("IconMenu", "@PurpleAccentBrush")
                     };
                     foreach (var child in item.Children)
                         submenu.Items.Add(ToAvaloniaMenuItem(child));
@@ -1332,15 +2083,25 @@ namespace Workspace1C
             }
         }
 
-        /// <summary>Цветной глиф-иконка пункта меню (Avalonia).</summary>
-        private static Control MenuIcon(string text, string colorHex) => new TextBlock
+        /// <summary>
+        /// Иконка пункта меню (Avalonia): ключ <c>Icon*</c> — векторная иконка
+        /// активного набора (P1b), иначе — цветной текстовый глиф команды службы.
+        /// </summary>
+        private static Control MenuIcon(string textOrKey, string colorHex)
         {
-            Text = text,
-            VerticalAlignment = VerticalAlignment.Center,
-            HorizontalAlignment = HorizontalAlignment.Center,
-            FontSize = 13,
-            Foreground = new SolidColorBrush(Color.Parse(colorHex))
-        };
+            // Аудит UI P0-5: поддерживаются и HEX, и «@»-ключи кистей темы.
+            var brush = Themes.ThemeBrushes.FromSpec(colorHex);
+            if (textOrKey.StartsWith("Icon", StringComparison.Ordinal))
+                return IconHelper.MakeIcon(textOrKey, UiMetrics.IconControl, brush);
+            return new TextBlock
+            {
+                Text = textOrKey,
+                VerticalAlignment = VerticalAlignment.Center,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                FontSize = UiMetrics.IconControl,
+                Foreground = brush
+            };
+        }
 
         /// <summary>Кружок статуса службы в пункте меню (цвет StatusColorHex).</summary>
         private static Control StatusCircle(string colorHex)
@@ -1355,13 +2116,18 @@ namespace Workspace1C
             if (!string.IsNullOrWhiteSpace(colorHex))
             {
                 try { circle.Background = new SolidColorBrush(Color.Parse(colorHex)); }
-                catch { circle.Background = Brushes.Gray; }
+                catch { circle.Background = Themes.ThemeBrushes.Get("TextSecondaryBrush", "#64748B"); }
+            }
+            else
+            {
+                // Без статуса — тематизированная нейтральная кисть (аудит UI) вместо Brushes.Gray.
+                circle.Background = Themes.ThemeBrushes.Get("TextSecondaryBrush", "#64748B");
             }
             return circle;
         }
 
         /// <summary>
-        /// Иконка группы служб в пункте меню — «микс» (замечание 7OH 19.10): папка 📦 +
+        /// Иконка группы служб в пункте меню — «микс» (замечание 7OH 19.10): папка +
         /// кружок статуса группы справа-снизу (цвет StatusColorHex — зелёный/жёлтый/серый),
         /// как в трее и в меню главного окна. При отсутствии статуса (кэш пуст, локальная
         /// машина) — обычная папка без кружка.
@@ -1369,14 +2135,8 @@ namespace Workspace1C
         private static Control MenuGroupIcon(string statusColorHex)
         {
             var grid = new Grid { Width = 16, Height = 16 };
-            grid.Children.Add(new TextBlock
-            {
-                Text = "📦",
-                FontSize = 13,
-                Foreground = new SolidColorBrush(Color.Parse("#7C3AED")),
-                HorizontalAlignment = HorizontalAlignment.Center,
-                VerticalAlignment = VerticalAlignment.Center
-            });
+            grid.Children.Add(IconHelper.MakeIcon("IconPackage", UiMetrics.IconControl,
+                Themes.ThemeBrushes.Get("PurpleAccentBrush", "#7C3AED")));
             if (!string.IsNullOrWhiteSpace(statusColorHex))
             {
                 try
@@ -1390,7 +2150,7 @@ namespace Workspace1C
                         HorizontalAlignment = HorizontalAlignment.Right,
                         VerticalAlignment = VerticalAlignment.Bottom,
                         Margin = new Thickness(0, 0, 1, 1),
-                        BorderBrush = Brushes.White,
+                        BorderBrush = Themes.ThemeBrushes.Get("CardBackgroundBrush", "#FFFFFF"),
                         BorderThickness = new Thickness(1)
                     });
                 }
@@ -1432,6 +2192,10 @@ namespace Workspace1C
             if (names.Count == 0)
                 return;
 
+            // issue #200: индикатор в трее на всю операцию (для группы — один раз на пакет).
+            var activity = AppServices.TryGetService<Services.TrayServiceActivityIcon>();
+            activity?.Begin();
+
             Task.Run(() =>
             {
                 foreach (var name in names)
@@ -1462,6 +2226,8 @@ namespace Workspace1C
                 // Статусы изменились — сбрасываем кэш и опрашиваем заново в фоне.
                 AppServices.TryGetService<ServiceStatusCache>()?.Invalidate();
                 RefreshServicesStatusesInBackground();
+                // issue #200: гарантированный возврат обычной иконки (успех или ошибка).
+                activity?.End();
             }, TaskScheduler.Default);
         }
 
@@ -1499,17 +2265,27 @@ namespace Workspace1C
             return text;
         }
 
+        /// <summary>Ячейка-индикатор: векторный кружок виден только при активности (P1b).</summary>
+        private static Control StatusDotCell(bool active, string colorHex)
+        {
+            var icon = IconHelper.MakeIcon("IconBullet", UiMetrics.IconControl,
+                Themes.ThemeBrushes.FromSpec(colorHex));
+            icon.HorizontalAlignment = HorizontalAlignment.Center;
+            icon.VerticalAlignment = VerticalAlignment.Center;
+            icon.IsVisible = active;
+            return icon;
+        }
+
         private static Control BuildProcessRow(object item)
         {
             var row = (RacProcessRow)item;
-            var runningDot = new TextBlock
-            {
-                Text = row.Running ? "●" : "○",
-                FontSize = 13,
-                HorizontalAlignment = HorizontalAlignment.Center,
-                VerticalAlignment = VerticalAlignment.Center,
-                Foreground = new SolidColorBrush(Color.Parse(row.StateColorHex))
-            };
+            // P1b: индикатор состояния — векторная иконка, не текстовые «●/○».
+            var runningDot = IconHelper.MakeIcon(
+                row.Running ? "IconBullet" : "IconUnknown",
+                UiMetrics.IconControl,
+                new SolidColorBrush(Color.Parse(row.StateColorHex)));
+            runningDot.HorizontalAlignment = HorizontalAlignment.Center;
+            runningDot.VerticalAlignment = VerticalAlignment.Center;
 
             var grid = new Grid
             {
@@ -1545,14 +2321,12 @@ namespace Workspace1C
         private static Control BuildSessionRow(object item)
         {
             var row = (RacSessionRow)item;
-            var blockedDot = new TextBlock
-            {
-                Text = row.BlockedSymbol,
-                FontSize = 13,
-                HorizontalAlignment = HorizontalAlignment.Center,
-                VerticalAlignment = VerticalAlignment.Center,
-                Foreground = new SolidColorBrush(Color.Parse("#D97706"))
-            };
+            // P1b: признак блокировки — векторный кружок, не текстовый «●».
+            var blockedDot = IconHelper.MakeIcon("IconBullet", UiMetrics.IconControl,
+                Themes.ThemeBrushes.Get("WarningBrush", "#D97706"));
+            blockedDot.HorizontalAlignment = HorizontalAlignment.Center;
+            blockedDot.VerticalAlignment = VerticalAlignment.Center;
+            blockedDot.IsVisible = !string.IsNullOrEmpty(row.BlockedSymbol);
 
             var grid = new Grid
             {
@@ -1633,8 +2407,8 @@ namespace Workspace1C
                 }
             };
             AddCell(grid, CellText("Object", bold: true), 0);
-            AddCell(grid, CellText("WaitingSymbol", colorHex: "#D97706"), 1);
-            AddCell(grid, CellText("BlockingSymbol", colorHex: "#DC2626"), 2);
+            AddCell(grid, StatusDotCell(!string.IsNullOrEmpty(row.WaitingSymbol), "#D97706"), 1);
+            AddCell(grid, StatusDotCell(!string.IsNullOrEmpty(row.BlockingSymbol), "#DC2626"), 2);
             AddCell(grid, CellText("SessionId"), 3);
             AddCell(grid, CellText("ConnectionId"), 4);
             AddCell(grid, CellText("TransactionId"), 5);

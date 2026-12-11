@@ -3,7 +3,7 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:loc="clr-namespace:Workspace1C.Localization"
         Icon="{StaticResource AppIcon}"
-        Height="560" Width="1080" MinHeight="400" MinWidth="820"
+        Height="560" Width="1000" MinHeight="400" MinWidth="820"
         WindowStartupLocation="CenterOwner"
         ShowInTaskbar="False"
         Background="{DynamicResource ContentBackgroundBrush}">
@@ -11,6 +11,16 @@
     <Window.Resources>
         <Style TargetType="TextBlock">
             <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}"/>
+        </Style>
+
+        <!-- issue #140 (1.0.1.84): глобальный стиль DataGrid (LightTheme/DarkTheme)
+             задаёт AlternatingRowBackground. WPF применяет его к чётным строкам как
+             локальное значение Background, и оно перекрывает триггер IsSelected стиля
+             строки — выделение чётных строк становилось невидимым. Для инспектора
+             чередование отключается: «зебру» рисует триггер локального RowStyle ниже. -->
+        <Style x:Key="ProcessesGridStyle" TargetType="DataGrid"
+               BasedOn="{StaticResource {x:Type DataGrid}}">
+            <Setter Property="AlternatingRowBackground" Value="{x:Null}"/>
         </Style>
 
         <!-- Вертикальное выравнивание содержимого ячеек по центру (как в MaintenanceCenterWindow). -->
@@ -41,18 +51,47 @@
                    Foreground="{DynamicResource TextSecondaryBrush}" Text="{Binding SummaryText}"/>
 
         <!-- Таблица процессов 1С -->
+        <!-- issue #134 (1.0.1.102): таблица явно фокусируемая — окно ставит в неё
+             клавиатурный фокус после загрузки данных и первого прохода разметки,
+             поэтому Ctrl+A/стрелки/Enter работают без клика мышью. -->
         <DataGrid x:Name="ProcessesGrid" Grid.Row="2"
+                  ScrollViewer.HorizontalScrollBarVisibility="Auto"
+                  Style="{StaticResource ProcessesGridStyle}"
+                  Focusable="True"
                   AutoGenerateColumns="False" IsReadOnly="True"
                   HeadersVisibility="Column" CanUserAddRows="False" CanUserDeleteRows="False"
-                  SelectionMode="Single" SelectionUnit="FullRow"
+                  SelectionMode="Extended" SelectionUnit="FullRow"
                   SelectedItem="{Binding SelectedRow, Mode=TwoWay}"
+                  SelectionChanged="OnGrid_SelectionChanged"
                   GridLinesVisibility="Horizontal"
                   RowHeight="38"
-                  AlternatingRowBackground="{DynamicResource CardBackgroundBrush}"
+                  AlternationCount="2"
                   BorderThickness="1" BorderBrush="{DynamicResource BorderBrush}"
-                  MouseDoubleClick="OnGrid_MouseDoubleClick">
+                  MouseDoubleClick="OnGrid_MouseDoubleClick"
+                  PreviewKeyDown="OnGrid_PreviewKeyDown">
+            <!-- issue #140 (1.0.1.84): зебра задаётся триггером локального RowStyle, а не
+                 AlternatingRowBackground. Локальный фон чередования перекрывал триггер
+                 IsSelected стиля строки, из-за чего выделение не было видно. Триггер
+                 IsSelected стоит последним и всегда перекрывает зебру и hover. -->
+            <DataGrid.RowStyle>
+                <Style TargetType="DataGridRow" BasedOn="{StaticResource {x:Type DataGridRow}}">
+                    <Style.Triggers>
+                        <Trigger Property="IsMouseOver" Value="True">
+                            <Setter Property="Background" Value="{DynamicResource ItemHoverBrush}"/>
+                        </Trigger>
+                        <Trigger Property="ItemsControl.AlternationIndex" Value="1">
+                            <Setter Property="Background" Value="{DynamicResource ZebraRowBrush}"/>
+                        </Trigger>
+                        <!-- Последним: выделение всегда перекрывает зебру и hover. -->
+                        <Trigger Property="IsSelected" Value="True">
+                            <Setter Property="Background" Value="{DynamicResource ItemSelectedBrush}"/>
+                            <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}"/>
+                        </Trigger>
+                    </Style.Triggers>
+                </Style>
+            </DataGrid.RowStyle>
             <DataGrid.CellStyle>
-                <Style TargetType="DataGridCell">
+                <Style TargetType="DataGridCell" BasedOn="{StaticResource {x:Type DataGridCell}}">
                     <Setter Property="VerticalContentAlignment" Value="Center"/>
                     <Setter Property="BorderThickness" Value="0"/>
                     <Setter Property="Padding" Value="0"/>
@@ -83,7 +122,7 @@
                 <DataGridTextColumn Width="*" Header="{loc:Loc ProcessInspector.StartTime}"
                                     Binding="{Binding StartTimeText}"
                                     ElementStyle="{StaticResource CenteredCellText}"/>
-                <DataGridTextColumn Width="70" Header="PID"
+                <DataGridTextColumn Width="70" Header="{loc:Loc ProcessInspector.Pid}"
                                     Binding="{Binding Pid}"
                                     ElementStyle="{StaticResource CenteredCellText}"/>
                 <DataGridTextColumn Width="1.6*" Header="{loc:Loc ProcessInspector.Connection}"
@@ -96,32 +135,43 @@
                                         CanUserSort="False">
                     <DataGridTemplateColumn.CellTemplate>
                         <DataTemplate>
-                            <TextBlock Text="{Binding KnownSymbol}" FontSize="14"
-                                       HorizontalAlignment="Center" VerticalAlignment="Center">
-                                <TextBlock.Style>
-                                    <Style TargetType="TextBlock">
-                                        <Setter Property="Foreground" Value="#94A3B8"/>
+                            <!-- P1b: значок-флаг — векторная иконка, не текстовые «●/○». -->
+                            <Path Width="16" Height="16" Stretch="Uniform"
+                                  HorizontalAlignment="Center" VerticalAlignment="Center">
+                                <Path.Style>
+                                    <Style TargetType="Path">
+                                        <Setter Property="Data" Value="{DynamicResource IconUnknown}"/>
+                                        <Setter Property="Fill" Value="{DynamicResource TextSecondaryBrush}"/>
                                         <Style.Triggers>
                                             <DataTrigger Binding="{Binding IsKnown}" Value="True">
-                                                <Setter Property="Foreground" Value="#22C55E"/>
+                                                <Setter Property="Data" Value="M2,8 L4,6 L7,9 L14,2 L16,4 L7,13 Z"/>
+                                                <Setter Property="Fill" Value="{DynamicResource SuccessBrush}"/>
                                             </DataTrigger>
                                         </Style.Triggers>
                                     </Style>
-                                </TextBlock.Style>
-                            </TextBlock>
+                                </Path.Style>
+                            </Path>
                         </DataTemplate>
                     </DataGridTemplateColumn.CellTemplate>
                 </DataGridTemplateColumn>
             </DataGrid.Columns>
         </DataGrid>
 
-        <!-- Кнопки: «Обновить», «Завершить процесс», «Закрыть» -->
+        <!-- Кнопки: «Колонки», «Обновить», «Завершить процесс», «Закрыть» -->
         <StackPanel Grid.Row="3" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,14,0,0">
+            <Button x:Name="ColumnsButton" Style="{StaticResource ModernButton}"
+                    Background="{DynamicResource ItemHoverBrush}" Padding="12,5" Margin="0,0,8,0"
+                    Click="OnColumns_Click">
+                <StackPanel Orientation="Horizontal">
+                    <TextBlock Text="▦" Margin="0,0,6,0" VerticalAlignment="Center"/>
+                    <TextBlock Text="{loc:Loc ProcessInspector.Columns}" VerticalAlignment="Center"/>
+                </StackPanel>
+            </Button>
             <Button x:Name="RefreshButton" Style="{StaticResource ModernButton}"
                     Background="{DynamicResource ItemHoverBrush}" Padding="12,5" Margin="0,0,8,0"
                     Click="OnRefresh_Click">
                 <StackPanel Orientation="Horizontal">
-                    <TextBlock Text="⟳" Margin="0,0,6,0" VerticalAlignment="Center"/>
+                    <Path Data="{DynamicResource IconRefresh}" Width="16" Height="16" Stretch="Uniform" Fill="{DynamicResource TextPrimaryBrush}" Margin="0,0,6,0" VerticalAlignment="Center"/>
                     <TextBlock Text="{loc:Loc ProcessInspector.Refresh}" VerticalAlignment="Center"/>
                 </StackPanel>
             </Button>
@@ -139,7 +189,7 @@
                     Foreground="{DynamicResource TextPrimaryBrush}"
                     Click="OnClose_Click">
                 <StackPanel Orientation="Horizontal">
-                    <TextBlock Text="✖" Margin="0,0,6,0" VerticalAlignment="Center"/>
+                    <Path Data="{DynamicResource IconClose}" Width="16" Height="16" Stretch="Uniform" Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" Margin="0,0,6,0" VerticalAlignment="Center"/>
                     <TextBlock Text="{loc:Loc Common.Close}" VerticalAlignment="Center"/>
                 </StackPanel>
             </Button>

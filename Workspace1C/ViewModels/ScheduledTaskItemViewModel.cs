@@ -98,6 +98,15 @@ public class ScheduledTaskItemViewModel : ViewModelBase
         ScheduledTaskKind.UpdateApp => LocalizationManager.T("Schedule.Kind.UpdateApp"),
         ScheduledTaskKind.PlatformUpdateCheck => LocalizationManager.T("Schedule.Kind.PlatformUpdateCheck"),
         ScheduledTaskKind.ConfigurationUpdateCheck => LocalizationManager.T("Schedule.Kind.ConfigurationUpdateCheck"),
+        ScheduledTaskKind.InstallExtension => LocalizationManager.T("Schedule.Kind.InstallExtension"),
+        ScheduledTaskKind.GitCommitConfig => LocalizationManager.T("Schedule.Kind.GitCommitConfig"),
+        ScheduledTaskKind.DbmsBackup => LocalizationManager.T("Schedule.Kind.DbmsBackup"),
+        ScheduledTaskKind.SettingsSync => LocalizationManager.T("Schedule.Kind.SettingsSync"),
+        ScheduledTaskKind.TestDeploy => LocalizationManager.T("Schedule.Kind.TestDeploy"),
+        ScheduledTaskKind.Pipeline => LocalizationManager.T("Schedule.Kind.Pipeline"),
+        ScheduledTaskKind.AutoTests => LocalizationManager.T("Schedule.Kind.AutoTests"),
+        ScheduledTaskKind.PerformanceSnapshot => LocalizationManager.T("Schedule.Kind.PerformanceSnapshot"),
+        ScheduledTaskKind.ScheduledReport => LocalizationManager.T("Schedule.Kind.ScheduledReport"),
         _ => LocalizationManager.T("Schedule.Kind.Backup")
     };
 

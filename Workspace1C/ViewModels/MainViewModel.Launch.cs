@@ -136,32 +136,36 @@ public partial class MainViewModel : ViewModelBase
         }
     }
 
-    private void LaunchEnterpriseWithAuth(object? parameter)
+    /// <summary>
+    /// Запуск с запросом авторизации (issue #48): платформа обязательно спрашивает имя
+    /// и пароль. Сохранённые учётные данные (общие и отдельные для режима) не
+    /// подставляются, а ключ <c>/WA-</c> отключает автовход по учётной записи ОС —
+    /// см. <see cref="OneCLauncher.RequestAuthPrompt"/>. Учётные данные базы не
+    /// меняются (раньше они временно очищались, и Предприятию всё равно уходили
+    /// отдельные учётные данные режима).
+    /// </summary>
+    private void LaunchWithAuth(LaunchKind kind)
     {
         if (SelectedInfobase is null) return;
         var ib = SelectedInfobase;
-        var conn = ib.Connection;
-        var savedUser = conn.User;
-        var savedPwd = conn.Password;
-        var savedAuth = conn.AuthenticationMode;
-        // Учётные данные очищаются на время запуска (чтобы платформа спросила их сама):
-        // pre-команда выполняется до фактического запуска, восстановление — в finally.
-        _ = LaunchWithAuthCoreAsync(ib, conn, savedUser, savedPwd, savedAuth);
+        var mode = kind == LaunchKind.Configurator ? OneCLaunchMode.Configurator : OneCLaunchMode.Enterprise;
+        _ = LaunchWithAuthCoreAsync(ib, mode);
     }
 
     /// <summary>
-    /// Ядро запуска с запросом авторизации: очистка учётных данных → pre-команда →
-    /// запуск → post-команда; прежние значения восстанавливаются всегда.
+    /// Ядро запуска с запросом авторизации: pre-команда → запуск с флагом запроса
+    /// авторизации → post-команда. Флаг ставится непосредственно перед запуском
+    /// (после pre-команды) и снимается в любом случае.
     /// </summary>
-    private async Task LaunchWithAuthCoreAsync(
-        Infobase ib, ConnectionSettings conn, string savedUser, string savedPwd, AuthenticationMode savedAuth)
+    private async Task LaunchWithAuthCoreAsync(Infobase ib, OneCLaunchMode mode)
     {
         try
         {
-            conn.User = string.Empty;
-            conn.Password = string.Empty;
-            conn.AuthenticationMode = AuthenticationMode.Prompt;
-            var ok = await RunScriptedLaunchAsync(ib, () => _launcher.Launch(ib, OneCLaunchMode.Enterprise));
+            var ok = await RunScriptedLaunchAsync(ib, () =>
+            {
+                OneCLauncher.RequestAuthPrompt(ib);
+                return _launcher.Launch(ib, mode);
+            });
             if (ok)
             {
                 ib.LastLaunchDate = DateTime.Now;
@@ -181,9 +185,7 @@ public partial class MainViewModel : ViewModelBase
         }
         finally
         {
-            conn.User = savedUser;
-            conn.Password = savedPwd;
-            conn.AuthenticationMode = savedAuth;
+            OneCLauncher.CancelAuthPrompt(ib);
         }
     }
 
@@ -234,10 +236,25 @@ public partial class MainViewModel : ViewModelBase
             var kind = ResolveLaunchKind(parameter);
             await RunPreLaunchScriptAsync(ib);
 
+            // Issue #156: фиксируем значения «Текущей сессии» ДО запуска — успешный
+            // запуск «Предприятия» расходует разовый override (S1), а история запуска
+            // должна показать фактически применённые клиент и разрядность.
+            var sessionClient = _sessionClientMode;
+            var sessionArch = _sessionArchitecture;
+
             bool ok;
             switch (kind)
             {
                 case LaunchKind.Configurator:
+                    // Issue #120: если окно Конфигуратора этой базы уже открыто —
+                    // активируем его вместо запуска нового экземпляра. Если окно
+                    // не найдено (флаг монитора устарел) или активация не удалась —
+                    // выполняется обычный запуск.
+                    if (await Task.Run(() => TryActivateConfiguratorWindow(ib)))
+                    {
+                        _logger.Info($"Активировано окно Конфигуратора базы «{ib.Name}» вместо запуска нового (issue #120)");
+                        return;
+                    }
                     ok = _launcher.Launch(ib, OneCLaunchMode.Configurator, runAsAdmin);
                     break;
                 case LaunchKind.Thin32:
@@ -262,11 +279,12 @@ public partial class MainViewModel : ViewModelBase
                 RunPostLaunchScript(ib);
                 var sessionDetails = string.Format(
                     LocalizationManager.T("Main.LaunchHistorySessionDetails"),
-                    _sessionClientMode, _sessionArchitecture);
+                    sessionClient, sessionArch);
                 ib.AddLaunchHistory(kind.ToString(), BuildLaunchDetails(sessionDetails, ib));
                 InfobasesView.Refresh();
                 Save();
-                _logger.Info($"Запущена база «{ib.Name}» ({kind}, клиент={_sessionClientMode}, арх={_sessionArchitecture})");
+                // issue #80: INFO направления «запуск баз» — через категорийный гейт CM_BASE_RUN + CM_ON.
+                Log.Info(LogCategory.BaseRun, $"Запущена база «{ib.Name}» ({kind}, клиент={_sessionClientMode}, арх={_sessionArchitecture})");
                 NotifyAfterLaunch();
             }
             else
@@ -348,10 +366,23 @@ public partial class MainViewModel : ViewModelBase
 
     /// <summary>
     /// Запуск 1С:Предприятие с учётом переключателей «Текущая сессия».
+    /// <para>
+    /// Issue #156: переопределение разовое — после успешного запуска «Предприятия»
+    /// значения возвращаются в «Авто» (S1), если скрепка отжата (S2). Сброс не
+    /// выполняется для «Конфигуратора» и явных Thin32/Thick32/Thin64/Thick64:
+    /// эти ветки в <see cref="LaunchCoreAsync"/> вообще не вызывают этот метод (S6).
+    /// </para>
+    /// <para>
+    /// Пути запуска: меню/контекстное меню/трей идут через этот метод — сброс
+    /// работает для них. Alt+N (<see cref="LaunchFavoriteByHotkeyCoreAsync"/>) и
+    /// групповой запуск (<see cref="ExecuteBatchLaunchCore"/>) вызывают лаунчер
+    /// напрямую, override не применяют — поэтому и сбрасывать там нечего.
+    /// </para>
     /// </summary>
     private bool LaunchEnterpriseWithSessionOverrides(Infobase ib, bool runAsAdmin = false)
     {
-        // Полностью «Авто» — стандартная логика по настройкам базы.
+        // Полностью «Авто» — стандартная логика по настройкам базы; переопределений
+        // нет, сбрасывать нечего (S5).
         if (_sessionClientMode == SessionClientMode.Auto &&
             _sessionArchitecture == SessionArchitectureMode.Auto)
         {
@@ -384,7 +415,45 @@ public partial class MainViewModel : ViewModelBase
             _ => null
         };
 
-        return _launcher.Launch(ib, OneCLaunchMode.Enterprise, client, runMode, arch, runAsAdmin);
+        var ok = _launcher.Launch(ib, OneCLaunchMode.Enterprise, client, runMode, arch, runAsAdmin);
+
+        // Issue #156 (S1/S6): разовый override расходуется только успешным запуском
+        // «Предприятия» и только при отжатой скрепке (S2). Две быстрые команды запуска
+        // безопасны: override фиксируется в момент вызова Launch, сброс идёт после старта.
+        if (SessionLaunchPolicy.ShouldResetAfterLaunch(
+                _sessionPinned, _sessionClientMode, _sessionArchitecture,
+                OneCLaunchMode.Enterprise, ok))
+        {
+            ResetSessionOverridesAfterLaunch();
+        }
+
+        return ok;
+    }
+
+    /// <summary>
+    /// Возвращает переключатели «Текущей сессии» в «Авто» после успешного запуска
+    /// «Предприятия» (issue #156, S1). Вызывать только после проверки
+    /// <see cref="SessionLaunchPolicy.ShouldResetAfterLaunch"/>; повторная проверка
+    /// внутри защищает от вызова из будущих путей запуска.
+    /// <para>
+    /// Индивидуальные настройки баз (<see cref="Infobase.LaunchMode"/>) не меняются
+    /// никогда (S5) — сбрасывается только runtime-переопределение сессии.
+    /// </para>
+    /// </summary>
+    private void ResetSessionOverridesAfterLaunch()
+    {
+        if (!SessionLaunchPolicy.ShouldResetAfterLaunch(
+                _sessionPinned, _sessionClientMode, _sessionArchitecture,
+                OneCLaunchMode.Enterprise, launchSucceeded: true))
+        {
+            return;
+        }
+
+        SessionClientMode = SessionClientMode.Auto;
+        SessionArchitecture = SessionArchitectureMode.Auto;
+        // Страховка (issue #156, R3): сеттер разрядности не срабатывает при равенстве
+        // значений, а в статике лаунчера могло остаться прежнее переопределение.
+        OneCLauncher.SessionArchitecture = SessionArchitectureMode.Auto;
     }
 
     /// <summary>Тип клиента из настройки базы (LaunchMode).</summary>
@@ -590,6 +659,13 @@ public partial class MainViewModel : ViewModelBase
         s.ShowFavoritesOnly = _showFavoritesOnly;
         // Отбор «Только запущенные» (issue #339).
         s.ShowRunningOnly = _showRunningOnly;
+        // Единый режим списка (issue #52): выбранная вкладка сохраняется автоматически.
+        // Старые флаги выше продолжают писаться для обратной совместимости.
+        s.ListMode = ListViewModes.ToSettingString(_listViewMode);
+        // Режим отображения группы «Мои программы» (issue #91).
+        s.CustomProgramsViewMode = _customProgramsViewMode;
+        // Флаг автопереноса «1С:Стартер» в группу (issue #91): ставится один раз.
+        s.CustomProgramsStarterMigrated = _customProgramsStarterMigrated;
         s.GroupByGroup = _groupByGroup;
         s.ShowEmptyGroups = _showEmptyGroups;
         s.Theme = _savedTheme;
@@ -611,6 +687,8 @@ public partial class MainViewModel : ViewModelBase
         s.CollapsedGroups = _collapsedGroups.ToList();
         s.InstalledPlatformVersions = _installedPlatformVersions;
         s.AdditionalPlatformSearchPaths = _additionalPlatformSearchPaths;
+        // Дополнительные корни кеша 1С (issue #109).
+        s.AdditionalCacheRoots = _additionalCacheRoots.ToList();
         s.NameColumnWidth = _nameColumnWidth;
         s.VersionColumnWidth = _versionColumnWidth;
         s.LaunchModeColumnWidth = _launchModeColumnWidth;
@@ -623,11 +701,17 @@ public partial class MainViewModel : ViewModelBase
         s.TitleSuffixEnabled = _titleSuffixEnabled;
         s.TitleSuffixTemplate = _titleSuffixTemplate;
         s.AllowMultipleInstances = _allowMultipleInstances;
-        s.CheckForUpdatesOnStartup = _checkForUpdatesOnStartup;
-        s.AutoUpdateEnabled = _autoUpdateEnabled;
+        // issue #116: режим обновления; устаревшие флаги синхронизируются внутри.
+        s.SetUpdateMode(_updateMode);
+        // issue #116 п.2 (v1.0.1.49): периодичность фоновой проверки обновлений.
+        s.UpdateCheckIntervalMinutes = AppSettings.NormalizeUpdateInterval(_updateCheckIntervalMinutes);
         s.ComConnectorNameTemplate = _comConnectorNameTemplate;
         s.ComDetectTimeoutMs = _comDetectTimeoutMs;
         s.AvailabilityTcpPrecheckEnabled = _tcpPrecheckEnabled;
+        // issue #143 (1.0.1.125): диагностика резервного копирования СУБД из UI.
+        s.DbmsBackupDiagnosticsEnabled = _dbmsBackupDiagnosticsEnabled;
+        // issue #197: подробное логирование создания ИБ из UI.
+        s.CreateInfobaseVerboseLogging = _createInfobaseVerboseLogging;
         s.MaxLaunchHistoryPerBase = _maxLaunchHistoryPerBase;
         s.ShowVersionColumn = _showVersionColumn;
         s.ShowConfigurationColumn = _showConfigurationColumn;
@@ -637,8 +721,9 @@ public partial class MainViewModel : ViewModelBase
         s.ActionsColumnWidth = _actionsColumnWidth;
         s.ShowRightPanelDetails = _showRightPanelDetails;
         s.ShowSessionLaunchPanel = _showSessionLaunchPanel;
-        s.SessionClientMode = _sessionClientMode.ToString();
-        s.SessionArchitecture = _sessionArchitecture.ToString();
+        // Issue #156 (S4): значения «Текущей сессии» в настройки не пишутся —
+        // устаревшие поля SessionClientMode/SessionArchitecture остаются как были
+        // (обратная совместимость чтения старых файлов), поведение от них не зависит.
         s.DefaultArchitecture = _defaultArchitecture;
         s.StatusShowConnectionPath = _statusShowConnectionPath;
         s.StatusShowArchitecture = _statusShowArchitecture;
@@ -654,6 +739,10 @@ public partial class MainViewModel : ViewModelBase
         s.ShowLastLaunchColumn = _showLastLaunchColumn;
         s.ShowSizeColumn = _showSizeColumn;
         s.ShowActionsColumn = _showActionsColumn;
+        s.ActionsHoverOnly = _actionsHoverOnly;
+        // Issue #130: линии сетки списка баз.
+        s.ShowHorizontalGridLines = _showHorizontalGridLines;
+        s.ShowVerticalGridLines = _showVerticalGridLines;
         s.SizeColumnWidth = _sizeColumnWidth;
         s.ShowModifiedColumn = _showModifiedColumn;
         s.ModifiedColumnWidth = _modifiedColumnWidth;
@@ -677,19 +766,54 @@ public partial class MainViewModel : ViewModelBase
         s.AddTimestampToExportFileName = _addTimestampToExportFileName;
         s.ExportTimestampFormat = _exportTimestampFormat;
         s.CloseToTray = _closeToTray;
+        // Тема приложения следует за режимом ОС (issue #108).
+        s.ThemeFollowsOs = _themeFollowsOs;
+        // Системный заголовок окна на Windows (issue #183): сохраняем и значение,
+        // и признак явного выбора, чтобы платформенный дефолт (системная рамка)
+        // не перекрывал решение пользователя при следующем запуске.
+        s.UseSystemTitleBar = _useSystemTitleBar;
+        s.SystemTitleBarConfigured = _systemTitleBarConfigured;
         s.AfterLaunchAction = _afterLaunchAction;
         s.ShowTrayIcon = _showTrayIcon;
         s.ShowSystemNotifications = _showSystemNotifications;
+        // issue #131: уведомления о длительных операциях. Флаги мониторинга режимов
+        // в окне не редактируются — сохраняем значения, прочитанные из профиля.
+        var existingLongOperation = s.LongOperationNotifications ?? new Models.LongOperationNotificationsSettings();
+        s.LongOperationNotifications = new Models.LongOperationNotificationsSettings
+        {
+            Enabled = _longOperationNotificationsEnabled,
+            Channel = LongOperationNotificationChannels.Normalize(_longOperationChannel),
+            TelegramTarget = _longOperationTelegramTarget ?? "",
+            ThresholdValue = _longOperationThresholdValue > 0 ? _longOperationThresholdValue : 30,
+            ThresholdUnit = LongOperationThresholdUnits.Normalize(_longOperationThresholdUnit),
+            MonitorEnterprise = existingLongOperation.MonitorEnterprise,
+            MonitorConfigurator = existingLongOperation.MonitorConfigurator
+        };
         s.CatchUpMissedTasks = _catchUpMissedTasks;
         s.MaintenanceFreeSpaceWarningGb = _maintenanceFreeSpaceWarningGb;
+        // Общий тип СУБД по умолчанию (issue #106, v1.0.1.73).
+        s.DefaultDbmsKind = _defaultDbmsKind;
         s.EscapeToTray = _escapeToTray;
         s.ConfirmCustomActions = _confirmCustomActions;
-        // Правка структуры меню «Утилиты» (issue #374).
+        // Правка структуры меню «Утилиты» (issue #374). Флаг инициализации (issue #146)
+        // отличает явное решение пользователя от «настройка ещё не сохранялась».
         s.UtilitiesMenuEditingEnabled = _utilitiesMenuEditingEnabled;
+        s.UtilitiesMenuEditingEnabledInitialized = true;
+        // Правка структуры меню трея (issue #62).
+        s.TrayMenuEditingEnabled = _trayMenuEditingEnabled;
+        // Правка структуры контекстного меню базы (issue #56).
+        s.ContextMenuEditingEnabled = _contextMenuEditingEnabled;
+        // Общая авторизация для всех ИБ (issue #57): прежняя (legacy) и раздельные
+        // по режимам запуска (Enterprise/Configurator).
+        s.CommonAuthorization = _commonAuthorization;
+        s.CommonEnterpriseAuth = _commonEnterpriseAuth;
+        s.CommonConfiguratorAuth = _commonConfiguratorAuth;
         s.CompactMode = _compactMode;
         s.ExplorerIntegrationEnabled = _explorerIntegrationEnabled;
         // Автозапуск при старте ОС (функция №31) и копия экрана (функция №30, Этап 8).
         s.AutoStartEnabled = _autoStartEnabled;
+        // «Сворачивать после запуска» (issue #198).
+        s.MinimizeOnStartup = _minimizeOnStartup;
         s.ScreenshotHotkey = _screenshotHotkey;
         s.ScreenshotSaveDirectory = _screenshotSaveDirectory;
         s.TemplateCatalogPaths = _templateCatalogPaths.ToList();
@@ -712,9 +836,13 @@ public partial class MainViewModel : ViewModelBase
         // Меню закладок (issue #356): настраиваемый хоткей, по умолчанию Ctrl+B.
         s.HotkeyBookmarksMenu = _hotkeyBookmarksMenu;
         s.HotkeySwitchUser = _hotkeySwitchUser;
+        // «Собрать диагностику» (issue #99, v1.0.1.23).
+        s.HotkeyCollectDiagnostics = _hotkeyCollectDiagnostics;
         s.HotkeyCheckUpdate = _hotkeyCheckUpdate;
         s.HotkeyActualReleases = _hotkeyActualReleases;
         s.HotkeyPlatformUpdate = _hotkeyPlatformUpdate;
+        // Глобальная горячая клавиша «показать главное окно» (issue #82).
+        s.GlobalShowWindowHotkey = _globalShowWindowHotkey;
         // Учётная запись ИТС (issue #333): выбранная запись справочника its_accounts.json
         // (пусто — «Основная»). Старые поля UpdatesLogin/UpdatesPassword не записываются —
         // они нужны только для однократной миграции в справочник.
@@ -725,6 +853,10 @@ public partial class MainViewModel : ViewModelBase
         // Администрирование ИБ (Этап 6, функция №29 + консоль серверов).
         s.HotkeyCheckIntegrity = _hotkeyCheckIntegrity;
         s.HotkeyServerConsole = _hotkeyServerConsole;
+        // Инспектор процессов 1С (issue #134, доработка ArtyoZ).
+        s.HotkeyProcessInspector = _hotkeyProcessInspector;
+        // Выбранная версия платформы для внешней консоли (issue #135).
+        s.ServerConsolePlatformVersion = _serverConsolePlatformVersion;
         // Управление службами (issue #11): хоткей по умолчанию Ctrl+Shift+S.
         s.HotkeyServices = _hotkeyServices;
         // Меню служб (issue #11, пункт 6): настраиваемый хоткей, по умолчанию Ctrl+Shift+Alt+S.
@@ -745,6 +877,10 @@ public partial class MainViewModel : ViewModelBase
         s.NoGroupIcon = _noGroupIcon;
         s.PinnedColor = _pinnedColor;
         s.PinnedIconColor = _pinnedIconColor;
+        // Доли цвета строки-папки (issue #145) сохраняются вместе с остальными
+        // настройками и применяются сразу при изменении.
+        s.GroupColorTintPercent = AppSettings.NormalizeGroupColorTintPercent(_groupColorTintPercent);
+        s.GroupColorHoverTintPercent = AppSettings.NormalizeGroupColorTintPercent(_groupColorHoverTintPercent);
         s.PinnedIcon = _pinnedIcon;
         s.FontFamily = _fontFamily;
         s.FontSize = _fontSize;
@@ -753,6 +889,9 @@ public partial class MainViewModel : ViewModelBase
         s.ElementFonts = _elementFonts;
         s.LastSelectedInfobaseId = _lastSelectedInfobaseId;
         s.LastSelectedGroupPath = _lastSelectedGroupPath;
+        // issue #187: где именно было выделение (Pinned/Home), чтобы после перезапуска
+        // восстановить нужную копию строки, а не всегда «Закреплённые».
+        s.LastSelectionScope = LastSelectionScope;
         s.CustomLaunchParameters = _customLaunchParameters.ToList();
         // Глобальное действие по двойному щелчку на базе (функция №28 StartManager).
         s.DefaultDoubleClickAction = _defaultDoubleClickAction;

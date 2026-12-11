@@ -57,14 +57,26 @@ public sealed class PendingUpdateStore
     /// обновления. Предыдущий маркер перезаписывается. Ошибки записи не всплывают —
     /// маркер сервисный, его потеря не должна ронять обновление.
     /// </summary>
-    public void Write(string version)
+    /// <param name="version">Целевая версия (тег релиза).</param>
+    /// <param name="releaseNotes">Описание изменений выпуска (issue #44): попадает в
+    /// уведомление «Приложение обновлено до версии X» после перезапуска.</param>
+    /// <param name="releaseUrl">Ссылка на страницу релиза.</param>
+    /// <param name="notifyOnNextStart">Показывать ли уведомление «Приложение обновлено»
+    /// после перезапуска (issue #116). Для обновлений, инициированных пользователем
+    /// вручную, уведомление не нужно — пользователь и так знает, что нажал «Обновить».</param>
+    public void Write(
+        string version, string? releaseNotes = null, string? releaseUrl = null,
+        bool notifyOnNextStart = true)
     {
         try
         {
             Directory.CreateDirectory(DataDirectory);
             var json = JsonSerializer.Serialize(new PendingUpdateMarker
             {
-                Version = version ?? string.Empty
+                Version = version ?? string.Empty,
+                ReleaseNotes = releaseNotes ?? string.Empty,
+                ReleaseUrl = releaseUrl ?? string.Empty,
+                NotifyOnNextStart = notifyOnNextStart
             });
             // Атомарная запись (как ServerListStore.Save): временный файл + замена.
             var tempPath = FilePath + ".tmp";
@@ -83,19 +95,26 @@ public sealed class PendingUpdateStore
     /// если маркера нет / файл повреждён. Вызывается при старте новой версии.
     /// Файл удаляется в любом случае, чтобы не копить устаревшие маркеры.
     /// </summary>
-    public string? ReadAndClear()
+    public string? ReadAndClear() => ReadMarkerAndClear()?.Version;
+
+    /// <summary>
+    /// Читает маркер целиком (версия, описание изменений, ссылка — issue #44) и
+    /// УДАЛЯЕТ файл. Возвращает null, если маркера нет, файл повреждён или версия
+    /// пуста. Маркер, записанный прежними версиями (только «Version»), читается
+    /// с пустым описанием.
+    /// </summary>
+    public PendingUpdateMarker? ReadMarkerAndClear()
     {
         try
         {
             if (!File.Exists(FilePath))
                 return null;
 
-            string? version = null;
+            PendingUpdateMarker? marker = null;
             try
             {
                 var json = File.ReadAllText(FilePath);
-                var marker = JsonSerializer.Deserialize<PendingUpdateMarker>(json);
-                version = marker?.Version;
+                marker = JsonSerializer.Deserialize<PendingUpdateMarker>(json);
             }
             catch
             {
@@ -106,7 +125,11 @@ public sealed class PendingUpdateStore
                 TryDelete(FilePath);
             }
 
-            return string.IsNullOrWhiteSpace(version) ? null : version;
+            if (marker is null || string.IsNullOrWhiteSpace(marker.Version))
+                return null;
+            marker.ReleaseNotes ??= string.Empty;
+            marker.ReleaseUrl ??= string.Empty;
+            return marker;
         }
         catch
         {
@@ -131,6 +154,17 @@ public sealed class PendingUpdateStore
         return NormalizeTag(markerVersion) == NormalizeTag(currentVersion);
     }
 
+    /// <summary>
+    /// Чистая функция решения по маркеру (issue #116): уведомление показывается,
+    /// только если обновление было фоновым (<see cref="PendingUpdateMarker.NotifyOnNextStart"/>)
+    /// и версия маркера совпала с запущенной. Ручное обновление («Обновить»/«Установить»)
+    /// уведомления после перезапуска не требует.
+    /// </summary>
+    public static bool ShouldNotifyForMarker(PendingUpdateMarker? marker, string? currentVersion)
+        => marker is not null
+           && marker.NotifyOnNextStart
+           && ShouldNotify(marker.Version, currentVersion);
+
     private static string NormalizeTag(string value)
     {
         var trimmed = value.Trim();
@@ -152,8 +186,22 @@ public sealed class PendingUpdateStore
 }
 
 /// <summary>Содержимое файла-маркера <c>pending_update.json</c>.</summary>
-internal sealed class PendingUpdateMarker
+public sealed class PendingUpdateMarker
 {
     /// <summary>Версия, до которой выполнено обновление (тег релиза).</summary>
     public string Version { get; set; } = string.Empty;
+
+    /// <summary>Описание изменений выпуска (issue #44); пусто у маркеров прежних версий.</summary>
+    public string? ReleaseNotes { get; set; } = string.Empty;
+
+    /// <summary>Ссылка на страницу релиза (issue #44).</summary>
+    public string? ReleaseUrl { get; set; } = string.Empty;
+
+    /// <summary>
+    /// Показывать ли уведомление «Приложение обновлено до версии X» после перезапуска
+    /// (issue #116). True — фоновое обновление (пользователь мог не знать о нём);
+    /// False — пользователь сам нажал «Обновить»/«Установить». У маркеров прежних
+    /// версий поле отсутствует и читается как true — прежнее поведение сохраняется.
+    /// </summary>
+    public bool NotifyOnNextStart { get; set; } = true;
 }

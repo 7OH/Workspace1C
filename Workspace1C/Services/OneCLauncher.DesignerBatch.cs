@@ -135,9 +135,9 @@ public static partial class OneCLauncher
     /// </summary>
     public static bool RunDesignerBatch(Infobase infobase, DesignerBatchOperation operation, string? outputPath = null,
         BackupCredential? credential = null, int? repositoryVersion = null, int? repositoryReportBegin = null,
-        int? repositoryReportEnd = null)
+        int? repositoryReportEnd = null, string? permissionCode = null)
         => RunDesignerBatch(infobase, operation, outputPath, credential, repositoryVersion,
-            repositoryReportBegin, repositoryReportEnd, out _);
+            repositoryReportBegin, repositoryReportEnd, permissionCode, out _);
 
     /// <summary>
     /// То же, что и основная перегрузка, но при отказе запуска в <paramref name="startError"/>
@@ -147,7 +147,28 @@ public static partial class OneCLauncher
     /// </summary>
     public static bool RunDesignerBatch(Infobase infobase, DesignerBatchOperation operation, string? outputPath,
         BackupCredential? credential, int? repositoryVersion, int? repositoryReportBegin,
-        int? repositoryReportEnd, out string? startError)
+        int? repositoryReportEnd, string? permissionCode, out string? startError)
+    {
+        var started = TryStartDesignerBatch(infobase, operation, outputPath, credential, repositoryVersion,
+            repositoryReportBegin, repositoryReportEnd, permissionCode, out startError);
+        if (!started)
+            WriteDesignerAudit(operation, infobase.Name, false);
+        return started;
+    }
+
+    private static void WriteDesignerAudit(DesignerBatchOperation operation, string target, bool success, string? source = null)
+    {
+        if (operation == DesignerBatchOperation.DumpIB)
+            Audit.AuditHub.Write(Audit.AuditActions.DtDump, target, success, source: source);
+        else if (operation == DesignerBatchOperation.LoadCfg)
+            Audit.AuditHub.Write(Audit.AuditActions.CfLoad, target, success, source: source);
+        else if (operation == DesignerBatchOperation.UnlockIB)
+            Audit.AuditHub.Write(Audit.AuditActions.SessionUnlock, target, success, source: source);
+    }
+
+    private static bool TryStartDesignerBatch(Infobase infobase, DesignerBatchOperation operation, string? outputPath,
+        BackupCredential? credential, int? repositoryVersion, int? repositoryReportBegin,
+        int? repositoryReportEnd, string? permissionCode, out string? startError)
     {
         startError = null;
         var arch = ResolveArchitecture(infobase.Architecture, infobase.PlatformVersion);
@@ -203,6 +224,18 @@ public static partial class OneCLauncher
                     GetLogger()?.Error(startError, ex);
                     return false;
                 }
+            }
+
+            // Issue #181: файл назначения уже открыт другой программой (например, .cf
+            // открыт на чтение/запись) — выгрузка перезапишет его только после закрытия.
+            // Понятное предупреждение вместо ошибки платформы на середине операции.
+            if (operation is DesignerBatchOperation.DumpIB or DesignerBatchOperation.DumpCfg &&
+                DesignerLockClassifier.IsFileLocked(outputPath))
+            {
+                startError = string.Format(
+                    LocalizationManager.T("Launcher.OutputFileLockedFormat"), outputPath);
+                GetLogger()?.Warn(startError);
+                return false;
             }
         }
         else if (operation is DesignerBatchOperation.RepositoryLock or DesignerBatchOperation.RepositoryUnlock)
@@ -299,7 +332,9 @@ public static partial class OneCLauncher
         // /Out — путь к временному логу, всегда системный GUID-файл, без пользовательских данных,
         // поэтому экранирование не требуется (вектора инъекции нет).
         var outLog = Path.Combine(Path.GetTempPath(), $"1c_batch_{Guid.NewGuid():N}.log");
-        var arguments = $"DESIGNER {connectionArg}{authArg} {opArg} /DisableStartupDialogs /DisableStartupMessages /Out\"{outLog}\"";
+        // Код разрешения «/UC"код"» (issue #106): Конфигуратор входит в базу с
+        // блокировкой начала сеансов (rac --sessions-deny=on + --permission-code).
+        var arguments = $"DESIGNER {connectionArg}{authArg} {opArg}{PermissionCodeArgument(permissionCode)} /DisableStartupDialogs /DisableStartupMessages /Out\"{outLog}\"";
 
         try
         {
@@ -378,6 +413,7 @@ public static partial class OneCLauncher
             return false;
 
         _activeBatchProcesses[token] = process;
+        var auditSource = Audit.AuditHub.CurrentSource;
         try
         {
             process.EnableRaisingEvents = true;
@@ -387,6 +423,7 @@ public static partial class OneCLauncher
                 // Читаем лог, определяем успех операции и формируем сообщение об ошибке.
                 try { CompleteDesignerBatch(process, info); }
                 catch { /* не должны ронять поток обработчика */ }
+                WriteDesignerAudit(info.Operation, info.InfobaseName, info.Success, auditSource);
                 // Оповещаем об окончании операции (индикатор выгрузки в главном окне).
                 DesignerBatchCompleted?.Invoke(null, info);
             };
@@ -400,6 +437,18 @@ public static partial class OneCLauncher
             return false;
         }
     }
+
+    /// <summary>
+    /// Ключ кода разрешения «/UC"код"» (issue #106, массовая загрузка cf через
+    /// Конфигуратор): Конфигуратор входит в базу с блокировкой начала сеансов
+    /// (rac «--sessions-deny=on --permission-code=код»). null/пусто — пустой
+    /// суффикс (опция не задана). Значение проверяется как значения операций
+    /// (кавычка в коде недопустима — см. IsSafeCliValue). Internal — юнит-тесты.
+    /// </summary>
+    internal static string PermissionCodeArgument(string? permissionCode)
+        => string.IsNullOrWhiteSpace(permissionCode) || !IsSafeCliValue(permissionCode!.Trim())
+            ? string.Empty
+            : $" /UC\"{permissionCode.Trim()}\"";
 
     /// <summary>
     /// По завершении процесса 1cv8 читает лог /Out, определяет успех операции
@@ -532,6 +581,108 @@ public static partial class OneCLauncher
     }
 
     /// <summary>
+    /// Завершает активную пакетную операцию DESIGNER для базы (issue #92, v1.0.1.28):
+    /// кнопка «Остановить» окна массовой выгрузки при движке «Конфигуратор» гасит
+    /// процесс 1cv8, а не оставляет его висеть. Процесс ищется по токену подключения
+    /// базы; возвращает true, если процесс был найден и завершён (или уже отсутствует).
+    /// <para>
+    /// Issue #92 (v1.0.1.30, репорт 7OH «остановить по-прежнему ничего не даёт»):
+    /// 1cv8.exe — ЛАУНЧЕР: родительский процесс, чей <see cref="Process"/>-объект
+    /// зарегистрирован в реестре, может уже завершиться, а фактическая работа идёт
+    /// в порождённом процессе 1cv8/1cv8x64, которого в реестре нет. Поэтому после
+    /// попытки погасить зарегистрированный процесс ДОПОЛНИТЕЛЬНО ищутся и гасятся
+    /// процессы DESIGNER этой базы по командной строке (как в
+    /// <see cref="IsConfiguratorRunningForBase"/>; <paramref name="outputPath"/>,
+    /// если задан, сужает поиск до нашей операции выгрузки — чужой конфигуратор
+    /// пользователя не затрагивается).
+    /// </para>
+    /// </summary>
+    public static bool TerminateBatchProcess(Infobase infobase, string? outputPath = null)
+    {
+        var token = GetBaseConnectionToken(infobase);
+        var killed = false;
+        if (!string.IsNullOrWhiteSpace(token) && _activeBatchProcesses.TryRemove(token, out var process) &&
+            process is not null)
+        {
+            try
+            {
+                if (!process.HasExited)
+                {
+                    process.Kill(entireProcessTree: true);
+                    process.WaitForExit(3000);
+                }
+                killed = true;
+            }
+            catch
+            {
+                // Лучшее усилие: процесс мог завершиться между проверкой и Kill —
+                // порождённые процессы догоняются поиском по командной строке ниже.
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(token))
+            return killed;
+        return killed | KillConfiguratorProcessesForBase(token, outputPath);
+    }
+
+    /// <summary>
+    /// Гасит процессы 1cv8/1cv8x64 с DESIGNER в командной строке, относящиеся к базе
+    /// <paramref name="baseToken"/> (и к <paramref name="outputPath"/>, если задан).
+    /// Issue #92 (v1.0.1.30): гасятся и порождённые 1cv8-лаунчером процессы, не
+    /// зарегистрированные в <see cref="_activeBatchProcesses"/>. Internal — юнит-тесты.
+    /// </summary>
+    internal static bool KillConfiguratorProcessesForBase(string baseToken, string? outputPath = null)
+    {
+        try
+        {
+            using var searcher = new ManagementObjectSearcher(
+                "SELECT ProcessId, CommandLine FROM Win32_Process " +
+                "WHERE Name='1cv8.exe' OR Name='1cv8x64.exe'");
+            var victims = new List<int>();
+            foreach (var obj in searcher.Get())
+            {
+                var cmd = obj["CommandLine"] as string ?? string.Empty;
+                if (!cmd.Contains("DESIGNER", StringComparison.OrdinalIgnoreCase) ||
+                    !cmd.Contains(baseToken, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                // Сужение до НАШЕЙ операции: чужой конфигуратор этой же базы не гасим.
+                if (!string.IsNullOrWhiteSpace(outputPath) &&
+                    !cmd.Contains(outputPath, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                var pidValue = obj["ProcessId"];
+                if (pidValue is null || !int.TryParse(pidValue.ToString(), out var pid) || pid <= 0)
+                    continue;
+                victims.Add(pid);
+            }
+
+            var killed = false;
+            foreach (var pid in victims)
+            {
+                try
+                {
+                    using var victim = Process.GetProcessById(pid);
+                    if (!victim.HasExited)
+                    {
+                        victim.Kill(entireProcessTree: true);
+                        victim.WaitForExit(3000);
+                    }
+                    killed = true;
+                }
+                catch
+                {
+                    // Процесс мог завершиться сам — пробуем следующих.
+                }
+            }
+            return killed;
+        }
+        catch
+        {
+            // WMI недоступен — лучшее усилие.
+            return false;
+        }
+    }
+
+    /// <summary>
     /// Проверяет блокировку запуска конфигуратора перед выгрузкой .dt/.cf или тестированием.
     /// Возвращает true, если запуск нужно заблокировать; <paramref name="reason"/> описывает причину.
     /// </summary>
@@ -556,6 +707,15 @@ public static partial class OneCLauncher
             return true;
         }
 
+        // 3. Файл базы занят другим процессом (issue #181): открыт конфигуратор/сеанс 1С
+        // с базой, но командную строку процесса прочитать не удалось (другой пользователь,
+        // WMI недоступен, 1CEStart) — для пакетной выгрузки база всё равно недоступна.
+        if (DesignerLockClassifier.IsInfobaseLocked(infobase))
+        {
+            reason = LocalizationManager.T("Launcher.BaseLockedFormat");
+            return true;
+        }
+
         return false;
     }
 
@@ -570,8 +730,10 @@ public static partial class OneCLauncher
             foreach (var obj in searcher.Get())
             {
                 var cmd = obj["CommandLine"] as string ?? string.Empty;
+                // Issue #181: сравнение токена базы терпимо к регистру, кавычкам,
+                // префиксу File= и клиент-серверной форме Srvr/Ref.
                 if (cmd.Contains("DESIGNER", StringComparison.OrdinalIgnoreCase) &&
-                    cmd.Contains(baseToken, StringComparison.OrdinalIgnoreCase))
+                    DesignerLockClassifier.CommandLineMatchesBase(cmd, baseToken))
                     return true;
             }
         }

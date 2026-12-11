@@ -46,6 +46,14 @@ public partial class NotificationChannelsWindow : Window
         OnScheduledCheck.IsChecked = s.NotifyOnScheduledTasks;
         OnUpdatesCheck.IsChecked = s.NotifyOnUpdates;
         OnlyProblemsCheck.IsChecked = s.OnlyProblems;
+
+        // Порог «свободно меньше N» (п.5 «Мониторинг лицензий», 1.0.0.87).
+        LicenseThresholdBox.Text = s.LicenseFreeThreshold.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        LicenseRepeatBox.Text = s.LicenseAlertRepeatHours.ToString(System.Globalization.CultureInfo.InvariantCulture);
+
+        // Прогноз диска под копиями (п.7 «История размеров», 1.0.0.89).
+        DiskForecastThresholdBox.Text = s.DiskForecastThresholdDays.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        DiskForecastRepeatBox.Text = s.DiskForecastAlertRepeatDays.ToString(System.Globalization.CultureInfo.InvariantCulture);
     }
 
     private NotificationChannelSettings Collect()
@@ -68,8 +76,24 @@ public partial class NotificationChannelsWindow : Window
             NotifyOnScheduledTasks = OnScheduledCheck.IsChecked == true,
             NotifyOnUpdates = OnUpdatesCheck.IsChecked == true,
             OnlyProblems = OnlyProblemsCheck.IsChecked == true,
+
+            // Порог «свободно меньше N» (п.5, 1.0.0.87): неотрицательное число, 0 — отключено.
+            LicenseFreeThreshold = ParseNonNegative(LicenseThresholdBox.Text, 0),
+            LicenseAlertRepeatHours = int.TryParse(LicenseRepeatBox.Text?.Trim(), out var repeat) && repeat > 0
+                ? repeat
+                : 24,
+
+            // Прогноз диска под копиями (п.7, 1.0.0.89): неотрицательное число, 0 — отключено.
+            DiskForecastThresholdDays = ParseNonNegative(DiskForecastThresholdBox.Text, 0),
+            DiskForecastAlertRepeatDays = int.TryParse(DiskForecastRepeatBox.Text?.Trim(), out var repeatDays) && repeatDays > 0
+                ? repeatDays
+                : 1,
         });
     }
+
+    private static int ParseNonNegative(string? text, int fallback) =>
+        int.TryParse(text, System.Globalization.NumberStyles.Integer,
+            System.Globalization.CultureInfo.InvariantCulture, out var v) && v >= 0 ? v : fallback;
 
     private static NotificationMessage TestMessage() => new()
     {

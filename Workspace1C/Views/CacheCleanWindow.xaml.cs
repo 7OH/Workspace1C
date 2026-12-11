@@ -1,4 +1,5 @@
 #if WINDOWS
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
@@ -17,6 +18,10 @@ namespace Workspace1C;
 public partial class CacheCleanWindow : Window
 {
     private readonly List<Infobase> _infobases;
+
+    // Базы, предвыбранные при открытии окна (issue #105): открытие «Очистить кэш»
+    // для выбранной группы — базы группы отмечены по умолчанию.
+    private readonly HashSet<Infobase> _preselected;
     private readonly Dictionary<CheckBox, Infobase> _baseChecks = new();
     private readonly Dictionary<CheckBox, Grid> _baseRows = new();
     private readonly Dictionary<Infobase, TextBlock> _programSizeTexts = new();
@@ -51,7 +56,8 @@ public partial class CacheCleanWindow : Window
     private readonly Dictionary<Infobase, long> _programBytes = new();
     private readonly Dictionary<Infobase, long> _userBytes = new();
     // Заголовки колонок, чтобы обновлять на них стрелку-индикатор направления сортировки.
-    private readonly List<TextBlock> _headerTexts = new();
+    // P1b: индикатор — векторная стрелка, а не текстовые «▲/▼».
+    private readonly List<(TextBlock Label, System.Windows.Shapes.Path Arrow)> _headerTexts = new();
 
     // Диагностика и показ ошибок (issues #195, #202): расчёт размера кеша выполняется
     // в фоновых потоках и может завершиться сбоем доступа к файловой системе или иным
@@ -63,6 +69,13 @@ public partial class CacheCleanWindow : Window
     // окна, чтобы не спамить модальными окнами при сбое сразу нескольких расчётов.
     private bool _sizeErrorReported;
 
+    // Состояние расчёта размеров кэша (issue #157): пока true — индикатор виден,
+    // кнопка «Очистить» недоступна, а размеры в ячейках не выглядят окончательными.
+    // Отмена выполняется по закрытию окна через _calculationCts.
+    private bool _isCalculating;
+    private CancellationTokenSource? _calculationCts;
+    private CacheSizeQueue? _baseQueue;
+
     // Состояние перетаскивания разделителя (как в главном окне).
     private bool _isResizing;
     private int _resizeColumn = -1;
@@ -72,10 +85,16 @@ public partial class CacheCleanWindow : Window
     /// <param name="infobases">Все доступные информационные базы.</param>
     /// <param name="initialKind">Изначально выбранный тип кэша.</param>
     /// <param name="defaultSelected">База, выбранная по умолчанию (например, выделенная в главном окне).</param>
-    public CacheCleanWindow(IEnumerable<Infobase> infobases, OneCCacheKind initialKind, Infobase? defaultSelected = null)
+    /// <param name="preselected">Базы, отмеченные по умолчанию ДО открытия (issue #105:
+    /// открытие «Очистить кэш» для выбранной группы — базы группы предвыбраны).</param>
+    public CacheCleanWindow(IEnumerable<Infobase> infobases, OneCCacheKind initialKind,
+        Infobase? defaultSelected = null, IEnumerable<Infobase>? preselected = null)
     {
         InitializeComponent();
         _infobases = infobases.ToList();
+        _preselected = preselected is null
+            ? new HashSet<Infobase>()
+            : new HashSet<Infobase>(preselected);
 
         LoadColumnWidths();
         BuildBasesList(defaultSelected);
@@ -94,7 +113,13 @@ public partial class CacheCleanWindow : Window
             ScrollToDefault();
             await RefreshCacheSizesAsync();
         };
-        Closing += (_, _) => SaveColumnWidths();
+        Closing += (_, _) =>
+        {
+            SaveColumnWidths();
+            // Issue #157: закрытие окна отменяет расчёт размеров. Токен проверяется
+            // между базами, исключение OperationCanceledException не логируется как ошибка.
+            CancelCalculation();
+        };
     }
 
     /// <summary>Загружает сохранённые ширины колонок из настроек приложения.</summary>
@@ -299,7 +324,7 @@ public partial class CacheCleanWindow : Window
             var check = new CheckBox
             {
                 Content = ib.Name,
-                IsChecked = ReferenceEquals(ib, defaultSelected),
+                IsChecked = ReferenceEquals(ib, defaultSelected) || _preselected.Contains(ib),
                 VerticalContentAlignment = VerticalAlignment.Center,
                 Style = checkStyle,
                 ToolTip = string.IsNullOrWhiteSpace(ib.ConnectionPathDisplay)
@@ -364,16 +389,32 @@ public partial class CacheCleanWindow : Window
             FontSize = 12,
             FontWeight = FontWeights.SemiBold,
             Foreground = brush,
-            HorizontalAlignment = align,
-            Margin = new Thickness(8, 0, 8, 0),
             VerticalAlignment = VerticalAlignment.Center,
-            TextTrimming = TextTrimming.CharacterEllipsis,
-            Cursor = Cursors.Hand
+            TextTrimming = TextTrimming.CharacterEllipsis
         };
-        block.MouseLeftButtonDown += (_, _) => OnHeaderClick(column);
-        Grid.SetColumn(block, column);
-        grid.Children.Add(block);
-        _headerTexts.Add(block);
+        var arrow = new System.Windows.Shapes.Path
+        {
+            Width = 12,
+            Height = 12,
+            Stretch = Stretch.Uniform,
+            Fill = brush,
+            Margin = new Thickness(4, 0, 0, 0),
+            VerticalAlignment = VerticalAlignment.Center,
+            Visibility = Visibility.Collapsed
+        };
+        var panel = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            HorizontalAlignment = align,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(8, 0, 8, 0),
+            Cursor = Cursors.Hand,
+            Children = { block, arrow }
+        };
+        panel.MouseLeftButtonDown += (_, _) => OnHeaderClick(column);
+        Grid.SetColumn(panel, column);
+        grid.Children.Add(panel);
+        _headerTexts.Add((block, arrow));
     }
 
     /// <summary>Обрабатывает клик по заголовку колонки: задаёт сортировку и направление (issue #215).</summary>
@@ -454,8 +495,14 @@ public partial class CacheCleanWindow : Window
         };
         for (var i = 0; i < _headerTexts.Count && i < labels.Length; i++)
         {
-            var suffix = i == _sortColumn ? (_sortDescending ? " ▼" : " ▲") : string.Empty;
-            _headerTexts[i].Text = labels[i] + suffix;
+            var (label, arrow) = _headerTexts[i];
+            label.Text = labels[i];
+            var active = i == _sortColumn;
+            arrow.Visibility = active ? Visibility.Visible : Visibility.Collapsed;
+            arrow.Data = active
+                ? Converters.IconKeyToGeometryConverter.ResolveGeometry(
+                    _sortDescending ? "IconArrowDown" : "IconArrowUp")
+                : null;
         }
     }
 
@@ -464,7 +511,9 @@ public partial class CacheCleanWindow : Window
     {
         return new TextBlock
         {
-            Text = "…",
+            // Issue #157: до готовности — прочерк, а не «0», чтобы ноль не выглядел
+            // окончательным результатом.
+            Text = LocalizationManager.T("CacheClean.NotCalculated"),
             FontSize = 12,
             Foreground = brush,
             HorizontalAlignment = HorizontalAlignment.Right,
@@ -507,6 +556,18 @@ public partial class CacheCleanWindow : Window
     {
         UpdateCount();
         UpdateCleanEnabled();
+        // Issue #109 (v1.0.1.56, 7OH): итог у галок типа кэша — сумма по ОТМЕЧЕННЫМ
+        // базам, пересчитывается при каждой смене отметок.
+        UpdateSelectedTotals();
+
+        // Issue #157: смена отметки не перезапускает расчёт, но поднимает приоритет
+        // ещё не посчитанной базы — она станет следующей в очереди.
+        if (_isCalculating
+            && sender is CheckBox { IsChecked: true } check
+            && _baseChecks.TryGetValue(check, out var infobase))
+        {
+            _baseQueue?.Prioritize(infobase);
+        }
     }
 
     private void OnCacheKindChanged(object sender, RoutedEventArgs e)
@@ -519,14 +580,35 @@ public partial class CacheCleanWindow : Window
 
     /// <summary>
     /// Вычисляет и отображает размеры программного и пользовательского кеша.
+    /// Итоговые строки у галок типа кэша показывают ИТОГО ПО ОТМЕЧЕННЫМ БАЗАМ
+    /// (issue #109, v1.0.1.56, 7OH) — то, что реально будет очищено; «честный»
+    /// общий объём корней (issue #109а) сохранён в подсказке при наведении на
+    /// итог. Строки по базам — только кэш этих баз.
     /// Расчёт выполняется в фоновом потоке, чтобы не блокировать интерфейс.
     /// </summary>
     private async Task RefreshCacheSizesAsync()
     {
-        ProgramCacheSizeText.Text = "…";
-        UserCacheSizeText.Text = "…";
-        foreach (var t in _programSizeTexts.Values) t.Text = "…";
-        foreach (var t in _userSizeTexts.Values) t.Text = "…";
+        // Issue #157: повторный вход игнорируется — _isCalculating служит барьером.
+        if (_isCalculating)
+            return;
+
+        _isCalculating = true;
+        _calculationCts?.Dispose();
+        _calculationCts = new CancellationTokenSource();
+        var token = _calculationCts.Token;
+
+        var notCalculated = LocalizationManager.T("CacheClean.NotCalculated");
+        ProgramCacheSizeText.Text = notCalculated;
+        UserCacheSizeText.Text = notCalculated;
+        OrphanCacheSizeText.Text = notCalculated;
+        _rootProgramTotal = null;
+        _rootUserTotal = null;
+        _programBytes.Clear();
+        _userBytes.Clear();
+        foreach (var t in _programSizeTexts.Values) t.Text = notCalculated;
+        foreach (var t in _userSizeTexts.Values) t.Text = notCalculated;
+        UpdateSelectedTotals();
+        UpdateCalculatingState(true);
 
         // Тип кеша читается ДО Task.Run: CurrentKind обращается к IsChecked переключателей,
         // а свойства элементов WPF доступны только из потока интерфейса. Вызов внутри лямбды
@@ -534,67 +616,259 @@ public partial class CacheCleanWindow : Window
         // размеры оставались бы многоточиями (issue #212). Так же сделано в RefreshOrphanSizeAsync.
         var kind = CurrentKind();
 
+        // Issue #157: приоритетный порядок — отмеченные базы считаются первыми,
+        // внутри групп сохраняется порядок основного списка. Порядок вынесен в
+        // чистый помощник CacheSizeCalculation.Order (общий для WPF и Avalonia).
+        var ordered = CacheSizeCalculation.Order(_infobases, IsSelectedForCalculation);
+        var progress = new CacheSizeProgress(ordered.Count);
+        _baseQueue = new CacheSizeQueue(ordered);
+        UpdateProgressStatus(progress);
+
         // Этапы считаются независимо, и каждый присваивает свой текст сразу по готовности,
         // чтобы отказ на одном шаге (например, orphan) не стирал уже посчитанные program/user
         // и не прерывал цикл по базам. Каждый этап логирует собственную ошибку (issue #212).
-        try
-        {
-            var program = await Task.Run(() => OneCCacheCleaner.GetSize(OneCCacheKind.Program, _infobases));
-            ProgramCacheSizeText.Text = FormatSize(program);
-        }
-        catch (Exception ex)
-        {
-            _logger.Error("Ошибка расчёта размера программного кеша", ex);
-            ShowSizeError();
-        }
+        // Issue #109 (v1.0.1.55): этапы запускаются ПАРАЛЛЕЛЬНО — раньше они шли строго
+        // последовательно, и «честный» общий объём (полный обход корней, у 7OH — минуты
+        // на перенесённом кэше) блокировал все остальные строки: окно «вообще не
+        // показывало размеры». Теперь каждая строка обновляется по готовности своего расчёта.
+        var programTask = Task.Run(() => OneCCacheCleaner.GetRootTotalSize(OneCCacheKind.Program));
+        var userTask = Task.Run(() => OneCCacheCleaner.GetRootTotalSize(OneCCacheKind.User));
+        var orphanTask = Task.Run(() => OneCCacheCleaner.GetOrphanSize(kind, _infobases));
+
+        // Issue #157: ограниченный параллелизм. Воркеры разбирают приоритетную очередь
+        // по одному, поэтому одновременно выполняется не более MaxConcurrency расчётов,
+        // а не 2 × N задач, как раньше.
+        var workerCount = Math.Min(CacheSizeCalculation.MaxConcurrency, ordered.Count);
+        var workers = new List<Task>(workerCount);
+        for (var i = 0; i < workerCount; i++)
+            workers.Add(Task.Run(() => CalculateBaseSizesAsync(progress, token)));
 
         try
-        {
-            var user = await Task.Run(() => OneCCacheCleaner.GetSize(OneCCacheKind.User, _infobases));
-            UserCacheSizeText.Text = FormatSize(user);
-        }
-        catch (Exception ex)
-        {
-            _logger.Error("Ошибка расчёта размера пользовательского кеша", ex);
-            ShowSizeError();
-        }
-
-        try
-        {
-            var orphans = await Task.Run(() => OneCCacheCleaner.GetOrphanSize(kind, _infobases));
-            OrphanCacheSizeText.Text = FormatSize(orphans);
-        }
-        catch (Exception ex)
-        {
-            _logger.Error("Ошибка расчёта размера остатков кеша", ex);
-            ShowSizeError();
-        }
-
-        foreach (var ib in _infobases)
         {
             try
             {
-                var p = await Task.Run(() => OneCCacheCleaner.GetSize(ib, OneCCacheKind.Program));
-                _programBytes[ib] = p;
-                if (_programSizeTexts.TryGetValue(ib, out var pt)) pt.Text = FormatSize(p);
+                // Честный общий объём (issue #109а): все каталоги корней, включая
+                // несопоставленные базе, — иначе «15 ГБ» на диске показывались «15 МБ».
+                // Показывается в подсказке итога по отмеченным (issue #109 v1.0.1.56).
+                var program = await programTask;
+                _rootProgramTotal = program;
+                SetRootTotalTooltip(ProgramCacheSizeText, program);
+            }
+            catch (Exception ex)
+            {
+                _logger.Error("Ошибка расчёта размера программного кеша", ex);
+                ShowSizeError();
+            }
+
+            try
+            {
+                // Честный общий объём (issue #109а) — см. комментарий к блоку «программный».
+                var user = await userTask;
+                _rootUserTotal = user;
+                SetRootTotalTooltip(UserCacheSizeText, user);
+            }
+            catch (Exception ex)
+            {
+                _logger.Error("Ошибка расчёта размера пользовательского кеша", ex);
+                ShowSizeError();
+            }
+
+            try
+            {
+                var orphans = await orphanTask;
+                OrphanCacheSizeText.Text = FormatSize(orphans);
+            }
+            catch (Exception ex)
+            {
+                _logger.Error("Ошибка расчёта размера остатков кеша", ex);
+                ShowSizeError();
+            }
+
+            await Task.WhenAll(workers);
+        }
+        catch (OperationCanceledException)
+        {
+            // Issue #157: закрытие окна отменяет расчёт. Отмена — штатное завершение,
+            // а не ошибка: не логируем и не показываем диалог.
+        }
+        finally
+        {
+            _baseQueue = null;
+            _isCalculating = false;
+            _calculationCts?.Dispose();
+            _calculationCts = null;
+            // Issue #157: индикатор скрывается, статус — «Размеры кэша рассчитаны».
+            // При отмене (закрытие окна) статус не меняем — окно уже уходит.
+            if (!token.IsCancellationRequested)
+                UpdateCalculatingState(false);
+            // В finally снимаем занятость и обновляем доступность кнопки, иначе окно
+            // «залипнет» после ошибки (риск R5).
+            UpdateCleanEnabled();
+        }
+    }
+
+    /// <summary>
+    /// Разбирает приоритетную очередь баз и считает размеры каждой. Выполняется
+    /// несколькими воркерами (не более <see cref="CacheSizeCalculation.MaxConcurrency"/>),
+    /// результаты отображаются по готовности базы, а не в порядке списка (issue #157).
+    /// Отмена проверяется между базами: внутри одной базы <c>GetSize</c> токен не
+    /// принимает — это допустимо и не блокирует закрытие окна.
+    /// </summary>
+    private async Task CalculateBaseSizesAsync(CacheSizeProgress progress, CancellationToken token)
+    {
+        var queue = _baseQueue;
+        if (queue is null)
+            return;
+
+        while (queue.TryDequeue(out var ib) && ib is not null)
+        {
+            token.ThrowIfCancellationRequested();
+
+            long? program = null;
+            long? user = null;
+
+            try
+            {
+                program = await Task.Run(() => OneCCacheCleaner.GetSize(ib, OneCCacheKind.Program), token);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
             }
             catch (Exception ex)
             {
                 _logger.Error("Ошибка расчёта размера программного кеша по базе", ex);
             }
 
+            token.ThrowIfCancellationRequested();
+
             try
             {
-                var u = await Task.Run(() => OneCCacheCleaner.GetSize(ib, OneCCacheKind.User));
-                _userBytes[ib] = u;
-                if (_userSizeTexts.TryGetValue(ib, out var ut)) ut.Text = FormatSize(u);
+                user = await Task.Run(() => OneCCacheCleaner.GetSize(ib, OneCCacheKind.User), token);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
             }
             catch (Exception ex)
             {
                 _logger.Error("Ошибка расчёта размера пользовательского кеша по базе", ex);
             }
+
+            // Все обновления UI — только в потоке диспетчера (риск R2, issue #212).
+            await Dispatcher.InvokeAsync(() =>
+            {
+                if (program is long p)
+                {
+                    _programBytes[ib] = p;
+                    if (_programSizeTexts.TryGetValue(ib, out var pt))
+                        pt.Text = FormatSize(p);
+                }
+                if (user is long u)
+                {
+                    _userBytes[ib] = u;
+                    if (_userSizeTexts.TryGetValue(ib, out var ut))
+                        ut.Text = FormatSize(u);
+                }
+                UpdateSelectedTotals();
+                progress.ReportCompleted();
+                UpdateProgressStatus(progress);
+            });
         }
     }
+
+    /// <summary>Выбрана ли база в списке (для приоритетного порядка расчёта, issue #157).</summary>
+    private bool IsSelectedForCalculation(Infobase infobase)
+    {
+        foreach (var kv in _baseChecks)
+        {
+            if (ReferenceEquals(kv.Value, infobase))
+                return kv.Key.IsChecked == true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Обновляет строку состояния расчёта по текущему прогрессу (issue #157).
+    /// Финальный текст «Размеры кэша рассчитаны» здесь не выставляется: пока полоса
+    /// прогресса видна, расчёт считается идущим (issue #157, 7OH). Готовность
+    /// показывает <see cref="UpdateCalculatingState"/> уже после скрытия полосы.
+    /// </summary>
+    private void UpdateProgressStatus(CacheSizeProgress progress)
+    {
+        SizesStatusText.Text = progress.IsComplete
+            ? LocalizationManager.T("CacheClean.Calculating")
+            : string.Format(LocalizationManager.T("CacheClean.CalculatingProgress"),
+                progress.Completed, progress.Total);
+    }
+
+    /// <summary>
+    /// Переключает состояние «идёт расчёт» (issue #157): индикатор и статус видны,
+    /// действия, требующие готовых размеров, недоступны.
+    /// </summary>
+    private void UpdateCalculatingState(bool calculating)
+    {
+        SizesProgressBar.IsIndeterminate = calculating;
+        SizesProgressBar.Visibility = calculating ? Visibility.Visible : Visibility.Collapsed;
+        SizesStatusText.Text = calculating
+            ? LocalizationManager.T("CacheClean.Calculating")
+            : LocalizationManager.T("CacheClean.CalculatingDone");
+        UpdateCleanEnabled();
+    }
+
+    /// <summary>Отменяет текущий расчёт размеров, если он идёт (закрытие окна, issue #157).</summary>
+    private void CancelCalculation()
+    {
+        try
+        {
+            _calculationCts?.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+            // Расчёт уже завершился и CTS освобождён — отменять нечего.
+        }
+    }
+
+    /// <summary>Честный общий объём корней программного кэша (для подсказки), null — ещё считается.</summary>
+    private long? _rootProgramTotal;
+
+    /// <summary>Честный общий объём корней пользовательского кэша (для подсказки), null — ещё считается.</summary>
+    private long? _rootUserTotal;
+
+    /// <summary>
+    /// Итог у галки типа кэша: сумма размеров кэша ОТМЕЧЕННЫХ баз
+    /// (issue #109, v1.0.1.56, 7OH). Пока у хоть одной отмеченной базы размер
+    /// ещё не готов — показывает прочерк, а не ноль (issue #157).
+    /// </summary>
+    private void UpdateSelectedTotals()
+    {
+        if (ProgramCacheCheck.IsChecked == true)
+            ProgramCacheSizeText.Text = SumSelectedSizes(_programBytes);
+        if (UserCacheCheck.IsChecked == true)
+            UserCacheSizeText.Text = SumSelectedSizes(_userBytes);
+    }
+
+    /// <summary>Сумма размеров отмеченных баз; прочерк, если хоть один размер ещё не готов.</summary>
+    private string SumSelectedSizes(Dictionary<Infobase, long> sizes)
+    {
+        long sum = 0;
+        foreach (var kv in _baseChecks)
+        {
+            if (kv.Key.IsChecked != true)
+                continue;
+            if (!sizes.TryGetValue(kv.Value, out var size))
+                return LocalizationManager.T("CacheClean.NotCalculated");
+            sum += size;
+        }
+        return FormatSize(sum);
+    }
+
+    /// <summary>
+    /// «Честный» общий объём корней кэша (включая кэш неопознанных баз) показывается
+    /// в подсказке при наведении на итог по отмеченным базам (issue #109 v1.0.1.56).
+    /// </summary>
+    private void SetRootTotalTooltip(System.Windows.Controls.TextBlock text, long total)
+        => text.ToolTip = string.Format(LocalizationManager.T("CacheClean.TotalRootsTooltip"), FormatSize(total));
 
     /// <summary>Возвращает тип кеша, выбранный в данный момент (по галкам программного/пользовательского).</summary>
     private OneCCacheKind CurrentKind()
@@ -614,7 +888,7 @@ public partial class CacheCleanWindow : Window
     private async Task RefreshOrphanSizeAsync()
     {
         var kind = CurrentKind();
-        OrphanCacheSizeText.Text = "…";
+        OrphanCacheSizeText.Text = LocalizationManager.T("CacheClean.NotCalculated");
         try
         {
             var orphans = await Task.Run(() => OneCCacheCleaner.GetOrphanSize(kind, _infobases));
@@ -663,7 +937,13 @@ public partial class CacheCleanWindow : Window
         var hasType = ProgramCacheCheck.IsChecked == true || UserCacheCheck.IsChecked == true;
         var hasBases = _baseChecks.Any(kv => kv.Key.IsChecked == true);
         var hasOrphans = OrphanCacheCheck.IsChecked == true;
-        CleanButton.IsEnabled = hasType && (hasBases || hasOrphans);
+        // Issue #157: до окончания расчёта размеров «Очистить» недоступна, иначе
+        // очистку можно запустить по нулям/прочеркам. «Отмена» и отметки баз остаются
+        // доступными — смена отметок поднимает приоритет ещё не посчитанных баз.
+        CleanButton.IsEnabled = !_isCalculating && hasType && (hasBases || hasOrphans);
+        CleanButton.ToolTip = _isCalculating
+            ? LocalizationManager.T("CacheClean.CleanBlockedTooltip")
+            : null;
     }
 
     private void OnClean_Click(object sender, RoutedEventArgs e)

@@ -53,11 +53,32 @@ namespace Workspace1C
             BlockJobsCheck.IsChecked = source.Connection.BlockScheduledJobs;
             PlatformBox.Text = BuildPlatformDisplay(source);
 
+            // Issue #202: «СУБД» предзаполняется из общей настройки «Тип СУБД по умолчанию»
+            // (при «не задан» остаётся прежнее значение поля — поведение не меняется).
+            DbmsBox.Text = DbmsDefaults.DropdownDefault(
+                AppServices.GetRequiredService<IInfobaseRepository>().LoadSettings().DefaultDbmsKind,
+                DbmsBox.Text);
+
             GroupPathBox.Text = string.IsNullOrWhiteSpace(_selectedGroupPath)
                 ? LocalizationManager.T("Connection.NoGroup")
                 : _selectedGroupPath;
 
             UpdateModeHint();
+            ApplyWorkAreaLimits();
+        }
+
+        /// <summary>
+        /// Высота окна не должна выходить за рабочую область монитора: на экранах
+        /// 768 px с масштабированием фиксированные 640 DIP почти не помещались
+        /// (форма длинная — 14 полей). Ограничение общее с другими диалогами
+        /// (<see cref="DialogWorkAreaPolicy"/>), содержимое прокручивается.
+        /// </summary>
+        private void ApplyWorkAreaLimits()
+        {
+            var workArea = SystemParameters.WorkArea;
+            MaxHeight = DialogWorkAreaPolicy.MaxHeight(workArea.Height);
+            MinHeight = DialogWorkAreaPolicy.ClampMinHeight(MinHeight, workArea.Height);
+            Height = DialogWorkAreaPolicy.ClampHeight(Height, MinHeight, workArea.Height);
         }
 
         /// <summary>
@@ -104,6 +125,12 @@ namespace Workspace1C
 
         private void UpdateModeHint()
         {
+            // Issue #70: RadioButton ModeFullRadio в XAML объявлен с IsChecked="True" и
+            // Checked="OnModeChanged"; во время InitializeComponent событие Checked может
+            // сработать раньше, чем будет создан TextBlock HintText (объявлен ниже по
+            // разметке), что приводило к NullReferenceException при открытии окна.
+            if (HintText is null)
+                return;
             var full = ModeFullRadio.IsChecked == true;
             HintText.Text = LocalizationManager.T(full
                 ? "CloneServer.ModeFullHint"

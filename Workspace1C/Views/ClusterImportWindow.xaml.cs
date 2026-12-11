@@ -25,6 +25,7 @@ namespace Workspace1C
     /// </summary>
     public partial class ClusterImportWindow : Window
     {
+        private readonly IRacClient _rac;
         private readonly ClusterImportViewModel _vm;
         private readonly IInfobaseRepository _repository;
 
@@ -51,6 +52,7 @@ namespace Workspace1C
             Guid? initialClusterId = null)
         {
             InitializeComponent();
+            _rac = rac;
             _repository = repository;
 
             _vm = new ClusterImportViewModel(
@@ -67,8 +69,16 @@ namespace Workspace1C
             BasesGrid.ItemsSource = _vm.Rows;
 
             _vm.PropertyChanged += OnVmPropertyChanged;
-            Closed += (_, _) => _vm.PropertyChanged -= OnVmPropertyChanged;
+            // Подсказка над кнопками зависит и от числа строк (issue #41, 1.0.0.61).
+            System.Collections.Specialized.NotifyCollectionChangedEventHandler onRows = (_, _) => UpdateCommandStates();
+            _vm.Rows.CollectionChanged += onRows;
+            Closed += (_, _) =>
+            {
+                _vm.PropertyChanged -= OnVmPropertyChanged;
+                _vm.Rows.CollectionChanged -= onRows;
+            };
             UpdateSummary();
+            UpdateCommandStates();
 
             // Открытие из окна «Серверы 1С»: выбранный сервер + автоподключение.
             if (initialServer is not null)
@@ -86,9 +96,20 @@ namespace Workspace1C
         private async void OnConnect_Click(object sender, RoutedEventArgs e)
         {
             // Пароль приходит из выбранной записи справочника (issue #27) — PasswordBox нет.
-            await _vm.ConnectAsync();
-            if (_vm.Clusters.Count > 0)
-                SaveRacSettings();
+            // Исключения не теряются (аудит гонок): ConnectAsync глотает ошибки rac,
+            // но сбои сохранения настроек и прочие сбои показываем пользователю.
+            try
+            {
+                await _vm.ConnectAsync();
+                if (_vm.Clusters.Count > 0)
+                    SaveRacSettings();
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(
+                    ex.Message,
+                    Title, MessageBoxButton.OK, MessageBoxImage.Error);
+            }
         }
 
         private void OnLoadBases_Click(object sender, RoutedEventArgs e) =>
@@ -114,8 +135,9 @@ namespace Workspace1C
 
         private void OnImport_Click(object sender, RoutedEventArgs e)
         {
-            _vm.ImportCommand.Execute(null);
-            if (_vm.SelectedBases.Count == 0)
+            // Проверка выбора ДО запуска команды (аудит гонок, синхронно с Avalonia-версией):
+            // команда выполняется только когда есть отмеченные новые базы.
+            if (_vm.ReadyToImportCount == 0)
             {
                 MessageBox.Show(
                     LocalizationManager.T("Selection.NothingSelected"),
@@ -123,6 +145,7 @@ namespace Workspace1C
                 return;
             }
 
+            _vm.ImportCommand.Execute(null);
             DialogResult = true;
             Close();
         }
@@ -148,6 +171,7 @@ namespace Workspace1C
                     UpdateCommandStates();
                     break;
                 case nameof(ClusterImportViewModel.ReadyToImportCount):
+                case nameof(ClusterImportViewModel.CheckedCount):
                 case nameof(ClusterImportViewModel.DuplicateCount):
                     UpdateSummary();
                     UpdateCommandStates();
@@ -170,6 +194,10 @@ namespace Workspace1C
             SelectNoneButton.IsEnabled = !busy;
             ImportButton.IsEnabled = !busy && _vm.ReadyToImportCount > 0;
             ProgressBar.Visibility = busy ? Visibility.Visible : Visibility.Collapsed;
+            // Причина недоступности кнопки «Импортировать» — над кнопками.
+            var hint = _vm.ActionHint;
+            ActionHintText.Text = hint;
+            ActionHintText.Visibility = string.IsNullOrEmpty(hint) ? Visibility.Collapsed : Visibility.Visible;
         }
 
         private void UpdateSummary()

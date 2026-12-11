@@ -44,10 +44,35 @@ public class ScriptScenarioEditViewModel : ViewModelBase
         new ScriptTokenHint("%connection.filePath%", "Script.TokenConnectionFilePath"),
         new ScriptTokenHint("%connection.webUrl%", "Script.TokenConnectionWebUrl"),
         new ScriptTokenHint("%connection.connectionString%", "Script.TokenConnectionString"),
+        // Логин и остальные свойства запуска (issue #67): резолвер понимает ВСЕ
+        // реквизиты базы динамически (%connection.<имя>%; решённый логин при общей
+        // авторизации issue #57 подставляется, когда у базы нет собственных данных).
+        new ScriptTokenHint("%connection.user%", "Script.TokenConnectionUser"),
         new ScriptTokenHint("%connection.password%", "Script.TokenConnectionPassword"),
+        new ScriptTokenHint("%connection.type%", "Script.TokenConnectionType"),
+        new ScriptTokenHint("%connection.port%", "Script.TokenConnectionPort"),
         new ScriptTokenHint("%password%", "Script.TokenPassword"),
+        new ScriptTokenHint("%id%", "Script.TokenBaseId"),
+        new ScriptTokenHint("%имягруппы%", "Script.TokenGroupName"),
         new ScriptTokenHint("%date%", "Script.TokenDate"),
         new ScriptTokenHint("%date:yyyyMMdd_HHmm%", "Script.TokenDateCustom"),
+        // Полные строки запуска и платформа (issue #67): токены из первого сообщения
+        // issue — «полная строка запуска, которую бы стартер подставил для текущей
+        // базы» (Предприятие/Конфигуратор), путь к файлу платформы и её версия.
+        new ScriptTokenHint("%full_launch_enterprise%", "Script.TokenFullLaunchEnterprise"),
+        new ScriptTokenHint("%full_launch_config%", "Script.TokenFullLaunchConfig"),
+        new ScriptTokenHint("%full_exe_name%", "Script.TokenFullExeName"),
+        new ScriptTokenHint("%platform_version%", "Script.TokenPlatformVersion"),
+        // Раздельная авторизация (issue #67, продолжение #57/#236): токены EnterpriseAuth и
+        // ConfiguratorAuth — пользователь «не может добраться до раздельной авторизации»
+        // («ConfiguratorAuth — напрочь отсутствует»). Пустая в базе авторизация (не задана
+        // или IsDefault) подставляет пусто — фактически используется авторизация базы/общая.
+        new ScriptTokenHint("%enterpriseauth.user%", "Script.TokenEnterpriseAuthUser"),
+        new ScriptTokenHint("%enterpriseauth.password%", "Script.TokenEnterpriseAuthPassword"),
+        new ScriptTokenHint("%enterpriseauth.mode%", "Script.TokenEnterpriseAuthMode"),
+        new ScriptTokenHint("%configuratorauth.user%", "Script.TokenConfiguratorAuthUser"),
+        new ScriptTokenHint("%configuratorauth.password%", "Script.TokenConfiguratorAuthPassword"),
+        new ScriptTokenHint("%configuratorauth.mode%", "Script.TokenConfiguratorAuthMode"),
         // Произвольные поля базы (issue #6): пример подстановки; номер может быть
         // любым (1..N по строкам таблицы «Произвольные поля» вкладки «Идентификатор»).
         new ScriptTokenHint("%Additional_1%", "Script.TokenAdditional")
@@ -171,12 +196,45 @@ public class ScriptScenarioEditViewModel : ViewModelBase
     /// обёртку выбранного интерпретатора (issue #308, п.9): превью отражает шелл
     /// сценария, включая разделитель «cd …» — «;» для PowerShell, «&&» для
     /// cmd/sh (issue #308, замечание @7OH).
+    /// <para>
+    /// <paramref name="launchContext"/> — уже собранный контекст платформы (issue #67,
+    /// производительность): окно редактора вычисляет его ОДИН раз на выбранную «базу
+    /// для примера» и передаёт в каждый пересчёт превью (не на каждое нажатие клавиши).
+    /// null — контекст резолвится здесь (прежнее поведение).
+    /// </para>
     /// </summary>
-    public static string BuildExampleCommandLine(ScriptScenario scenario, Infobase? infobase, DateTime? now = null)
+    public static string BuildExampleCommandLine(ScriptScenario scenario, Infobase? infobase, DateTime? now = null,
+        Services.ScriptLaunchContext? launchContext = null)
     {
-        var values = ScriptParameterResolver.BuildValueMap(infobase);
+        // Решённая авторизация (логин при общей авторизации, issue #57) — превью
+        // соответствует фактическому запуску; контекст платформы (полные строки запуска,
+        // exe, версия) — токены %full_launch_*%, %full_exe_name%, %platform_version% (issue #67).
+        var values = ScriptParameterResolver.BuildValueMap(
+            infobase, ResolvePreviewCredentials(infobase),
+            launchContext ?? Services.ScriptLaunchContextResolver.Resolve(infobase));
         // Сборка использует scenario.Shell: разделитель и обёртка соответствуют
         // выбранному интерпретатору; платформа — текущая (для режима «Авто»).
         return ScriptParameterResolver.BuildShellCommandLine(scenario, values, now, OperatingSystem.IsWindows());
+    }
+
+    /// <summary>
+    /// Логин/пароль, решённые для режима «1С:Предприятие» (общая авторизация
+    /// issue #57), для превью подстановок и диалога выбора переменной (issue #67).
+    /// null — аутентификация не «Логин+Пароль» (ОС или запрос платформы).
+    /// </summary>
+    private static (string? User, string? Password)? ResolvePreviewCredentials(Infobase? infobase)
+    {
+        if (infobase is null)
+            return null;
+
+        Services.InfobaseAuthResolver.Resolve(
+            infobase, Services.OneCLaunchMode.Enterprise,
+            out var authMode, out var authUser, out var authPassword,
+            Services.OneCLauncher.CommonEnterpriseAuthorization,
+            Services.OneCLauncher.CommonConfiguratorAuthorization,
+            Services.OneCLauncher.CommonAuthorization);
+        return authMode == Models.AuthenticationMode.Credentials
+            ? (authUser, authPassword)
+            : null;
     }
 }

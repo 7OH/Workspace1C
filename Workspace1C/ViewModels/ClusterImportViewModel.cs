@@ -37,6 +37,7 @@ public sealed class ClusterImportViewModel : ViewModelBase
     private string _statusText = string.Empty;
     private string _errorMessage = string.Empty;
     private int _readyToImportCount;
+    private int _checkedCount;
     private int _duplicateCount;
     private IReadOnlyList<Infobase> _selectedBases = Array.Empty<Infobase>();
     private bool _importCompleted;
@@ -205,6 +206,19 @@ public sealed class ClusterImportViewModel : ViewModelBase
     {
         get => _readyToImportCount;
         private set => SetProperty(ref _readyToImportCount, value);
+    }
+
+    /// <summary>
+    /// Число ВСЕХ отмеченных строк чеклиста (без фильтра дубликатов/пропусков, issue #41).
+    /// Используется для доступности кнопки «Мигрировать»: для миграции наличие базы
+    /// в списке приложения или причины пропуска при импорте не помеха — база переносится
+    /// (или копируется) в другой кластер как есть. Проверки «уже есть в приёмнике»
+    /// выполняются в диалоге миграции после выбора кластера назначения (1.0.0.52).
+    /// </summary>
+    public int CheckedCount
+    {
+        get => _checkedCount;
+        private set => SetProperty(ref _checkedCount, value);
     }
 
     /// <summary>Число дубликатов и пропущенных баз («уже есть в списке»).</summary>
@@ -609,7 +623,11 @@ public sealed class ClusterImportViewModel : ViewModelBase
         ImportCompleted = true;
     }
 
-    /// <summary>«Выделить все»: отметить все импортируемые строки (дубликаты не трогаем).</summary>
+    /// <summary>
+    /// «Выделить все»: отметить все импортируемые строки (дубликаты и пропущенные
+    /// базы не трогаем — импорт их и так пропускает, <see cref="ReadyToImportCount"/>
+    /// считает только новые).
+    /// </summary>
     public void SelectAll()
     {
         foreach (var row in Rows)
@@ -618,6 +636,26 @@ public sealed class ClusterImportViewModel : ViewModelBase
                 row.IsChecked = true;
         }
         UpdateSummary();
+    }
+
+    /// <summary>
+    /// Подсказка над кнопкой «Импортировать»: почему она недоступна. Пустая строка —
+    /// кнопка доступна или идёт запрос (виден индикатор занятости).
+    /// </summary>
+    public string ActionHint => BuildActionHint(IsBusy, Rows.Count, CheckedCount, ReadyToImportCount);
+
+    /// <summary>Чистая функция подсказки над кнопкой «Импортировать» (для тестов и обеих платформ).</summary>
+    public static string BuildActionHint(bool busy, int rowCount, int checkedCount, int readyToImportCount)
+    {
+        if (busy)
+            return string.Empty;
+        if (rowCount == 0)
+            return LocalizationManager.T("ClusterImport.Hint.NoBases");
+        if (checkedCount == 0)
+            return LocalizationManager.T("ClusterImport.Hint.NothingChecked");
+        if (readyToImportCount == 0)
+            return LocalizationManager.T("ClusterImport.Hint.ImportOnlyDuplicates");
+        return string.Empty;
     }
 
     /// <summary>«Снять все»: снять отметки со всех строк чеклиста.</summary>
@@ -736,7 +774,8 @@ public sealed class ClusterImportViewModel : ViewModelBase
             isChecked: skipReason is null,
             isDuplicate: isDuplicate,
             skipReason: skipReason,
-            tag: infobase);
+            tag: infobase,
+            source: source);
     }
 
     /// <summary>
@@ -779,6 +818,8 @@ public sealed class ClusterImportViewModel : ViewModelBase
     private void UpdateSummary()
     {
         ReadyToImportCount = Rows.Count(r => r.IsChecked && !r.IsDuplicate && string.IsNullOrEmpty(r.SkipReason));
+        // Для «Мигрировать» нужен общий счётчик отмеченных (без фильтра дублей, issue #41).
+        CheckedCount = Rows.Count(r => r.IsChecked);
         DuplicateCount = Rows.Count(r => r.IsDuplicate || !string.IsNullOrEmpty(r.SkipReason));
     }
 

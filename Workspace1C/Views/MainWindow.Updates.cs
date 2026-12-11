@@ -1,6 +1,9 @@
 #if WINDOWS
 using System.Windows;
+using System.Windows.Controls;
 using System.Windows.Input;
+using Workspace1C.Localization;
+using Workspace1C.Models;
 using Workspace1C.Services;
 
 namespace Workspace1C;
@@ -34,6 +37,185 @@ public partial class MainWindow
         try
         {
             var updateService = AppServices.GetRequiredService<UpdateService>();
+            await updateService.CheckForUpdatesManualAsync();
+        }
+        catch
+        {
+            // Внутренние ошибки уже показаны в UpdateService; здесь только страхуемся.
+        }
+    }
+
+    // ---- Подвал строки состояния: версия и ссылки обновления (issue #116) ----
+
+    /// <summary>
+    /// Инициализирует блок версии в подвале строки состояния (issue #116): текст
+    /// версии, подписка на смену состояния «доступна новая версия» службы обновления
+    /// и первичная расстановка видимости ссылок «Обновить»/«Проверить обновления».
+    /// Issue #129: при включённом «Считать версию прошлой» в подписи показываются
+    /// реальная сборка и эффективная (понижённая) версия — иначе непонятно, почему
+    /// проверка обновлений предлагает «обновление на текущую версию».
+    /// </summary>
+    private void InitializeFooterUpdateState()
+    {
+        RefreshFooterVersionText();
+
+        // Issue #129: переключение галки «Считать версию прошлой» (trace.json)
+        // должно сразу менять подпись версии и состояние значка — без перезапуска.
+        TraceFlags.SettingsSaved += OnTraceSettingsSaved;
+        Closed += (_, _) => TraceFlags.SettingsSaved -= OnTraceSettingsSaved;
+
+        try
+        {
+            var updateService = AppServices.TryGetService<UpdateService>();
+            if (updateService is not null)
+            {
+                updateService.AvailableReleaseChanged += OnAvailableReleaseChanged;
+                // Состояние «файл обновления скачан и готов к установке» (issue #116
+                // v1.0.1.58) меняется из той же фоновой загрузки — тот же обработчик.
+                updateService.ReadyStateChanged += OnAvailableReleaseChanged;
+                // Событие приходит из фоновой проверки (чужой поток) — обновляем UI
+                // через Dispatcher; первичное состояние расставляем отложенно,
+                // к этому моменту App успеет применить режим обновления.
+                Dispatcher.BeginInvoke(
+                    new Action(RefreshFooterUpdateState),
+                    System.Windows.Threading.DispatcherPriority.ApplicationIdle);
+            }
+        }
+        catch
+        {
+            // Состояние ссылок не критично: остаётся только версия.
+        }
+    }
+
+    /// <summary>
+    /// Обновляет подпись версии в подвале (issue #129): при включённом «Считать версию
+    /// прошлой» показываются реальная сборка и эффективная (понижённая) версия.
+    /// Вызывается при инициализации и после изменения флагов в <c>trace.json</c>.
+    /// </summary>
+    private void RefreshFooterVersionText()
+    {
+        try
+        {
+            FooterVersionText.Text = "v" + EffectiveVersionService.FormatVersionForDisplay(
+                VersionInfo.Display(),
+                EffectiveVersionService.CurrentForUpdates,
+                LocalizationManager.T("Common.VersionEffective"));
+        }
+        catch
+        {
+            // Подпись версии не критична для работы окна.
+        }
+    }
+
+    /// <summary>
+    /// Реакция на сохранение флагов диагностики (issue #129): при смене
+    /// <see cref="TraceFlags.PrevVersionFlag"/> пересчитываем версию и значок.
+    /// </summary>
+    private void OnTraceSettingsSaved(TraceSettingsSavedEventArgs args)
+    {
+        if (args is null || !args.Contains(TraceFlags.PrevVersionFlag))
+            return;
+        try
+        {
+            Dispatcher.BeginInvoke(
+                new Action(RefreshFooterUpdateState),
+                System.Windows.Threading.DispatcherPriority.Background);
+        }
+        catch
+        {
+            // Окно уже закрывается — обновлять нечего.
+        }
+    }
+
+    /// <summary>Обработчик смены «доступна новая версия» в службе обновления (issue #116).</summary>
+    private void OnAvailableReleaseChanged()
+        => Dispatcher.Invoke(RefreshFooterUpdateState);
+
+    /// <summary>
+    /// Расставляет состояния значка обновления в статус-баре (issue #116).
+    /// С v1.0.1.61 значок виден во <b>всех</b> режимах обновления: в авто-режимах
+    /// без доступного релиза он больше не скрывается, поэтому ручная проверка
+    /// доступна всегда. Состояния: стрелки синхронизации — релиза нет и файл
+    /// ещё не готов; значок «внимание» (восклицательный знак в треугольнике)
+    /// в акцентном цвете — есть доступный релиз (issue #116 v1.0.1.54: жирные
+    /// красные «!!!» вводили в заблуждение — красный «!!» в логах означает
+    /// серьёзные ошибки); зелёная галочка — файл скачан и готов к установке
+    /// (issue #116 v1.0.1.58). Tooltip меняется вместе с состоянием; клик —
+    /// единая ручная проверка.
+    /// </summary>
+    private void RefreshFooterUpdateState()
+    {
+        // Issue #129: подпись версии тоже зависит от «Считать версию прошлой».
+        RefreshFooterVersionText();
+
+        try
+        {
+            var updateService = AppServices.TryGetService<UpdateService>();
+            if (updateService is null)
+                return;
+
+            // Состояние «файл обновления скачан и готов к установке» (issue #116,
+            // v1.0.1.58): зелёная галочка вместо «внимания», клик — сразу диалог
+            // установки готового файла (без сетевой проверки). Issue #116 (17.11.2026):
+            // готовым считается только файл ДОСТУПНОГО релиза — пока в фоне качается
+            // более новая версия, старый скачанный файл не показываем как готовый.
+            var isReady = updateService.IsReadyFor(updateService.AvailableRelease);
+            var hasRelease = updateService.AvailableRelease is not null;
+            // v1.0.1.61: видимость значка больше не зависит от режима обновления —
+            // в авто-режимах без релиза он тоже доступен для ручной проверки.
+            var state = FooterUpdateIndicatorState.Resolve(updateService.Mode, hasRelease, isReady);
+
+            FooterUpdateIcon.Visibility = state.IsVisible ? Visibility.Visible : Visibility.Collapsed;
+            FooterUpdateSyncIcon.Visibility = state.ShowSyncIcon ? Visibility.Visible : Visibility.Collapsed;
+            FooterUpdateWarnIcon.Visibility = state.ShowWarningIcon ? Visibility.Visible : Visibility.Collapsed;
+            FooterUpdateReadyIcon.Visibility = state.ShowReadyIcon ? Visibility.Visible : Visibility.Collapsed;
+
+            FooterUpdateIcon.ToolTip = isReady
+                ? string.Format(
+                    LocalizationManager.T("Main.Footer.UpdateReadyTooltip"),
+                    updateService.ReadyRelease!.TagName)
+                : hasRelease
+                    ? string.Format(
+                        LocalizationManager.T("Main.Footer.UpdateAvailableTooltip"),
+                        updateService.AvailableRelease!.TagName)
+                    : (object)LocalizationManager.T("Main.Footer.CheckUpdates");
+        }
+        catch
+        {
+            // Состояние значка не критично: остаётся только версия.
+        }
+    }
+
+    /// <summary>Клик по версии в подвале — окно «Что нового» (issue #116).</summary>
+    private void OnFooterVersionClick(object sender, MouseButtonEventArgs e)
+    {
+        try
+        {
+            var settings = AppServices.GetRequiredService<IInfobaseRepository>().LoadSettings();
+            var dialog = new WhatsNewWindow(settings) { Owner = this };
+            dialog.ShowDialog();
+        }
+        catch
+        {
+            // Диалог не должен ронять приложение.
+        }
+    }
+
+    /// <summary>Клик по значку обновления в подвале — та же ручная проверка, что и в
+    /// «О программе»: она откроет диалог обновления для доступного релиза
+    /// (issue #116, п.3 v1.0.1.50).</summary>
+    private async void OnFooterUpdateIconClick(object sender, MouseButtonEventArgs e)
+    {
+        try
+        {
+            var updateService = AppServices.GetRequiredService<UpdateService>();
+            // Issue #116: готовый файл — только у ДОСТУПНОГО релиза, иначе проверяем новую.
+            if (updateService.IsReadyFor(updateService.ReadyRelease)
+                && updateService.IsReadyFor(updateService.AvailableRelease))
+            {
+                updateService.ShowReadyInstallDialog();
+                return;
+            }
             await updateService.CheckForUpdatesManualAsync();
         }
         catch
@@ -93,6 +275,49 @@ public partial class MainWindow
         // меню корректно раскрыться — заголовки, иконки и команды видны.
         Dispatcher.BeginInvoke(
             new Action(() => menu.IsOpen = true),
+            System.Windows.Threading.DispatcherPriority.Input);
+    }
+
+    /// <summary>
+    /// Клик по кнопке сценарного раздела (навигация 1.0.1.99): открывает меню только
+    /// этого раздела — «Серверы», «Обслуживание», «Инструменты» или «Ещё».
+    /// Меню строится динамически и открывается отложенно, как и «Утилиты» (issue #282).
+    /// </summary>
+    private void OnSectionMenuButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not System.Windows.Controls.Button btn)
+            return;
+        if (btn.Tag is not string section || string.IsNullOrWhiteSpace(section))
+            return;
+
+        var menu = BuildUtilitiesMenu(section);
+        menu.PlacementTarget = btn;
+        menu.Placement = System.Windows.Controls.Primitives.PlacementMode.Bottom;
+        menu.DataContext = DataContext;
+
+        // Навигация 1.0.1.99: не допускаем одновременного открытия двух меню разделов.
+        // Перед показом нового закрываем ранее открытое меню раздела (если оно ещё живо),
+        // а ссылку обнуляем по событию Closed. Само открытие остаётся отложенным (issue #282).
+        if (_openSectionMenu is not null && !ReferenceEquals(_openSectionMenu, menu))
+        {
+            _openSectionMenu.IsOpen = false;
+            _openSectionMenu = null;
+        }
+        menu.Closed += (_, _) =>
+        {
+            if (ReferenceEquals(_openSectionMenu, menu))
+                _openSectionMenu = null;
+        };
+        _openSectionMenu = menu;
+
+        Dispatcher.BeginInvoke(
+            new Action(() =>
+            {
+                // Если до отложенного показа уже открыли другое меню раздела — устаревшее
+                // не показываем, иначе на экране оказались бы два меню одновременно.
+                if (ReferenceEquals(_openSectionMenu, menu))
+                    menu.IsOpen = true;
+            }),
             System.Windows.Threading.DispatcherPriority.Input);
     }
 

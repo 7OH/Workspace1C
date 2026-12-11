@@ -94,9 +94,10 @@ namespace Workspace1C
 
             // «Обновить выбранные» + «Закрыть».
             var closeButton = BuildCloseButton();
+            // Акцентная кнопка: текст и значок — TextOnAccentBrush (аудит UI P0-1).
             _updateButton.Content = IconHelper.IconAndText("IconCloudDownload",
-                LocalizationManager.T("RepoUpdate.UpdateSelected"), 16, "ButtonTextBrush");
-            _updateButton.Styled(ControlThemes.ModernButton);
+                LocalizationManager.T("RepoUpdate.UpdateSelected"), 16, "TextOnAccentBrush");
+            _updateButton.Styled(ControlThemes.DialogConfirmButton);
             _updateButton.Width = 200;
             _updateButton.IsDefault = true;
             _updateButton.Click += async (_, _) => await RunAsyncSafe();
@@ -107,7 +108,7 @@ namespace Workspace1C
                 HorizontalAlignment = HorizontalAlignment.Right,
                 Spacing = 8,
                 Margin = new Thickness(0, 16, 0, 0),
-                Children = { closeButton, _updateButton }
+                Children = { _updateButton, closeButton } // issue #98: «Закрыть» последней
             };
 
             var grid = new Grid

@@ -1,6 +1,7 @@
 #if LINUX
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Controls.Primitives;
 using Avalonia.Data;
 using Avalonia.Layout;
 using Avalonia.Media;
@@ -108,7 +109,13 @@ namespace Workspace1C
                 VerticalAlignment = VerticalAlignment.Center,
                 [!TextBlock.TextProperty] = new Binding(nameof(RacInfobasePropertiesViewModel.Name))
             };
-            var refresh = new Button { Content = "⟳ " + T("ServerMonitor.Refresh"), Height = 32, HorizontalAlignment = HorizontalAlignment.Right };
+            var refresh = new Button
+            {
+                Content = IconHelper.IconAndText("IconRefresh", T("ServerMonitor.Refresh"),
+                    UiMetrics.IconControl, "TextPrimaryBrush"),
+                Height = 32,
+                HorizontalAlignment = HorizontalAlignment.Right
+            };
             refresh.Styled(ControlThemes.ModernButton);
             ToolTip.SetTip(refresh, T("ServerMonitor.Infobase.Props.RefreshHint"));
             refresh.Click += async (_, _) => await _vm.RefreshAsync();
@@ -117,7 +124,7 @@ namespace Workspace1C
             root.Children.Add(header);
 
             // Кнопки внизу.
-            var save = new Button { Content = T("Updates.Save"), Width = 130, Height = 36, IsDefault = true };
+            var save = new Button { Content = T("Common.Save"), Width = 130, Height = 36, IsDefault = true };
             save.Styled(ControlThemes.DialogConfirmButton);
             save.Click += (_, _) => OnSave();
             var cancel = BuildCancelActionButton(120);
@@ -145,9 +152,20 @@ namespace Workspace1C
                 Margin = new Thickness(0, 8, 0, 0),
                 [!TextBlock.TextProperty] = new Binding(nameof(RacInfobasePropertiesViewModel.StatusText))
             };
-            void UpdateStatusColor() => status.Foreground = _vm.StatusIsError
-                ? new SolidColorBrush(Color.Parse("#DC2626"))
-                : null;
+            // Ошибка — на семантической кисти темы (аудит UI, п. 2.9).
+            void UpdateStatusColor()
+            {
+                if (!_vm.StatusIsError)
+                {
+                    status.Foreground = null;
+                    return;
+                }
+                status.Foreground = Avalonia.Application.Current?
+                        .TryGetResource("ErrorBrush", Avalonia.Styling.ThemeVariant.Default, out var resource) == true
+                    && resource is Avalonia.Media.IBrush errorBrush
+                        ? errorBrush
+                        : new SolidColorBrush(Color.Parse("#DC2626"));
+            }
             _vm.PropertyChanged += (_, e) =>
             {
                 if (e.PropertyName == nameof(RacInfobasePropertiesViewModel.StatusIsError))
@@ -273,15 +291,27 @@ namespace Workspace1C
             {
                 Header = T("ServerMonitor.Infobase.Props.Tab.Settings"),
                 Padding = new Thickness(14, 6),
-                FontSize = 12.5,
-                Content = new ScrollViewer { Content = settingsPanel }
+                FontSize = ThemeManager.FontSizeBody,
+                Content = new ScrollViewer
+                {
+                    Content = settingsPanel,
+                    // Горизонтальная полоса - fallback (issue #55): при узком окне
+                    // содержимое вкладки не обрезается правым краем.
+                    VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                    HorizontalScrollBarVisibility = ScrollBarVisibility.Auto
+                }
             });
             tabs.Items.Add(new TabItem
             {
                 Header = T("ServerMonitor.Infobase.Props.Tab.Basic"),
                 Padding = new Thickness(14, 6),
-                FontSize = 12.5,
-                Content = new ScrollViewer { Content = basicPanel }
+                FontSize = ThemeManager.FontSizeBody,
+                Content = new ScrollViewer
+                {
+                    Content = basicPanel,
+                    VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                    HorizontalScrollBarVisibility = ScrollBarVisibility.Auto
+                }
             });
             root.Children.Add(tabs);
             return root;
@@ -302,14 +332,20 @@ namespace Workspace1C
 
         // ===================== Построители =====================
 
-        private static TextBlock Label(string text) => new()
+        private static TextBlock Label(string text)
         {
-            Text = text,
-            FontSize = 12,
-            FontWeight = FontWeight.SemiBold,
-            // Компактнее (issue #3, 1.0.0.14): часть полей не помещалась по высоте.
-            Margin = new Thickness(0, 4, 0, 2)
-        };
+            var block = new TextBlock
+            {
+                Text = text,
+                FontSize = 12,
+                FontWeight = FontWeight.SemiBold,
+                // Компактнее (issue #3, 1.0.0.14): часть полей не помещалась по высоте.
+                Margin = new Thickness(0, 4, 0, 2)
+            };
+            // Issue #61: подпись поля формы — единая кисть FormLabelBrush.
+            Themes.ThemeBrushes.Bind(block, TextBlock.ForegroundProperty, "FormLabelBrush");
+            return block;
+        }
 
         private static TextBox Text(string path, bool readOnly = false)
         {
@@ -378,7 +414,7 @@ namespace Workspace1C
             var border = new Border
             {
                 BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(6),
+                CornerRadius = new CornerRadius(8),
                 Padding = new Thickness(10, 2, 10, 8),
                 Child = content
             };

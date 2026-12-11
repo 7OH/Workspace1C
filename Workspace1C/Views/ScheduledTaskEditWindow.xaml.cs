@@ -205,16 +205,25 @@ public partial class ScheduledTaskEditWindow : Window
     private void ApplyKindVisibility()
     {
         var kind = SelectedKind;
-        var needsScenario = kind is ScheduledTaskKind.Backup or ScheduledTaskKind.BackupThenUpdateConfig;
+        var needsScenario = kind is ScheduledTaskKind.Backup
+            or ScheduledTaskKind.BackupThenUpdateConfig
+            or ScheduledTaskKind.TestDeploy;
         var needsInfobase = kind is ScheduledTaskKind.Backup
             or ScheduledTaskKind.UpdateConfig
             or ScheduledTaskKind.BackupThenUpdateConfig
-            or ScheduledTaskKind.CheckIntegrity;
-        var needsCfg = kind is ScheduledTaskKind.UpdateConfig or ScheduledTaskKind.BackupThenUpdateConfig;
+            or ScheduledTaskKind.CheckIntegrity
+            or ScheduledTaskKind.InstallExtension
+            or ScheduledTaskKind.GitCommitConfig
+            or ScheduledTaskKind.DbmsBackup;
+        var needsCfg = kind is ScheduledTaskKind.UpdateConfig or ScheduledTaskKind.BackupThenUpdateConfig
+            or ScheduledTaskKind.InstallExtension;
         var needsPlatformCheck = kind is ScheduledTaskKind.PlatformUpdateCheck;
         var needsConfigCheck = kind is ScheduledTaskKind.ConfigurationUpdateCheck;
 
         ScenarioPanel.Visibility = needsScenario ? Visibility.Visible : Visibility.Collapsed;
+        // Кнопка «Сценарии…» открывает сценарии резервирования — для типа TestDeploy
+        // сценарии выбираются в списке (они создаются мастером «Развернуть тестовую копию»).
+        ScenariosButton.Visibility = kind == ScheduledTaskKind.TestDeploy ? Visibility.Collapsed : Visibility.Visible;
         InfobasePanel.Visibility = needsInfobase ? Visibility.Visible : Visibility.Collapsed;
         CfgPanel.Visibility = needsCfg ? Visibility.Visible : Visibility.Collapsed;
         PlatformPanel.Visibility = needsPlatformCheck ? Visibility.Visible : Visibility.Collapsed;
@@ -226,7 +235,35 @@ public partial class ScheduledTaskEditWindow : Window
 
     private void KindCombo_SelectionChanged(object sender, System.Windows.Controls.SelectionChangedEventArgs e)
     {
+        // Дефект №5 (аудит активации): тип «Тестовый контур» (TestDeploy) — функция редакции
+        // ПРО (docs/pro/PRO-EDITION.md). Без лицензии выбор запрещён: задание создалось бы,
+        // но SchedulerService при каждом запуске отказывал (гейт при выполнении). При отказе
+        // выбор откатывается к прежнему типу; окно «Лицензия» показывает ProGate.Ensure.
+        var previousOption = e.RemovedItems.OfType<ScheduledTaskOption>().FirstOrDefault();
+        if (previousOption is not null &&
+            previousOption.Value != nameof(ScheduledTaskKind.TestDeploy) &&
+            SelectedKind == ScheduledTaskKind.TestDeploy &&
+            !Workspace1C.Services.Licensing.ProGate.Ensure(
+                ScheduledTaskEditViewModel.RequiredProFeature(ScheduledTaskKind.TestDeploy)!.Value))
+        {
+            KindCombo.SelectedItem = previousOption;
+            return;
+        }
+
         ApplyKindVisibility();
+        // Список «Сценарий» зависит от типа: сценарии резервирования или сценарии
+        // «Развернуть тестовую копию» (п.10, 1.0.0.92).
+        var selected = (ScenarioCombo.SelectedItem as ScheduledTaskOption)?.Value;
+        var options = _vm.ScenarioOptions;
+        if (options.Any(o => o.Value == selected))
+        {
+            ScenarioCombo.SelectedItem = ScheduledTaskEditViewModel.FindOption(options, selected);
+        }
+        else
+        {
+            ScenarioCombo.ItemsSource = options;
+            ScenarioCombo.SelectedItem = ScheduledTaskEditViewModel.FindOption(options, _vm.SelectedScenarioId);
+        }
     }
 
     /// <summary>
@@ -273,6 +310,14 @@ public partial class ScheduledTaskEditWindow : Window
 
     private void Ok_Click(object sender, RoutedEventArgs e)
     {
+        // Дефект №5 (аудит активации): сохранение задания типа TestDeploy без лицензии
+        // запрещено — задание каждый запуск падало бы в SchedulerService. Окно остаётся
+        // открытым, окно «Лицензии» показывает ProGate.Ensure.
+        if (SelectedKind == ScheduledTaskKind.TestDeploy &&
+            !Workspace1C.Services.Licensing.ProGate.Ensure(
+                ScheduledTaskEditViewModel.RequiredProFeature(ScheduledTaskKind.TestDeploy)!.Value))
+            return;
+
         _vm.Name = NameBox.Text ?? "";
         _vm.Enabled = EnabledCheck.IsChecked == true;
         _vm.Time = TimeBox.Text ?? "";

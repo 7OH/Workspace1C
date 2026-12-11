@@ -38,6 +38,9 @@ public partial class MainViewModel : ViewModelBase
     private string _noGroupIconColor = "#FFFFFF";
     private string _noGroupIcon = string.Empty;
     private string _pinnedColor = "#8B5CF6";
+    // Доли цвета строки-папки (issue #145): 0–100 %, по умолчанию прежние 30/45.
+    private int _groupColorTintPercent = Models.ColorScheme.DefaultGroupRowTintPercent;
+    private int _groupColorHoverTintPercent = Models.ColorScheme.DefaultGroupRowHoverTintPercent;
     private string _pinnedIconColor = "#FFFFFF";
     private string _pinnedIcon = string.Empty;
     private string _savedTheme = string.Empty;
@@ -48,6 +51,8 @@ public partial class MainViewModel : ViewModelBase
     private readonly HashSet<string> _collapsedGroups = new(StringComparer.OrdinalIgnoreCase);
     private List<string> _installedPlatformVersions = new();
     private List<string> _additionalPlatformSearchPaths = new();
+    // Дополнительные корни кеша 1С (issue #109).
+    private List<string> _additionalCacheRoots = new();
     private double _nameColumnWidth;
     private double _versionColumnWidth;
     private double _launchModeColumnWidth;
@@ -61,8 +66,16 @@ public partial class MainViewModel : ViewModelBase
     /// <summary>Шаблон дополнения заголовка окна (issue #28): %computer_name%, %user_name%, %user_domain%, %computer_ip%, %display_server%.</summary>
     private string _titleSuffixTemplate = "%computer_name%";
     private bool _allowMultipleInstances;
-    private bool _checkForUpdatesOnStartup = true;
-    private bool _autoUpdateEnabled = true;
+    // issue #116: единый режим обновления вместо пары флагов
+    // CheckForUpdatesOnStartup/AutoUpdateEnabled.
+    private AppUpdateMode _updateMode = AppUpdateMode.InstallOnStartup;
+    // issue #116 п.2 (v1.0.1.49): периодичность фоновой проверки обновлений, минуты
+    // (0 — только при запуске и вручную).
+    private int _updateCheckIntervalMinutes;
+    /// <summary>Тема приложения следует за режимом ОС (issue #108, Windows).</summary>
+    private bool _themeFollowsOs;
+    /// <summary>Признак подписки наблюдателя режима ОС (issue #108).</summary>
+    private bool _osThemeWatcherActive;
     // Настраиваемый шаблон имени COM-коннектора 1С (issue #175). Пустая строка —
     // стандартные ProgID V85/V83/V82/V81.COMConnector.
     private string _comConnectorNameTemplate = "";
@@ -72,6 +85,12 @@ public partial class MainViewModel : ViewModelBase
     // Быстрая TCP-проверка порта кластера перед COM (функция 12, 0.3.9.233);
     // по умолчанию выключена (консервативно).
     private bool _tcpPrecheckEnabled;
+    // Диагностика резервного копирования СУБД (issue #143, 1.0.1.125): включает
+    // dbms-backup-debug.log из окна «Настройки → Логирование» (CM_DEBUG_DBMS).
+    private bool _dbmsBackupDiagnosticsEnabled;
+    // Подробное логирование создания ИБ create-infobase-debug.log из окна
+    // «Настройки → Логирование» (issue #197).
+    private bool _createInfobaseVerboseLogging;
     // Глубина истории запусков одной базы (issue #246), по умолчанию 30.
     private int _maxLaunchHistoryPerBase = 30;
     private readonly ObservableCollection<string> _activeTagFilters = new();
@@ -108,6 +127,12 @@ public partial class MainViewModel : ViewModelBase
     private SessionClientMode _sessionClientMode = SessionClientMode.Auto;
     /// <summary>Переопределение разрядности для текущего запуска (не сохраняется в базу).</summary>
     private SessionArchitectureMode _sessionArchitecture = SessionArchitectureMode.Auto;
+    /// <summary>
+    /// Скрепка «Текущей сессии» (issue #156, S2): значения не сбрасываются после
+    /// запуска. Только runtime-состояние — в <see cref="Models.AppSettings"/> не
+    /// сохраняется (S3), после перезапуска всегда <c>false</c>.
+    /// </summary>
+    private bool _sessionPinned;
     /// <summary>Разрядность по умолчанию, если у базы она не указана (X86 / X64).</summary>
     private string _defaultArchitecture = "X64";
     /// <summary>Показывать блок «Текущая сессия» в правой панели.</summary>
@@ -123,6 +148,10 @@ public partial class MainViewModel : ViewModelBase
     private bool _showLastLaunchColumn = true;
     private bool _showSizeColumn = true;
     private bool _showActionsColumn = true;
+    private bool _actionsHoverOnly;
+    // Issue #130: линии сетки списка баз (по умолчанию выключены).
+    private bool _showHorizontalGridLines;
+    private bool _showVerticalGridLines;
     private double _sizeColumnWidth;
     private bool _showModifiedColumn = true;
     private double _modifiedColumnWidth;
@@ -145,6 +174,8 @@ public partial class MainViewModel : ViewModelBase
     private const int SaveDebounceMs = 400;
     private string _windowState = string.Empty;
     private bool _rememberWindowLayout = true;
+    // Глобальная горячая клавиша «показать главное окно» (issue #82).
+    private string _globalShowWindowHotkey = Services.GlobalHotkeyLogic.DefaultGesture;
     private IbasesSyncMode _ibasesSyncMode = IbasesSyncMode.None;
     private string _ibasesSyncFilePath = string.Empty;
     private IbasesSyncTrigger _ibasesSyncTrigger = IbasesSyncTrigger.OnStartup;
@@ -170,10 +201,22 @@ public partial class MainViewModel : ViewModelBase
     private bool _showTrayIcon = true;
     // Системные уведомления ОС о завершении фоновых операций (функция №4).
     private bool _showSystemNotifications = true;
+    // Уведомления о длительных операциях (issue #131).
+    private bool _longOperationNotificationsEnabled;
+    private string _longOperationChannel = LongOperationNotificationChannels.System;
+    private string _longOperationTelegramTarget = "";
+    private int _longOperationThresholdValue = 30;
+    private string _longOperationThresholdUnit = LongOperationThresholdUnits.Seconds;
     // Догоняющее выполнение пропущенных заданий при старте (функция №7).
     private bool _catchUpMissedTasks = true;
     // Порог предупреждения «Свободно на диске» в Центре обслуживания (0.3.9.96), ГБ.
     private int _maintenanceFreeSpaceWarningGb = Services.DiskFreeSpaceHelper.DefaultWarningGb;
+
+    /// <summary>
+    /// Общий тип СУБД по умолчанию (issue #106, v1.0.1.73): «PostgreSQL», «MsSql» или
+    /// пусто — «не задан». Fallback для профиля резервных копий СУБД.
+    /// </summary>
+    private string _defaultDbmsKind = string.Empty;
     private bool _compactMode;
 
     // ---- Быстрый запуск: индикатор загрузки и фоновое построение дерева ----
@@ -190,6 +233,8 @@ public partial class MainViewModel : ViewModelBase
     private bool _explorerIntegrationEnabled;
     // Автозапуск при старте ОС (функция №31) и копия экрана (функция №30).
     private bool _autoStartEnabled;
+    // «Сворачивать после запуска» (issue #198): старт в трей/панель задач.
+    private bool _minimizeOnStartup;
     private string _screenshotHotkey = "Ctrl+F12";
     private string _screenshotSaveDirectory = "";
     private string _hotkeyEnterprise = "F3";
@@ -217,6 +262,8 @@ public partial class MainViewModel : ViewModelBase
     private string _hotkeyRightPanelDetails = "";
     private string _hotkeyFindInList = "Ctrl+T";
     private string _hotkeyCommandPalette = "Ctrl+K";
+    // «Собрать диагностику» (issue #99, v1.0.1.23): по умолчанию пусто.
+    private string _hotkeyCollectDiagnostics = "";
     // Меню закладок (issue #356): настраиваемый хоткей, по умолчанию Ctrl+B.
     private string _hotkeyBookmarksMenu = "Ctrl+B";
     private string _hotkeySwitchUser = "";
@@ -234,6 +281,114 @@ public partial class MainViewModel : ViewModelBase
     {
         get => _utilitiesMenuEditingEnabled;
         set => SetProperty(ref _utilitiesMenuEditingEnabled, value);
+    }
+
+    /// <summary>
+    /// Разрешить правку структуры меню трея (issue #62). По умолчанию выключено —
+    /// меню трея строится по стандартной компоновке (обратная совместимость).
+    /// </summary>
+    private bool _trayMenuEditingEnabled;
+
+    /// <summary>
+    /// Разрешить правку структуры меню трея (issue #62). По умолчанию выключено —
+    /// меню строится по стандартной компоновке (обратная совместимость).
+    /// </summary>
+    public bool TrayMenuEditingEnabled
+    {
+        get => _trayMenuEditingEnabled;
+        set => SetProperty(ref _trayMenuEditingEnabled, value);
+    }
+
+    /// <summary>
+    /// Разрешить правку структуры контекстного меню базы (issue #56). По умолчанию
+    /// выключено — контекстное меню строится по стандартной компоновке (обратная
+    /// совместимость).
+    /// </summary>
+    private bool _contextMenuEditingEnabled;
+
+    /// <summary>
+    /// Разрешить правку структуры контекстного меню базы (issue #56). По умолчанию
+    /// выключено — меню строится по стандартной компоновке (обратная совместимость).
+    /// </summary>
+    public bool ContextMenuEditingEnabled
+    {
+        get => _contextMenuEditingEnabled;
+        set => SetProperty(ref _contextMenuEditingEnabled, value);
+    }
+
+    /// <summary>
+    /// Общая авторизация для всех ИБ (issue #57): если у базы не задана собственная
+    /// (для режима или базы), при запуске подставляются эти учётные данные.
+    /// Значения по умолчанию (IsDefault) — авторизация не задана. Остаётся legacy:
+    /// применяется для обоих режимов при незаданной раздельной общей авторизации.
+    /// </summary>
+    private InfobaseAuthSettings? _commonAuthorization;
+
+    /// <summary>
+    /// Общая авторизация для всех ИБ (issue #57). Сеттер немедленно синхронизирует
+    /// значение со статиком <see cref="OneCLauncher.CommonAuthorization"/>, который
+    /// использует резолвер <see cref="InfobaseAuthResolver"/> при сборке аргументов
+    /// запуска и COM-строки подключения.
+    /// </summary>
+    public InfobaseAuthSettings? CommonAuthorization
+    {
+        get => _commonAuthorization;
+        set
+        {
+            _commonAuthorization = value;
+            OneCLauncher.CommonAuthorization = value;
+            // Статики установлены явно — EnsureCommonAuthLoaded() больше не перечитывает
+            // настройки (issue #57, 1.0.1.7).
+            OneCLauncher.MarkCommonAuthLoaded();
+        }
+    }
+
+    /// <summary>
+    /// Раздельная общая авторизация для «1С:Предприятия» (issue #57): применяется для
+    /// запусков в режиме Enterprise, у которых не задана собственная авторизация.
+    /// При незаданной (null или IsDefault) используется прежняя общая
+    /// <see cref="CommonAuthorization"/> (обратная совместимость). Сеттер немедленно
+    /// синхронизирует значение со статиком <see cref="OneCLauncher.CommonEnterpriseAuthorization"/>.
+    /// </summary>
+    private InfobaseAuthSettings? _commonEnterpriseAuth;
+
+    /// <summary>
+    /// Раздельная общая авторизация для «1С:Предприятия» (issue #57). Сеттер немедленно
+    /// синхронизирует значение со статиком <see cref="OneCLauncher.CommonEnterpriseAuthorization"/>.
+    /// </summary>
+    public InfobaseAuthSettings? CommonEnterpriseAuth
+    {
+        get => _commonEnterpriseAuth;
+        set
+        {
+            _commonEnterpriseAuth = value;
+            OneCLauncher.CommonEnterpriseAuthorization = value;
+            OneCLauncher.MarkCommonAuthLoaded();
+        }
+    }
+
+    /// <summary>
+    /// Раздельная общая авторизация для «Конфигуратора» (issue #57): применяется для
+    /// запусков в режиме Configurator, у которых не задана собственная авторизация.
+    /// При незаданной (null или IsDefault) используется прежняя общая
+    /// <see cref="CommonAuthorization"/> (обратная совместимость). Сеттер немедленно
+    /// синхронизирует значение со статиком <see cref="OneCLauncher.CommonConfiguratorAuthorization"/>.
+    /// </summary>
+    private InfobaseAuthSettings? _commonConfiguratorAuth;
+
+    /// <summary>
+    /// Раздельная общая авторизация для «Конфигуратора» (issue #57). Сеттер немедленно
+    /// синхронизирует значение со статиком <see cref="OneCLauncher.CommonConfiguratorAuthorization"/>.
+    /// </summary>
+    public InfobaseAuthSettings? CommonConfiguratorAuth
+    {
+        get => _commonConfiguratorAuth;
+        set
+        {
+            _commonConfiguratorAuth = value;
+            OneCLauncher.CommonConfiguratorAuthorization = value;
+            OneCLauncher.MarkCommonAuthLoaded();
+        }
     }
 
     private string _sortField = "Name";
@@ -302,7 +457,9 @@ public partial class MainViewModel : ViewModelBase
             favoritesProvider: () => ApplyCurrentSort(
                 InfobaseListFilter.FilterFavorites(EnumerateSearchTagFilteredInfobases())).ToList(),
             recentProvider: () => InfobaseListFilter.FilterRecent(EnumerateSearchTagFilteredInfobases()).ToList());
-        _logger.Info("MainViewModel инициализирован");
+        // issue #80 «Настройка логирования»: инициализация MainViewModel — направление
+        // CM_MAIN_WINDOW (INFO пишется при включённых категории и CM_ON).
+        Workspace1C.Services.Log.Info(Workspace1C.Services.LogCategory.MainWindow, "MainViewModel инициализирован");
 
         // При изменении реестра учётных записей (создание/переименование/удаление в окне
         // настроек) обновляем видимость кнопки «Смена пользователя» (issue #200).
@@ -322,10 +479,23 @@ public partial class MainViewModel : ViewModelBase
 
         // Загружаем настройки интерфейса (состояние кнопок «Избранные» и «Группировать»).
         var settings = _repository.LoadSettings();
+        // Режим отображения группы «Мои программы» (issue #91): старые профили без
+        // поля получают «Списком» (как родной стартер 1С).
+        _customProgramsViewMode = Models.CustomProgramsViewModes.Normalize(settings.CustomProgramsViewMode);
+        // Автоперенос «1С:Стартер» в группу выполняется один раз (issue #91).
+        _customProgramsStarterMigrated = settings.CustomProgramsStarterMigrated;
         _showFavoritesOnly = settings.ShowFavoritesOnly;
         _groupByGroup = settings.GroupByGroup;
-        if (settings.ShowRunningOnly)
-            _listViewMode = ListViewMode.Running;
+        // Единый режим списка (issue #52): восстанавливаем выбранную вкладку, включая
+        // «Недавние». Старые файлы мигрируются в NormalizeForLoad из флагов
+        // ShowFavoritesOnly/ShowRunningOnly; Parse — страховка от неизвестных значений.
+        _listViewMode = ListViewModes.Parse(settings.ListMode);
+        // Issue #190: флаги совместимости синхронизируем с фактическим режимом списка.
+        // Раньше «Запущенные» восстанавливались только в _listViewMode, а _showRunningOnly
+        // оставался false — первый опрос процессов не пересобирал список, и вкладка была
+        // пустой до переключения на любую другую.
+        _showFavoritesOnly = RunningTabStartupPolicy.ResolveShowFavoritesOnly(_listViewMode);
+        _showRunningOnly = RunningTabStartupPolicy.ResolveShowRunningOnly(_listViewMode);
         _showEmptyGroups = settings.ShowEmptyGroups;
         _noGroupColor = string.IsNullOrWhiteSpace(settings.NoGroupColor) ? "#6B7280" : settings.NoGroupColor;
         _noGroupIconColor = string.IsNullOrWhiteSpace(settings.NoGroupIconColor) ? "#FFFFFF" : settings.NoGroupIconColor;
@@ -333,6 +503,12 @@ public partial class MainViewModel : ViewModelBase
         _pinnedColor = string.IsNullOrWhiteSpace(settings.PinnedColor) ? "#8B5CF6" : settings.PinnedColor;
         _pinnedIconColor = string.IsNullOrWhiteSpace(settings.PinnedIconColor) ? "#FFFFFF" : settings.PinnedIconColor;
         _pinnedIcon = settings.PinnedIcon ?? string.Empty;
+        // Доли цвета строки-папки (issue #145): старые файлы без полей получают
+        // 30/45, некорректные значения клампятся в 0–100. Значения применяются
+        // сразу к ThemeManager, чтобы дерево строилось с правильными кистями.
+        _groupColorTintPercent = AppSettings.NormalizeGroupColorTintPercent(settings.GroupColorTintPercent);
+        _groupColorHoverTintPercent = AppSettings.NormalizeGroupColorTintPercent(settings.GroupColorHoverTintPercent);
+        Themes.ThemeManager.ConfigureGroupRowTint(_groupColorTintPercent, _groupColorHoverTintPercent);
         _savedTheme = settings.Theme;
         // Полноценная тема: к старту главного окна ApplyFullTheme уже применил тему
         // (App.OnStartup), поэтому берём актуальный идентификатор из ThemeManager;
@@ -381,17 +557,45 @@ public partial class MainViewModel : ViewModelBase
         _showTags = settings.ShowTags;
         _showTagFilterPanel = settings.ShowTagFilterPanel;
         _allowMultipleInstances = settings.AllowMultipleInstances;
-        _checkForUpdatesOnStartup = settings.CheckForUpdatesOnStartup;
-        _autoUpdateEnabled = settings.AutoUpdateEnabled;
+        // issue #116: режим обновления (миграция из старых флагов уже выполнена
+        // в AppSettings.NormalizeForLoad).
+        _updateMode = settings.GetUpdateMode();
+        // issue #116 п.2 (v1.0.1.49): периодичность фоновой проверки обновлений.
+        _updateCheckIntervalMinutes = AppSettings.NormalizeUpdateInterval(settings.UpdateCheckIntervalMinutes);
         // Правка структуры меню «Утилиты» (issue #374): по умолчанию выключена —
         // меню строится по стандартной компоновке (обратная совместимость).
         _utilitiesMenuEditingEnabled = settings.UtilitiesMenuEditingEnabled;
+        // Правка структуры меню трея (issue #62): по умолчанию выключена — меню
+        // трея строится по стандартной компоновке (обратная совместимость).
+        _trayMenuEditingEnabled = settings.TrayMenuEditingEnabled;
+        // Правка структуры контекстного меню базы (issue #56): по умолчанию выключена —
+        // меню строится по стандартной компоновке (обратная совместимость).
+        _contextMenuEditingEnabled = settings.ContextMenuEditingEnabled;
+        // Общая авторизация для всех ИБ (issue #57): fallback при незаданной авторизации
+        // базы. Передаётся резолверу (InfobaseAuthResolver) через статик лаунчера.
+        // Раздельные по режимам авторизации (Enterprise/Configurator) при незаданности
+        // дают fallback на legacy (CommonAuthorization) — см. InfobaseAuthResolver.
+        _commonAuthorization = settings.CommonAuthorization;
+        OneCLauncher.CommonAuthorization = settings.CommonAuthorization;
+        _commonEnterpriseAuth = settings.CommonEnterpriseAuth;
+        OneCLauncher.CommonEnterpriseAuthorization = settings.CommonEnterpriseAuth;
+        _commonConfiguratorAuth = settings.CommonConfiguratorAuth;
+        OneCLauncher.CommonConfiguratorAuthorization = settings.CommonConfiguratorAuth;
+        // Настройки загружены, статики заполнены (issue #57, 1.0.1.7) — ленивое
+        // EnsureCommonAuthLoaded() для CLI/проводника больше не нужно.
+        OneCLauncher.MarkCommonAuthLoaded();
         _comConnectorNameTemplate = settings.ComConnectorNameTemplate ?? "";
         // Кэш шаблона в коннекторе заполняем сразу, а не ленивым чтением файла (issue #175):
         // иначе результат зависел бы от того, случилось ли COM-чтение до смены активного
         // профиля, — после неё каталог настроек уже другой, а список баз в окне прежний.
         OneCComConnector.ApplyTemplate(_comConnectorNameTemplate);
         _comDetectTimeoutMs = Math.Max(1000, settings.ComDetectTimeoutMs);
+        // issue #143 (1.0.1.125): переключатель «Настройки → Логирование».
+        _dbmsBackupDiagnosticsEnabled = settings.DbmsBackupDiagnosticsEnabled;
+        DbmsBackupTrace.ApplySettings(_dbmsBackupDiagnosticsEnabled);
+        // issue #197: подробное логирование создания ИБ (create-infobase-debug.log).
+        _createInfobaseVerboseLogging = settings.CreateInfobaseVerboseLogging;
+        CreateInfobaseTrace.ApplySettings(_createInfobaseVerboseLogging);
         // Быстрая TCP-проверка порта кластера перед COM при проверке доступности
         // клиент-серверных баз (функция 12, 0.3.9.233).
         _tcpPrecheckEnabled = settings.AvailabilityTcpPrecheckEnabled;
@@ -406,16 +610,24 @@ public partial class MainViewModel : ViewModelBase
         _showConfigurationVersionColumn = settings.ShowConfigurationVersionColumn;
         _configurationColumnWidth = settings.ConfigurationColumnWidth;
         _configurationVersionColumnWidth = settings.ConfigurationVersionColumnWidth;
-        _actionsColumnWidth = settings.ActionsColumnWidth;
+        // Issue #121: сохранённая ширина клампится к минимуму колонки «Действия» —
+        // настройки от прежних версий (или уменьшенные вручную ниже предела)
+        // не должны оставлять кнопки действий недоступными.
+        _actionsColumnWidth = settings.ActionsColumnWidth > 0
+            ? Math.Max(Models.AppSettings.ActionsColumnMinWidth, settings.ActionsColumnWidth)
+            : 0;
         _showRightPanelDetails = settings.ShowRightPanelDetails;
         _showSessionLaunchPanel = settings.ShowSessionLaunchPanel;
-        if (Enum.TryParse<SessionClientMode>(settings.SessionClientMode, true, out var scm))
-            _sessionClientMode = scm;
-        if (Enum.TryParse<SessionArchitectureMode>(settings.SessionArchitecture, true, out var sam))
-            _sessionArchitecture = sam;
+        // Issue #156 (S4): «Текущая сессия» — runtime-only. Сохранённые ранее
+        // SessionClientMode/SessionArchitecture (устаревшие поля AppSettings) при
+        // загрузке игнорируются: после старта всегда «Авто»/«Авто», скрепка отжата.
+        _sessionClientMode = SessionClientMode.Auto;
+        _sessionArchitecture = SessionArchitectureMode.Auto;
+        _sessionPinned = false;
         // Передаём «Текущую сессию» лаунчеру: он учитывает её первым шагом приоритета
         // выбора разрядности (issue #146), даже для запусков напрямую (без переопределений).
-        OneCLauncher.SessionArchitecture = _sessionArchitecture;
+        // Явная установка Auto — страховка от значения, оставшегося в статике (issue #156, R3).
+        OneCLauncher.SessionArchitecture = SessionArchitectureMode.Auto;
         // Режим «Разрядности по умолчанию» (X86 / X64 / Priority). Сохраняем строку
         // как есть, а лаунчер сам разрешает её; легаси «X64» остаётся X64.
         _defaultArchitecture = NormalizeDefaultArchitecture(settings.DefaultArchitecture);
@@ -434,6 +646,10 @@ public partial class MainViewModel : ViewModelBase
         _showLastLaunchColumn = settings.ShowLastLaunchColumn;
         _showSizeColumn = settings.ShowSizeColumn;
         _showActionsColumn = settings.ShowActionsColumn;
+        _actionsHoverOnly = settings.ActionsHoverOnly;
+        // Issue #130: линии сетки списка баз; старые профили без полей — выключены.
+        _showHorizontalGridLines = settings.ShowHorizontalGridLines;
+        _showVerticalGridLines = settings.ShowVerticalGridLines;
         _sizeColumnWidth = settings.SizeColumnWidth;
         _showModifiedColumn = settings.ShowModifiedColumn;
         _modifiedColumnWidth = settings.ModifiedColumnWidth;
@@ -468,8 +684,26 @@ public partial class MainViewModel : ViewModelBase
         _closeToTray = settings.CloseToTray;
         _showTrayIcon = settings.ShowTrayIcon;
         _showSystemNotifications = settings.ShowSystemNotifications;
+        // issue #131: уведомления о длительных операциях.
+        var longOperation = settings.LongOperationNotifications ?? new LongOperationNotificationsSettings();
+        _longOperationNotificationsEnabled = longOperation.Enabled;
+        _longOperationChannel = LongOperationNotificationChannels.Normalize(longOperation.Channel);
+        _longOperationTelegramTarget = longOperation.TelegramTarget ?? "";
+        _longOperationThresholdValue = longOperation.ThresholdValue > 0 ? longOperation.ThresholdValue : 30;
+        _longOperationThresholdUnit = LongOperationThresholdUnits.Normalize(longOperation.ThresholdUnit);
         _catchUpMissedTasks = settings.CatchUpMissedTasks;
+        // Тема приложения следует за режимом ОС (issue #108).
+        _themeFollowsOs = settings.ThemeFollowsOs;
+        UpdateOsThemeWatcher();
+        // Системный заголовок окна на Windows (issue #183): сохранённое значение и
+        // признак «пользователь задавал явно». Действующее значение вычисляет
+        // SystemTitleBarPolicy (по умолчанию на Windows — системная рамка).
+        _useSystemTitleBar = settings.UseSystemTitleBar;
+        _systemTitleBarConfigured = settings.SystemTitleBarConfigured;
         _maintenanceFreeSpaceWarningGb = Math.Max(0, settings.MaintenanceFreeSpaceWarningGb);
+        // Общий тип СУБД по умолчанию (issue #106, v1.0.1.73): старые файлы без
+        // поля читаются как «не задан» — профиль не подставляет PostgreSQL молча.
+        _defaultDbmsKind = Services.DbmsDefaults.NormalizeSetting(settings.DefaultDbmsKind);
         _escapeToTray = settings.EscapeToTray;
         // Подтверждение выполнения пользовательских действий (функция 7, 0.3.9.197).
         _confirmCustomActions = settings.ConfirmCustomActions;
@@ -478,6 +712,8 @@ public partial class MainViewModel : ViewModelBase
         _explorerIntegrationEnabled = settings.ExplorerIntegrationEnabled;
         // Автозапуск при старте ОС (функция №31) и копия экрана (функция №30, Этап 8).
         _autoStartEnabled = settings.AutoStartEnabled;
+        // «Сворачивать после запуска» (issue #198).
+        _minimizeOnStartup = settings.MinimizeOnStartup;
         _screenshotHotkey = string.IsNullOrWhiteSpace(settings.ScreenshotHotkey)
             ? "Ctrl+F12"
             : settings.ScreenshotHotkey.Trim();
@@ -503,6 +739,12 @@ public partial class MainViewModel : ViewModelBase
         // Администрирование ИБ (Этап 6, функция №29 + консоль серверов).
         _hotkeyCheckIntegrity = string.IsNullOrWhiteSpace(settings.HotkeyCheckIntegrity) ? "Ctrl+Alt+Q" : settings.HotkeyCheckIntegrity.Trim();
         _hotkeyServerConsole = string.IsNullOrWhiteSpace(settings.HotkeyServerConsole) ? "Ctrl+Alt+S" : settings.HotkeyServerConsole.Trim();
+        // Инспектор процессов 1С (issue #134, доработка ArtyoZ): Ctrl+Alt+I.
+        _hotkeyProcessInspector = string.IsNullOrWhiteSpace(settings.HotkeyProcessInspector)
+            ? "Ctrl+Alt+I"
+            : settings.HotkeyProcessInspector.Trim();
+        // Выбранная версия платформы для внешней консоли администрирования (issue #135).
+        _serverConsolePlatformVersion = settings.ServerConsolePlatformVersion?.Trim() ?? string.Empty;
         // Управление службами (issue #11): хоткей по умолчанию Ctrl+Shift+S.
         _hotkeyServices = string.IsNullOrWhiteSpace(settings.HotkeyServices) ? "Ctrl+Shift+S" : settings.HotkeyServices.Trim();
         // Меню служб (issue #11, пункт 6): настраиваемый хоткей, по умолчанию Ctrl+Shift+Alt+S.
@@ -546,10 +788,28 @@ public partial class MainViewModel : ViewModelBase
             ? "Ctrl+B"
             : settings.HotkeyBookmarksMenu.Trim();
         _hotkeySwitchUser = settings.HotkeySwitchUser?.Trim() ?? "";
+        // «Собрать диагностику» (issue #99, v1.0.1.23): по умолчанию пусто — не назначена.
+        _hotkeyCollectDiagnostics = settings.HotkeyCollectDiagnostics?.Trim() ?? "";
+        // Глобальная горячая клавиша «показать главное окно» (issue #82).
+        // Issue #111: пустое сохранённое значение («клавиша снята») НЕ заменяем дефолтом —
+        // иначе пользовательское «пусто» теряется при каждом перезапуске. Дефолт Ctrl+Alt+W
+        // для свежих установок даёт свойство AppSettings.GlobalShowWindowHotkey.
+        _globalShowWindowHotkey = Services.GlobalHotkeyLogic.Normalize(settings.GlobalShowWindowHotkey);
+        // Дополнительные корни кеша 1С (issue #109): применяются к статическому
+        // OneCCacheCleaner при загрузке настроек (старт, смена профиля).
+        _additionalCacheRoots = settings.AdditionalCacheRoots?
+            .Where(p => !string.IsNullOrWhiteSpace(p))
+            .Select(p => p.Trim())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList() ?? new List<string>();
+        Services.OneCCacheCleaner.SetAdditionalRoots(_additionalCacheRoots);
         _sortField = string.IsNullOrWhiteSpace(settings.SortField) ? "Name" : settings.SortField;
         _sortAscending = settings.SortAscending;
         _lastSelectedInfobaseId = settings.LastSelectedInfobaseId ?? string.Empty;
         _lastSelectedGroupPath = settings.LastSelectedGroupPath ?? string.Empty;
+        // issue #187: секция выделения (Pinned/Home) — где именно пользователь работал
+        // со строкой; пусто — автоопределение для старых settings.json.
+        LoadSelectionScope(settings.LastSelectionScope);
         if (settings.FavoriteHotkeyIds != null)
         {
             foreach (var id in settings.FavoriteHotkeyIds.Take(9))
@@ -648,7 +908,9 @@ public partial class MainViewModel : ViewModelBase
         LaunchCommand = new RelayCommand(p => Launch(p), _ => SelectedInfobase != null);
         // Обратная совместимость с XAML: отдельные команды делегируют в единую LaunchCommand.
         LaunchEnterpriseCommand = new RelayCommand(p => Launch(LaunchKind.Enterprise, false, p as Infobase), p => ResolveActionTarget(p) != null);
-        LaunchConfiguratorCommand = new RelayCommand(p => Launch(LaunchKind.Configurator, false, p as Infobase), p => ResolveActionTarget(p) != null);
+        // Issue #180: для базы на веб-сервере Конфигуратор недоступен (как в штатном стартере 1С).
+        LaunchConfiguratorCommand = new RelayCommand(p => Launch(LaunchKind.Configurator, false, p as Infobase),
+            p => ConfiguratorAvailability.IsConfiguratorAvailable(ResolveActionTarget(p)));
         // Переключение вкладок списка баз (Все / Избранное / Недавние / Запущенные) по горячим клавишам.
         ShowAllCommand = new RelayCommand(_ => IsListModeAll = true);
         ShowFavoritesCommand = new RelayCommand(_ => IsListModeFavorites = true);
@@ -660,16 +922,24 @@ public partial class MainViewModel : ViewModelBase
         LaunchEnterpriseThin64Command = new RelayCommand(_ => Launch(LaunchKind.Thin64), _ => SelectedInfobase != null);
         LaunchEnterpriseThick64Command = new RelayCommand(_ => Launch(LaunchKind.Thick64), _ => SelectedInfobase != null);
         LaunchEnterpriseAsAdminCommand = new RelayCommand(_ => Launch(LaunchKind.Enterprise, runAsAdmin: true), _ => SelectedInfobase != null);
-        LaunchConfiguratorAsAdminCommand = new RelayCommand(_ => Launch(LaunchKind.Configurator, runAsAdmin: true), _ => SelectedInfobase != null);
+        // Issue #180: все варианты запуска Конфигуратора недоступны для веб-базы.
+        LaunchConfiguratorAsAdminCommand = new RelayCommand(_ => Launch(LaunchKind.Configurator, runAsAdmin: true),
+            _ => ConfiguratorAvailability.IsConfiguratorAvailable(SelectedInfobase));
         LaunchEnterpriseWithParamsCommand = new RelayCommand(LaunchEnterpriseWithParams, _ => SelectedInfobase != null);
-        LaunchEnterpriseWithAuthCommand = new RelayCommand(LaunchEnterpriseWithAuth, _ => SelectedInfobase != null);
-        LaunchConfiguratorWithParamsCommand = new RelayCommand(LaunchConfiguratorWithParams, _ => SelectedInfobase != null);
+        LaunchEnterpriseWithAuthCommand = new RelayCommand(_ => LaunchWithAuth(LaunchKind.Enterprise), _ => SelectedInfobase != null);
+        LaunchConfiguratorWithParamsCommand = new RelayCommand(LaunchConfiguratorWithParams,
+            _ => ConfiguratorAvailability.IsConfiguratorAvailable(SelectedInfobase));
+        // Запуск Конфигуратора с запросом авторизации (issue #48): SHIFT+хоткей Конфигуратора.
+        LaunchConfiguratorWithAuthCommand = new RelayCommand(_ => LaunchWithAuth(LaunchKind.Configurator),
+            _ => ConfiguratorAvailability.IsConfiguratorAvailable(SelectedInfobase));
         LaunchNativeStarterCommand = new RelayCommand(_ => LaunchNativeStarter());
         ImportFromIbasesV8iCommand = new RelayCommand(ImportFromIbasesV8i);
         ExportToIbasesV8iCommand = new RelayCommand(_ => ExportToIbases());
         SynchronizeWithIbasesCommand = new RelayCommand(SynchronizeWithIbasesManual);
         ToggleRightPanelDetailsCommand = new RelayCommand(_ => ShowRightPanelDetails = !ShowRightPanelDetails);
         ToggleSessionLaunchPanelCommand = new RelayCommand(_ => ShowSessionLaunchPanel = !ShowSessionLaunchPanel);
+        // Скрепка «Текущей сессии» (issue #156, S2): только runtime-состояние.
+        ToggleSessionPinCommand = new RelayCommand(_ => IsSessionPinned = !IsSessionPinned);
         ExportInfobasesCommand = new RelayCommand(ExportInfobases);
         ImportInfobasesCommand = new RelayCommand(ImportInfobases);
         ClearAllInfobasesCommand = new RelayCommand(ClearAllInfobases);
@@ -685,6 +955,10 @@ public partial class MainViewModel : ViewModelBase
         // не требуют выделенной базы; импорт — добавляющий, дубликаты пропускаются.
         ExportBasesJsonCommand = new RelayCommand(ExportBasesJson);
         ImportBasesJsonCommand = new RelayCommand(ImportBasesJson);
+        // Экспорт/импорт в произвольный файл *.v8i (issue #29): те же операции, что
+        // в настройках (вкладка «Базы» → «Список баз»), с теми же диалогами и сервисами.
+        ExportToIbasesFileCommand = new RelayCommand(_ => ExportToIbasesFileInteractive());
+        ImportFromIbasesFileCommand = new RelayCommand(_ => ImportFromIbasesFileInteractive());
         // Команда очистки кеша верхней панели действует на выбранную базу: если база не
         // выделена (например, под курсором папка) — окно открывается без предзаполненных
         // галок, и пользователь сам отмечает нужные базы (issue #196). В колонке
@@ -695,6 +969,18 @@ public partial class MainViewModel : ViewModelBase
         ClearProgramCacheCommand = new RelayCommand(_ => OpenCacheClean(OneCCacheKind.Program));
         ClearUserCacheCommand = new RelayCommand(_ => OpenCacheClean(OneCCacheKind.User));
         ClearCacheBothCommand = new RelayCommand(_ => OpenCacheClean(OneCCacheKind.All));
+        // «Открыть папку кеша» (issue #110): все найденные каталоги кеша базы —
+        // в проводнике/файловом менеджере.
+        OpenProgramCacheFolderCommand = new RelayCommand(
+            p => OpenCacheFolder(OneCCacheKind.Program, p as Infobase),
+            p => p is Infobase ? true : Infobases.Count > 0);
+        OpenUserCacheFolderCommand = new RelayCommand(
+            p => OpenCacheFolder(OneCCacheKind.User, p as Infobase),
+            p => p is Infobase ? true : Infobases.Count > 0);
+        // Копирование ИД базы из строки состояния (issue #110).
+        CopyInfobaseIdCommand = new RelayCommand(
+            CopyInfobaseId,
+            _ => SelectedInfobase is { } ib && !string.IsNullOrWhiteSpace(ib.Id));
         OpenInfobaseFolderCommand = new RelayCommand(OpenInfobaseFolder,
             _ => SelectedInfobase?.Connection.Type == ConnectionType.File);
         CreateDesktopShortcutCommand = new RelayCommand(CreateDesktopShortcut, _ => SelectedInfobase != null);
@@ -757,6 +1043,11 @@ public partial class MainViewModel : ViewModelBase
         // Кэш пользовательских действий контекстного меню (функция 7): загружается при
         // старте, перечитывается после окна настроек (ReloadCustomActions).
         ReloadCustomActions();
+        // Группа «Мои программы» (issue #91): «1С:Стартер» переносится в группу при
+        // первом запуске (пустой список), отдельной кнопки стартера на панели нет;
+        // затем список загружается и перечитывается после редактора группы.
+        EnsureCustomProgramsStarterMigration();
+        ReloadCustomPrograms();
     }
 
     /// <summary>Включено ли автосохранение состояния списка (раскрытые группы).</summary>
@@ -865,10 +1156,45 @@ public partial class MainViewModel : ViewModelBase
                     value.RefreshCacheSizeAsync();
                 }
 
+                // Состав блока «Информация о подключении» зависит от вида базы
+                // (issue #138, 1.0.1.84).
+                RebuildConnectionInfoFields();
+
+                // Аудит UI, P1-3 (1.0.1.90): от выбора базы зависит disabled-состояние
+                // кнопок запуска в правой панели (WPF-разметка привязывает IsEnabled).
+                OnPropertyChanged(nameof(IsInfobaseSelected));
+                // Issue #180: подсказка кнопки «Конфигуратор» зависит от вида базы.
+                OnPropertyChanged(nameof(ConfiguratorLaunchToolTip));
+
                 CommandManager.InvalidateRequerySuggested();
                 OnPropertyChanged(nameof(StatusBarInfo));
             }
         }
+    }
+
+    /// <summary>
+    /// Строки блока «Информация о подключении» (issue #138, 1.0.1.84): заголовки и
+    /// состав зависят от вида информационной базы (файловая, веб-сервер, серверная).
+    /// </summary>
+    public ObservableCollection<ConnectionInfoFieldInfo> ConnectionInfoFields { get; } = new();
+
+    /// <summary>
+    /// Показывать кнопку «Открыть каталог» рядом с заголовком блока подключения
+    /// (issue #138, 1.0.1.84) — только для файловой базы с непустым путём.
+    /// </summary>
+    public bool ShowOpenFolderLink =>
+        SelectedInfobase is { } ib && ConnectionInfoPresenter.CanOpenFolder(ib);
+
+    /// <summary>
+    /// Пересобирает строки блока «Информация о подключении» (issue #138, 1.0.1.84)
+    /// и уведомляет об изменении видимости кнопки «Открыть каталог».
+    /// </summary>
+    private void RebuildConnectionInfoFields()
+    {
+        ConnectionInfoFields.Clear();
+        foreach (var field in ConnectionInfoPresenter.Build(SelectedInfobase))
+            ConnectionInfoFields.Add(field);
+        OnPropertyChanged(nameof(ShowOpenFolderLink));
     }
 
     private GroupNodeViewModel? _selectedGroupNode;
@@ -897,6 +1223,9 @@ public partial class MainViewModel : ViewModelBase
                 if (_selectedGroupNode is not null)
                     _selectedGroupNode.IsSelected = true;
 
+                // Выбор группы тоже снимает доступность запуска (аудит UI, P1-3).
+                OnPropertyChanged(nameof(IsInfobaseSelected));
+
                 CommandManager.InvalidateRequerySuggested();
             }
         }
@@ -907,6 +1236,12 @@ public partial class MainViewModel : ViewModelBase
 
     /// <summary>Полный путь последней выбранной группы (для восстановления при запуске).</summary>
     public string LastSelectedGroupPath => _lastSelectedGroupPath;
+
+    /// <summary>
+    /// Изменение секции выделения (issue #187) сохраняется тем же отложенным механизмом,
+    /// что и остальные настройки главной модели.
+    /// </summary>
+    partial void OnSelectionScopeChanged() => ScheduleSaveSettings();
 
     /// <summary>
     /// Рекурсивно ищет узел группы по полному пути в текущем дереве групп.
@@ -941,25 +1276,94 @@ public partial class MainViewModel : ViewModelBase
     /// <summary>
     /// Раскрывает (в модели) ветку дерева, содержащую последнюю выбранную строку,
     /// чтобы при запуске её контейнер был сгенерирован и выделение можно было восстановить.
+    /// <para>
+    /// Раскрываются только пути, которые вернул <see cref="SelectionRestoreExpansionPlanner"/>
+    /// (issue #187): если цель видна в «Закреплённых», физическая папка этой базы больше
+    /// не раскрывается.
+    /// </para>
     /// </summary>
-    private void PrepareLastSelectionExpansion()
+    public void PrepareLastSelectionExpansion()
     {
-        string? groupPath = null;
-        if (!string.IsNullOrEmpty(_lastSelectedInfobaseId))
-        {
-            var ib = Infobases.FirstOrDefault(i => string.Equals(i.Id, _lastSelectedInfobaseId, StringComparison.Ordinal));
-            if (ib is not null && !string.IsNullOrEmpty(ib.Group))
-                groupPath = ib.Group;
-        }
-        else if (!string.IsNullOrEmpty(_lastSelectedGroupPath))
-        {
-            groupPath = _lastSelectedGroupPath;
-        }
+        var target = LastSelectionRestorePlanner.Plan(
+            _lastSelectedInfobaseId,
+            _lastSelectedGroupPath,
+            id => Infobases.Any(i => string.Equals(i.Id, id, StringComparison.Ordinal)),
+            LastSelectionScope);
 
-        if (string.IsNullOrEmpty(groupPath))
+        if (target.IsNone)
             return;
 
-        var node = FindGroupNodeByPath(groupPath);
+        var expansion = PlanLastSelectionExpansion(target);
+        foreach (var path in expansion.PathsToExpand)
+            ExpandGroupPathForRestore(path);
+
+        RevealTrace.Log(
+            $"WPF PrepareLastSelectionExpansion: kind={target.Kind}, reason={expansion.Reason}, " +
+            $"expanded=[{string.Join("; ", expansion.PathsToExpand)}]");
+    }
+
+    /// <summary>
+    /// Строит план раскрытия групп для цели восстановления по текущему дереву и режиму
+    /// списка (issue #187). Используется и при подготовке дерева, и окном при
+    /// восстановлении последней активной строки.
+    /// </summary>
+    /// <param name="target">Цель восстановления (база или группа).</param>
+    public SelectionExpansionPlan PlanLastSelectionExpansion(LastSelectionTarget target)
+    {
+        var infobase = target.Kind == LastSelectionTargetKind.Infobase
+            ? Infobases.FirstOrDefault(i => string.Equals(i.Id, target.Value, StringComparison.Ordinal))
+            : null;
+        var mode = ResolveSelectionListMode();
+        // issue #187: порядок вхождений и раскрытие зависят от сохранённой секции —
+        // для Home первой идёт строка физической группы, для Pinned/Auto — «Закреплённые».
+        var occurrences = SelectionOccurrenceBuilder.Build(GroupNodes, target, mode, infobase, target.Scope);
+        // Свёрнутый узел «Закреплённые» раскрывается только для закреплённого вхождения:
+        // без этого его строки не материализуются (issue #187). Физическая группа при
+        // этом по-прежнему не раскрывается.
+        var pinnedSectionPath = SelectionOccurrenceBuilder.ResolvePinnedSectionPath(GroupNodes);
+        return SelectionRestoreExpansionPlanner.Plan(
+            target, occurrences, mode, pinnedSectionPath, target.Scope);
+    }
+
+    /// <summary>
+    /// Текущий режим списка в терминах политики раскрытия (issue #187): плоские режимы
+    /// («Избранное»/«Недавние»/«Запущенные», поиск, теги, отключённая группировка)
+    /// не имеют дерева групп, поэтому раскрывать в них нечего.
+    /// </summary>
+    private SelectionListMode ResolveSelectionListMode()
+    {
+        if (!_groupByGroup)
+            return SelectionListMode.AllBases;
+        if (!string.IsNullOrWhiteSpace(SearchText))
+            return SelectionListMode.Search;
+        if (HasActiveTagFilter)
+            return SelectionListMode.Tags;
+
+        return _listViewMode switch
+        {
+            ListViewMode.Favorites => SelectionListMode.Favorites,
+            ListViewMode.Recent => SelectionListMode.Recent,
+            ListViewMode.Running => SelectionListMode.Running,
+            _ => SelectionListMode.Grouped
+        };
+    }
+
+    /// <summary>
+    /// Принудительно раскрывает (в модели) цепочку групп до указанного полного пути
+    /// и убирает их из набора свёрнутых (issue #182). Нужно перед восстановлением
+    /// последней активной строки: у свёрнутой группы контейнеры дочерних строк не
+    /// создаются, и выделение с прокруткой терялись (список оставался в начале,
+    /// ни одна строка не подсвечена).
+    /// </summary>
+    /// <param name="fullPath">Полный путь группы-цели (для базы — путь её группы).</param>
+    public void ExpandGroupPathForRestore(string? fullPath)
+    {
+        if (string.IsNullOrWhiteSpace(fullPath))
+            return;
+
+        // Служебный узел «Закреплённые» не имеет физического пути группы, поэтому
+        // дополнительно ищем его по NodeKey (issue #187).
+        var node = FindGroupNodeByPath(fullPath) ?? FindSpecialNodeByKey(fullPath);
         if (node is null)
             return;
 
@@ -969,8 +1373,47 @@ public partial class MainViewModel : ViewModelBase
         chain.Reverse();
         foreach (var n in chain)
         {
+            // Ключ свёрнутой группы убираем: пересборка дерева создаёт узлы заново
+            // по _collapsedGroups, иначе группа-предок осталась бы свёрнутой (issue #182).
+            if (!string.IsNullOrEmpty(n.NodeKey))
+                _collapsedGroups.Remove(n.NodeKey);
             n.SetExpandedSilent(true);
             n.NotifyIsExpanded();
+        }
+    }
+
+    /// <summary>
+    /// Ищет видимый служебный узел (например, «Закреплённые») по
+    /// <see cref="GroupNodeViewModel.NodeKey"/> для раскрытия при восстановлении строки
+    /// (issue #187). Служебные узлы не имеют физического пути группы, поэтому
+    /// <see cref="FindGroupNodeByPath"/> их не находит.
+    /// </summary>
+    private GroupNodeViewModel? FindSpecialNodeByKey(string key)
+    {
+        foreach (var root in GroupNodes)
+        {
+            if (!root.IsVisible)
+                continue;
+            var found = FindSpecialNodeIn(root, key);
+            if (found is not null)
+                return found;
+        }
+        return null;
+
+        static GroupNodeViewModel? FindSpecialNodeIn(GroupNodeViewModel node, string key)
+        {
+            if (node.Group is null
+                && string.Equals(node.NodeKey, key, StringComparison.OrdinalIgnoreCase))
+            {
+                return node;
+            }
+            foreach (var child in node.Children)
+            {
+                var found = FindSpecialNodeIn(child, key);
+                if (found is not null)
+                    return found;
+            }
+            return null;
         }
     }
 
@@ -1115,6 +1558,44 @@ public partial class MainViewModel : ViewModelBase
         }
     }
 
+    /// <summary>
+    /// Доля цвета группы в фоне строки-папки, проценты 0–100 (issue #145).
+    /// 0 — цвет не подмешивается, 100 — чистый цвет группы. Изменение применяется
+    /// сразу, без перезапуска: пересчитываются кисти уже построенных строк.
+    /// </summary>
+    public int GroupColorTintPercent
+    {
+        get => _groupColorTintPercent;
+        set
+        {
+            var clamped = AppSettings.NormalizeGroupColorTintPercent(value);
+            if (_groupColorTintPercent == clamped) return;
+            _groupColorTintPercent = clamped;
+            OnPropertyChanged();
+            // Применяем сразу; запись в settings.json выполняет окно настроек
+            // по «ОК» (как и для остальных настроек), поэтому «Отмена» не сохраняет.
+            Themes.ThemeManager.ConfigureGroupRowTint(_groupColorTintPercent, _groupColorHoverTintPercent);
+        }
+    }
+
+    /// <summary>
+    /// Доля цвета группы в фоне строки-папки при наведении, проценты 0–100 (issue #145).
+    /// 0 — цвет не подмешивается, 100 — чистый цвет группы.
+    /// </summary>
+    public int GroupColorHoverTintPercent
+    {
+        get => _groupColorHoverTintPercent;
+        set
+        {
+            var clamped = AppSettings.NormalizeGroupColorTintPercent(value);
+            if (_groupColorHoverTintPercent == clamped) return;
+            _groupColorHoverTintPercent = clamped;
+            OnPropertyChanged();
+            // Применяем сразу; сохранение — по «ОК» окна настроек.
+            Themes.ThemeManager.ConfigureGroupRowTint(_groupColorTintPercent, _groupColorHoverTintPercent);
+        }
+    }
+
     /// <summary>Текст кнопки переключения отображения групп.</summary>
     public string GroupByGroupText => _groupByGroup ? LocalizationManager.T("Main.HideGroups") : LocalizationManager.T("Main.ShowGroups");
 
@@ -1243,6 +1724,24 @@ public partial class MainViewModel : ViewModelBase
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToList() ?? new List<string>();
         PlatformVersionService.SetAdditionalSearchPaths(_additionalPlatformSearchPaths);
+        SaveSettings();
+    }
+
+    /// <summary>Дополнительные корни кеша 1С (issue #109) — как задал пользователь.</summary>
+    public IReadOnlyList<string> AdditionalCacheRoots => _additionalCacheRoots;
+
+    /// <summary>
+    /// Сохраняет дополнительные каталоги кеша 1С (issue #109) и применяет их к
+    /// статическому <see cref="Services.OneCCacheCleaner"/> без перезапуска.
+    /// </summary>
+    public void SetAdditionalCacheRoots(IEnumerable<string?>? paths)
+    {
+        _additionalCacheRoots = (paths ?? Enumerable.Empty<string?>())
+            .Where(p => !string.IsNullOrWhiteSpace(p))
+            .Select(p => p!.Trim())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        Services.OneCCacheCleaner.SetAdditionalRoots(_additionalCacheRoots);
         SaveSettings();
     }
 
@@ -1534,8 +2033,11 @@ public partial class MainViewModel : ViewModelBase
                     try
                     {
                         var bak = IbasesBackupService.CreateBackup(filePath, _ibasesBackupKeepCount);
+                        // issue #80: INFO «резервная копия ibases.v8i» — через категорийный
+                        // гейт CM_IBASES + CM_ON (запись не должна «капать» при выключенном
+                        // логировании).
                         if (bak is not null)
-                            _logger.Info($"Создана резервная копия ibases.v8i: {bak}");
+                            Log.Info(LogCategory.Ibases, $"Создана резервная копия ibases.v8i: {bak}");
                     }
                     catch (Exception bakEx)
                     {

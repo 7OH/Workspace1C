@@ -1,5 +1,7 @@
+using System;
 using System.IO;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Text.RegularExpressions;
 using Workspace1C.Models;
 
@@ -14,6 +16,73 @@ namespace Workspace1C.Services;
 /// </summary>
 public static partial class OneCLauncher
 {
+    /// <summary>
+    /// Общая авторизация для всех ИБ (issue #57): fallback при незаданной
+    /// авторизации ИБ. Устанавливается из настроек при старте и при сохранении.
+    /// Поле остаётся legacy — применяется для обоих режимов при незаданной
+    /// раздельной общей авторизации (<see cref="CommonEnterpriseAuthorization"/> /
+    /// <see cref="CommonConfiguratorAuthorization"/>).
+    /// </summary>
+    public static InfobaseAuthSettings? CommonAuthorization { get; set; }
+
+    /// <summary>
+    /// Раздельная общая авторизация для «1С:Предприятия» (issue #57): fallback для
+    /// запусков в режиме Enterprise при незаданной авторизации ИБ. При незаданной
+    /// (null или IsDefault) резолвер использует прежнюю общую
+    /// <see cref="CommonAuthorization"/>. Устанавливается из настроек при старте
+    /// и при сохранении.
+    /// </summary>
+    public static InfobaseAuthSettings? CommonEnterpriseAuthorization { get; set; }
+
+    /// <summary>
+    /// Раздельная общая авторизация для «Конфигуратора» (issue #57): fallback для
+    /// запусков в режиме Configurator при незаданной авторизации ИБ. При незаданной
+    /// (null или IsDefault) резолвер использует прежнюю общую
+    /// <see cref="CommonAuthorization"/>. Устанавливается из настроек при старте
+    /// и при сохранении.
+    /// </summary>
+    public static InfobaseAuthSettings? CommonConfiguratorAuthorization { get; set; }
+
+    // Синхронизация статиков с настройками (issue #57, 1.0.1.7 — гипотеза Г2 «статик
+    // не заполнен на момент запуска»): путь запуска в обход главного окна (CLI --run,
+    // проводник, скрипты в отдельном контексте) может резолвить учётные данные до того,
+    // как MainViewModel загрузит настройки и заполнит статики.
+    private static bool s_commonAuthLoaded;
+
+    /// <summary>
+    /// Помечает общие авторизации как установленные (MainViewModel загрузил настройки
+    /// либо пользователь изменил общие реквизиты в UI). Повторный вызов
+    /// <see cref="EnsureCommonAuthLoaded"/> после этого — no-op.
+    /// </summary>
+    public static void MarkCommonAuthLoaded() => s_commonAuthLoaded = true;
+
+    /// <summary>
+    /// Гарантирует заполнение статических Common*Authorization из настроек (issue #57):
+    /// при ещё не загруженных настройках читает их из хранилища и устанавливает статики.
+    /// При недоступных сервисах (юнит-тесты, прямой вызов) — no-op: используются текущие
+    /// значения статиков.
+    /// </summary>
+    public static void EnsureCommonAuthLoaded()
+    {
+        if (s_commonAuthLoaded)
+            return;
+        try
+        {
+            var repository = AppServices.TryGetService<IInfobaseRepository>();
+            if (repository is null)
+                return;
+            var settings = repository.LoadSettings();
+            CommonAuthorization = settings.CommonAuthorization;
+            CommonEnterpriseAuthorization = settings.CommonEnterpriseAuth;
+            CommonConfiguratorAuthorization = settings.CommonConfiguratorAuth;
+            s_commonAuthLoaded = true;
+        }
+        catch
+        {
+            // Настройки недоступны — используем текущие значения статиков.
+        }
+    }
+
     /// <summary>
     /// Проверяет, можно ли безопасно подставить значение внутрь кавычек ключа командной строки
     /// 1С вида /Key"value".
@@ -45,8 +114,73 @@ public static partial class OneCLauncher
         return auth;
     }
 
+    // ---------------------------------------------------------------------------
+    // «Запуск с аутентификацией» (issue #48, комментарий 7OH 23.10): разовый запрос
+    // имени и пароля. Флаг ставится на конкретную базу и «съедается» первой же
+    // сборкой аргументов для неё. Флаг, а не временная очистка учётных данных базы:
+    // pre-команда может выполняться асинхронно до 30 секунд, и прежнее восстановление
+    // в finally успевало вернуть сохранённые данные раньше фактического запуска; к тому
+    // же очищенные данные успевали сохраниться на диск. Срок жизни ограничен, чтобы
+    // несостоявшийся запуск (не найдена платформа и т.п.) не повлиял на следующий.
+    // ---------------------------------------------------------------------------
+
+    private static readonly ConditionalWeakTable<Infobase, StrongBox<DateTime>> s_authPromptRequests = new();
+
+    /// <summary>Сколько живёт неиспользованный запрос авторизации (pre-команда ждёт до 30 с).</summary>
+    internal static readonly TimeSpan AuthPromptRequestLifetime = TimeSpan.FromMinutes(2);
+
+    /// <summary>
+    /// Ключи авторизации, которые при запуске с аутентификацией не передаются ни из
+    /// параметров базы, ни из 1CLaunch.cfg: имя/пароль и аутентификация ОС.
+    /// </summary>
+    private static readonly string[] AuthPromptSuppressedKeys = { "/N", "/P", "/WA", "/WA+", "/WA-" };
+
+    /// <summary>
+    /// Запрашивает для ближайшего запуска базы ввод имени и пароля: сохранённые
+    /// учётные данные не подставляются, автовход по учётной записи ОС отключается
+    /// ключом <c>/WA-</c> — платформа обязательно спросит пользователя и пароль.
+    /// </summary>
+    public static void RequestAuthPrompt(Infobase infobase)
+    {
+        if (infobase is null)
+            return;
+        s_authPromptRequests.AddOrUpdate(infobase, new StrongBox<DateTime>(DateTime.UtcNow));
+    }
+
+    /// <summary>Снимает неиспользованный запрос авторизации базы.</summary>
+    public static void CancelAuthPrompt(Infobase infobase)
+    {
+        if (infobase is not null)
+            s_authPromptRequests.Remove(infobase);
+    }
+
+    /// <summary>Забирает запрос авторизации базы (true — запрос был и ещё действителен).</summary>
+    internal static bool ConsumeAuthPrompt(Infobase infobase)
+    {
+        if (!s_authPromptRequests.TryGetValue(infobase, out var box))
+            return false;
+        s_authPromptRequests.Remove(infobase);
+        return DateTime.UtcNow - box.Value <= AuthPromptRequestLifetime;
+    }
+
+    private static bool IsAuthPromptSuppressedKey(string key)
+        => AuthPromptSuppressedKeys.Any(k => string.Equals(k, key, StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>Убирает из строки параметров ключи /N, /P и /WA± (для запуска с аутентификацией).</summary>
+    internal static string StripAuthKeys(string parameters)
+    {
+        var parsed = OneCLaunchArgumentParser.ParseLaunchParameters(parameters);
+        if (!parsed.Any(a => IsAuthPromptSuppressedKey(a.Key)))
+            return parameters;
+        return OneCLaunchArgumentParser.FormatLaunchParameters(
+            parsed.Where(a => !IsAuthPromptSuppressedKey(a.Key)));
+    }
+
     /// <summary>Формирует аргументы командной строки для запуска 1С.</summary>
-    private static string BuildArguments(Infobase infobase, OneCLaunchMode mode, OneCClientType? clientType, OneCRunMode? runMode)
+    /// <param name="monopol">Монопольный запуск Предприятия (/M, issue #85, v1.0.1.43).
+    /// Применяется только в режиме «Предприятие»; для «Конфигуратора» игнорируется.</param>
+    internal static string BuildArguments(Infobase infobase, OneCLaunchMode mode, OneCClientType? clientType,
+        OneCRunMode? runMode, bool monopol = false)
     {
         var modeArg = mode switch
         {
@@ -81,11 +215,37 @@ public static partial class OneCLauncher
                 : ""
         };
 
-        // Учётные данные выбираются единым резолвингом (issue #236): раздельная авторизация
-        // Конфигуратора/Предприятия (EnterpriseAuth/ConfiguratorAuth), иначе авторизация базы.
-        InfobaseAuthResolver.Resolve(infobase, mode, out var authMode, out var authUser, out var authPassword);
+        // Учётные данные выбираются единым резолвингом (issue #236, #57): раздельная авторизация
+        // Конфигуратора/Предприятия (EnterpriseAuth/ConfiguratorAuth), иначе авторизация базы,
+        // а при незаданной — общая авторизация по режиму запуска (issue #57): раздельная
+        // CommonEnterpriseAuthorization/CommonConfiguratorAuthorization, при незаданной —
+        // legacy CommonAuthorization.
+        // Синхронизация статиков общих авторизаций (issue #57, 1.0.1.7): путь запуска
+        // в обход главного окна (CLI --run, проводник) не заполняет их через MainViewModel.
+        EnsureCommonAuthLoaded();
 
-        string authArg = authMode switch
+        // Источник учётных данных (issue #57, 1.0.1.7): какой шаг резолвера вернул
+        // авторизацию — видно по журналу без пароля.
+        InfobaseAuthResolver.Resolve(infobase, mode, out var authMode, out var authUser, out var authPassword,
+            CommonEnterpriseAuthorization, CommonConfiguratorAuthorization, CommonAuthorization,
+            out var authSource);
+
+        // Диагностика (issue #57, 1.0.1.6/1.0.1.7): режим авторизации базы, источник
+        // и наличие пользователя пишутся в журнал без пароля — чтобы следующий репорт
+        // «не подставляется общая авторизация» был диагностируемым с первого сообщения
+        // (направление CM_BASE_RUN).
+        Log.Info(LogCategory.BaseRun,
+            $"[{infobase.Name}] Авторизация запуска ({mode}): режим={authMode}, " +
+            $"источник={InfobaseAuthResolver.DescribeSource(authSource)}, " +
+            $"режим базы={infobase.Connection?.AuthenticationMode.ToString() ?? "—"}, " +
+            $"пользователь={(string.IsNullOrWhiteSpace(authUser) ? "не задан" : "задан")}.");
+
+        // Запуск с аутентификацией (issue #48): ни сохранённых имени/пароля, ни входа
+        // по учётной записи ОС — /WA- заставляет платформу спросить имя и пароль, даже
+        // если у пользователя ИБ включена аутентификация операционной системы.
+        var forceAuthPrompt = ConsumeAuthPrompt(infobase);
+
+        string authArg = forceAuthPrompt ? " /WA-" : authMode switch
         {
             AuthenticationMode.Credentials when !string.IsNullOrWhiteSpace(authUser)
                 => BuildCredentialsArg(authUser, authPassword),
@@ -143,9 +303,24 @@ public static partial class OneCLauncher
             }
         }
 
-        var extraArg = string.IsNullOrWhiteSpace(infobase.LaunchParameters)
-            ? ""
-            : " " + infobase.LaunchParameters.Trim();
+        var extraParameters = infobase.LaunchParameters?.Trim() ?? string.Empty;
+
+        // Issue #150: для веб-базы пользовательские ключи /WSN и /WSP должны уходить
+        // в канонической форме «/WSN "значение"». Платформа при подключении к
+        // веб-серверу пересобирает строку запуска: неизвестные ключи могут быть
+        // потеряны, а их значения останутся позиционными аргументами (и будут
+        // проигнорированы — появится окно «Доступ к веб-серверу»). Разбор и
+        // обратная сборка привязывают значение в кавычках к ключу, поэтому ключи
+        // не теряются, а склеенная форма («/WSN"user"») нормализуется.
+        if (extraParameters.Length > 0 && conn.Type == ConnectionType.WebServer)
+        {
+            extraParameters = OneCLaunchArgumentParser.FormatLaunchParameters(
+                OneCLaunchArgumentParser.ParseLaunchParameters(extraParameters)).Trim();
+        }
+
+        if (forceAuthPrompt && extraParameters.Length > 0)
+            extraParameters = StripAuthKeys(extraParameters).Trim();
+        var extraArg = extraParameters.Length == 0 ? "" : " " + extraParameters;
 
         var arguments = $"{modeArg}{clientArg}{connectionArg}{authArg}{repositoryArg}{externalArg}{extraArg}";
 
@@ -165,10 +340,18 @@ public static partial class OneCLauncher
             {
                 if (existingKeys.Contains(d.Key))
                     continue;
+                if (forceAuthPrompt && IsAuthPromptSuppressedKey(d.Key))
+                    continue;
                 arguments += d.HasValue ? $" {d.Key} \"{d.Value}\"" : $" {d.Key}";
             }
         }
-
+    
+        // Монопольный запуск Предприятия (/M, issue #85, v1.0.1.43): ключ добавляется
+        // в конец строки запуска, только в режиме «Предприятие» (для «Конфигуратора»
+        // ключ неприменим и игнорируется). /M требует отсутствия других сеансов базы.
+        if (monopol && mode == OneCLaunchMode.Enterprise)
+            arguments += " /M";
+    
         return arguments;
     }
 
@@ -316,14 +499,23 @@ public static partial class OneCLauncher
         return arg;
     }
 
-    /// <summary>Аргументы /N /P при режиме Credentials.</summary>
+    /// <summary>
+    /// Аргументы /N /P при режиме Credentials.
+    /// Пакетные операции конфигуратора (выгрузка .dt/.cf, установка расширений) выполняются
+    /// в режиме «Конфигуратор»: единый резолвинг учётных данных (issue #236, #57) сам возьмёт
+    /// ConfiguratorAuth, если она задана, иначе авторизацию информационной базы, а при
+    /// незаданной — общую авторизацию «Конфигуратора» (CommonConfiguratorAuthorization),
+    /// затем legacy <see cref="CommonAuthorization"/> (issue #87: «The infobase user is not
+    /// authenticated», когда логин/пароль заданы только в общей авторизации приложения).
+    /// </summary>
     public static string BuildAuthArgument(Infobase infobase)
     {
-        // Пакетные операции конфигуратора (выгрузка .dt/.cf) выполняются в режиме
-        // «Конфигуратор»: единый резолвинг учётных данных (issue #236) сам возьмёт
-        // ConfiguratorAuth, если она задана, иначе авторизацию информационной базы.
+        // Синхронизация статиков общих авторизаций (issue #57, 1.0.1.7) — пакетные
+        // операции конфигуратора идут в обход главного окна.
+        EnsureCommonAuthLoaded();
         InfobaseAuthResolver.Resolve(infobase, OneCLaunchMode.Configurator,
-            out var authMode, out var authUser, out var authPassword);
+            out var authMode, out var authUser, out var authPassword,
+            CommonEnterpriseAuthorization, CommonConfiguratorAuthorization, CommonAuthorization);
         if (authMode != AuthenticationMode.Credentials || string.IsNullOrWhiteSpace(authUser))
             return "";
         return BuildCredentialsArg(authUser, authPassword);
@@ -350,20 +542,21 @@ public static partial class OneCLauncher
     private static string UnescapeConnectValue(string value) => value.Replace("\"\"", "\"");
 
     /// <summary>
-    /// Удаляет только что созданный пустой каталог файловой базы, если CREATEINFOBASE не удался.
-    /// Затрагивает лишь каталог, созданный в этой попытке, и только если он остался пустым.
+    /// Удаляет каталог файловой базы, созданный в этой попытке, если CREATEINFOBASE не удался
+    /// (issue #77; расширено issue #197). Затрагивается ТОЛЬКО каталог, которого не было до
+    /// вызова — <c>createdDirPath</c> заполняется лишь тогда, поэтому рекурсивное удаление
+    /// безопасно. При сбое загрузки шаблона платформа могла оставить в нём частично созданные
+    /// файлы (например, <c>1Cv8.1CD</c>), и пустым он уже не будет — прежнее условие
+    /// «удалять только пустой» такую базу не убирало (issue #197).
     /// </summary>
-    private static void CleanupCreatedDir(string? dirPath)
+    internal static void CleanupCreatedDir(string? dirPath)
     {
         if (string.IsNullOrEmpty(dirPath))
             return;
         try
         {
-            if (Directory.Exists(dirPath) &&
-                !Directory.EnumerateFileSystemEntries(dirPath).Any())
-            {
-                Directory.Delete(dirPath);
-            }
+            if (Directory.Exists(dirPath))
+                Directory.Delete(dirPath, recursive: true);
         }
         catch
         {

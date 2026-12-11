@@ -11,6 +11,8 @@ using Workspace1C.Localization;
 using Workspace1C.Themes;
 using Workspace1C.Models;
 using Workspace1C.Services;
+using Workspace1C.Services.Governance;
+using Workspace1C.Services.Secrets;
 
 namespace Workspace1C
 {
@@ -28,6 +30,23 @@ namespace Workspace1C
             new PasswordBox { Width = 260, Padding = new Thickness(8, 6) }
                 .Styled(Themes.ControlThemes.ModernPasswordBox);
         private readonly CheckBox _protectCheck = new() { Content = LocalizationManager.T("Profiles.ProtectWithPassword"), Margin = new Thickness(108, 0, 0, 0) };
+        // Issue #163 (T3): шифрование всех паролей паролем этой записи.
+        private readonly CheckBox _encryptCheck = new() { Content = LocalizationManager.T("Profiles.EncryptPasswords"), Margin = new Thickness(108, 0, 0, 0) };
+        private readonly TextBlock _encryptionHint = new()
+        {
+            Text = LocalizationManager.T("Secrets.EncryptionEnabledHint"),
+            Margin = new Thickness(108, 0, 0, 0),
+            TextWrapping = TextWrapping.Wrap,
+            Opacity = 0.85,
+            IsVisible = false
+        };
+        // issue #204: подпись роли, назначенной выбранной учётной записи (резолвер модуля ПРО).
+        private readonly TextBlock _roleValue = new()
+        {
+            Margin = new Thickness(108, 0, 0, 0),
+            TextWrapping = TextWrapping.Wrap,
+            FontWeight = FontWeight.SemiBold
+        };
         private readonly TextBlock _errorLabel;
         private readonly TextBlock _editingTitle;
         private readonly TextBlock _selectPrompt;
@@ -140,7 +159,7 @@ namespace Workspace1C
             body.Children.Add(editorCard);
             Grid.SetRow(body, 2);
 
-            _errorLabel = new TextBlock { Foreground = new SolidColorBrush(Color.Parse("#E53935")), TextWrapping = TextWrapping.Wrap, IsVisible = false, Margin = new Thickness(0, 0, 0, 12) };
+            _errorLabel = new TextBlock { Foreground = Themes.ThemeBrushes.Get("ErrorBrush", "#DC2626"), TextWrapping = TextWrapping.Wrap, IsVisible = false, Margin = new Thickness(0, 0, 0, 12) };
             Grid.SetRow(_errorLabel, 3);
 
             var buttons = BuildButtons();
@@ -175,7 +194,7 @@ namespace Workspace1C
                 Margin = new Thickness(8, 0, 0, 0),
                 FontSize = 11,
                 FontWeight = FontWeight.Bold,
-                Foreground = new SolidColorBrush(Color.Parse("#2E7D32")),
+                Foreground = Themes.ThemeBrushes.Get("SuccessBrush", "#16A34A"),
                 VerticalAlignment = VerticalAlignment.Center,
                 // Признака «активная» у модели профиля нет: активной считается та,
                 // что сейчас выбрана службой профилей, как и в вьюмодели WPF.
@@ -189,28 +208,41 @@ namespace Workspace1C
             var panel = new StackPanel { Spacing = 8 };
 
             var nameRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-            nameRow.Children.Add(new TextBlock { Text = LocalizationManager.T("Profiles.Name"), VerticalAlignment = VerticalAlignment.Center, Width = 100 });
+            var nameLabel = new TextBlock { Text = LocalizationManager.T("Profiles.Name"), VerticalAlignment = VerticalAlignment.Center, Width = 100 };
+            ThemeBrushes.Bind(nameLabel, TextBlock.ForegroundProperty, "FormLabelBrush");
+            nameRow.Children.Add(nameLabel);
             nameRow.Children.Add(_nameBox);
             panel.Children.Add(nameRow);
 
             var passRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-            passRow.Children.Add(new TextBlock { Text = LocalizationManager.T("Profiles.Password"), VerticalAlignment = VerticalAlignment.Center, Width = 100 });
+            var passLabel = new TextBlock { Text = LocalizationManager.T("Profiles.Password"), VerticalAlignment = VerticalAlignment.Center, Width = 100 };
+            ThemeBrushes.Bind(passLabel, TextBlock.ForegroundProperty, "FormLabelBrush");
+            passRow.Children.Add(passLabel);
             passRow.Children.Add(_passwordInput);
             panel.Children.Add(passRow);
 
             panel.Children.Add(_protectCheck);
+            panel.Children.Add(_encryptCheck);
+            panel.Children.Add(_encryptionHint);
+            // issue #204: строка с ролью, назначенной учётной записи; кисть подписи —
+            // TextPrimaryBrush (паритет тем), без жёсткого цвета.
+            ThemeBrushes.Bind(_roleValue, TextBlock.ForegroundProperty, "TextPrimaryBrush");
+            panel.Children.Add(_roleValue);
+
+            _protectCheck.IsCheckedChanged += (_, _) => UpdateEncryptionControls();
+            _encryptCheck.IsCheckedChanged += (_, _) => UpdateEncryptionControls();
 
             return panel;
         }
 
         private Control BuildButtons()
         {
-            // Раскладка по разметке (ProfilesWindow.xaml:161): отмена прижата
-            // влево, остальные кнопки вправо. Удаление, как и отмена, идёт мягкой
-            // заливкой, три остальные акцентом.
+            // Аудит UI P1c: единый порядок кнопок — действия слева, «Отмена»
+            // последней справа (как в остальных диалогах). Деструктивное «Удалить»
+            // оформлено DangerButton, а не мягкой кремовой заливкой.
             var panel = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Spacing = 8 };
 
-            var delete = SoftButton("Profiles.Delete", "IconDelete", 120);
+            var delete = DangerButton("Profiles.Delete", "IconDelete", 120);
             delete.Click += (_, _) => OnDelete();
             panel.Children.Add(delete);
 
@@ -218,57 +250,48 @@ namespace Workspace1C
             // (ProfilesWindow.xaml:183). Без неё сменить активный профиль
             // из интерфейса было нельзя вовсе: команда живёт в ProfilesViewModel,
             // а тот в Linux-сборку не входит.
-            var activate = AccentButton("Profiles.Activate", "IconStar", 150);
+            var activate = AccentButton("Profiles.Activate", "IconStar", 140);
             activate.Click += (_, _) => OnActivate();
             panel.Children.Add(activate);
 
-            var save = AccentButton("Profiles.Save", "IconOk", 130);
+            var save = AccentButton("Profiles.Save", "IconOk", 120);
             save.Click += (_, _) => OnSave();
             panel.Children.Add(save);
 
-            var create = AccentButton("Profiles.Create", "IconAdd", 130);
+            var create = AccentButton("Profiles.Create", "IconAdd", 120);
             create.Click += (_, _) => OnCreate();
             panel.Children.Add(create);
 
-            var row = new Grid();
-            row.ColumnDefinitions.Add(new ColumnDefinition(GridLength.Auto));
-            row.ColumnDefinitions.Add(new ColumnDefinition(new GridLength(1, GridUnitType.Star)));
+            var cancel = BuildCancelButton(120, secondary: true);
+            panel.Children.Add(cancel);
 
-            var cancel = BuildCancelButton(110);
-            // Отступ кнопки отмены из разметки (ProfilesWindow.xaml:162),
-            // общая тема кнопки даёт 14,9.
-            cancel.Padding = new Thickness(12, 6);
-            Grid.SetColumn(cancel, 0);
-            row.Children.Add(cancel);
-
-            Grid.SetColumn(panel, 1);
-            row.Children.Add(panel);
-            return row;
+            return panel;
         }
 
         /// <summary>Кнопка акцентной заливки со значком и подписью.</summary>
-        private static Button AccentButton(string textKey, string iconKey, double width)
+        private static Button AccentButton(string textKey, string iconKey, double minWidth)
         {
             var button = new Button
             {
-                Content = IconHelper.IconAndText(iconKey, LocalizationManager.T(textKey), 14, "ButtonTextBrush"),
-                Width = width
+                // Акцентная кнопка: текст и значок — TextOnAccentBrush (аудит UI P0-1).
+                Content = IconHelper.IconAndText(iconKey, LocalizationManager.T(textKey), 14, "TextOnAccentBrush"),
+                // Аудит UI P1c: минимальная ширина вместо фиксированной — английская
+                // подпись не обрезается, кнопка растёт под текст.
+                MinWidth = minWidth
             };
             button.Styled(Themes.ControlThemes.ModernButton);
             return button;
         }
 
-        /// <summary>Кнопка мягкой заливки: в разметке ей задан фон ItemHoverBrush.</summary>
-        private static Button SoftButton(string textKey, string iconKey, double width)
+        /// <summary>Деструктивная кнопка: DangerButton с контрастным значком.</summary>
+        private static Button DangerButton(string textKey, string iconKey, double minWidth)
         {
             var button = new Button
             {
-                Content = IconHelper.IconAndText(iconKey, LocalizationManager.T(textKey), 14, "TextPrimaryBrush"),
-                Width = width
+                Content = IconHelper.IconAndText(iconKey, LocalizationManager.T(textKey), 14, "DangerTextBrush"),
+                MinWidth = minWidth
             };
-            button.Styled(Themes.ControlThemes.ModernButton);
-            Themes.ThemeBrushes.Bind(button, Button.BackgroundProperty, "ItemHoverBrush");
-            Themes.ThemeBrushes.Bind(button, Button.ForegroundProperty, "TextPrimaryBrush");
+            button.Styled(Themes.ControlThemes.DangerButton);
             return button;
         }
 
@@ -349,7 +372,11 @@ namespace Workspace1C
             _fieldsPanel.IsVisible = true;
             _nameBox.Text = profile.Name;
             _protectCheck.IsChecked = profile.HasPassword;
+            _encryptCheck.IsChecked = profile.EncryptPasswordsWithProfilePassword;
             _passwordInput.Clear();
+            // issue #204: роль зависит от выбранной записи — обновляем подпись.
+            _roleValue.Text = FormatAssignedRole(profile.Name);
+            UpdateEncryptionControls();
         }
 
         private void ClearEditor()
@@ -359,7 +386,36 @@ namespace Workspace1C
             _fieldsPanel.IsVisible = false;
             _nameBox.Text = string.Empty;
             _protectCheck.IsChecked = false;
+            _encryptCheck.IsChecked = false;
             _passwordInput.Clear();
+            _roleValue.Text = string.Empty;
+            UpdateEncryptionControls();
+        }
+
+        /// <summary>
+        /// Подпись роли, назначенной учётной записи (issue #204): резолвер
+        /// <see cref="GovernanceRoleInfoProvider"/> регистрирует модуль ПРО; без модуля
+        /// или при отсутствии сопоставления показывается «Роль не назначена».
+        /// </summary>
+        private static string FormatAssignedRole(string? accountName)
+        {
+            var title = GovernanceRoleInfoProvider.ResolveRoleTitle(accountName);
+            return string.IsNullOrWhiteSpace(title)
+                ? LocalizationManager.T("Profiles.RoleNotAssigned")
+                : string.Format(LocalizationManager.T("Profiles.AssignedRoleFormat"), title);
+        }
+
+        /// <summary>
+        /// Галочка шифрования доступна только при заданном пароле; без пароля она
+        /// снимается. Индикация «шифрование включено» видна при установленной галочке.
+        /// </summary>
+        private void UpdateEncryptionControls()
+        {
+            var hasPassword = _protectCheck.IsChecked == true;
+            _encryptCheck.IsEnabled = hasPassword;
+            if (!hasPassword && _encryptCheck.IsChecked == true)
+                _encryptCheck.IsChecked = false;
+            _encryptionHint.IsVisible = _encryptCheck.IsChecked == true;
         }
 
         private void ShowError(string message)
@@ -407,23 +463,99 @@ namespace Workspace1C
                 return;
             }
 
+            var dialogs = AppServices.GetRequiredService<IDialogService>();
+
             try
             {
+                var encryptionCurrently = profile.EncryptPasswordsWithProfilePassword;
+                var wantProtect = _protectCheck.IsChecked == true;
+                var wantEncrypt = wantProtect && _encryptCheck.IsChecked == true;
+
+                // 1) Ключ нужен до любых изменений, если шифрование уже включено.
+                if (encryptionCurrently && !EnsureSessionKey(profile))
+                {
+                    ShowError(LocalizationManager.T("Secrets.NotChangedNoKey"));
+                    RefreshList(profile.Id);
+                    return;
+                }
+
+                // 2) Подтверждения включения/снятия шифрования.
+                if (wantEncrypt && !encryptionCurrently
+                    && !dialogs.Confirm(LocalizationManager.T("Secrets.EncryptionEnableConfirm"),
+                                        LocalizationManager.T("Profiles.Title")))
+                {
+                    RefreshList(profile.Id);
+                    return;
+                }
+
+                if (!wantEncrypt && encryptionCurrently
+                    && !dialogs.Confirm(LocalizationManager.T("Secrets.EncryptionDisableConfirm"),
+                                        LocalizationManager.T("Profiles.Title")))
+                {
+                    RefreshList(profile.Id);
+                    return;
+                }
+
                 if (!string.Equals(profile.Name, name, StringComparison.Ordinal))
                     _profileService.RenameProfile(profile.Id, name);
 
-                var wantPassword = _protectCheck.IsChecked == true;
-                if (wantPassword && !string.IsNullOrEmpty(_passwordInput.Password))
+                // 3) Пароль: при включённом шифровании сервис сам перешифрует хранилища.
+                var passwordChanged = false;
+                if (wantProtect && !string.IsNullOrEmpty(_passwordInput.Password))
+                {
                     _profileService.SetPassword(profile.Id, _passwordInput.Password);
-                else if (!wantPassword && profile.HasPassword)
+                    passwordChanged = true;
+                }
+                else if (!wantProtect && profile.HasPassword)
+                {
                     _profileService.SetPassword(profile.Id, null);
+                    passwordChanged = true;
+                }
+
+                // 4) Флаг шифрования.
+                var effectiveEncrypt = wantProtect && _encryptCheck.IsChecked == true;
+                if (profile.EncryptPasswordsWithProfilePassword != effectiveEncrypt)
+                {
+                    if (effectiveEncrypt)
+                    {
+                        if (passwordChanged && !string.IsNullOrEmpty(_passwordInput.Password))
+                            _profileService.TryUnlockPasswordSession(profile.Id, _passwordInput.Password);
+
+                        if (!EnsureSessionKey(profile))
+                        {
+                            ShowError(LocalizationManager.T("Secrets.NotChangedNoKey"));
+                            RefreshList(profile.Id);
+                            return;
+                        }
+                    }
+
+                    _profileService.SetPasswordEncryptionEnabled(effectiveEncrypt);
+                }
 
                 RefreshList(profile.Id);
             }
             catch (Exception ex)
             {
                 ShowError(ex.Message);
+                RefreshList(profile.Id);
             }
+        }
+
+        /// <summary>
+        /// Гарантирует сеансовый ключ выбранной записи: при его отсутствии показывает
+        /// окно запроса пароля (issue #163, T3). Неверный пароль данные не меняет.
+        /// </summary>
+        private bool EnsureSessionKey(UserProfile profile)
+        {
+            if (PasswordSession.HasKey
+                && string.Equals(PasswordSession.ProfileId, profile.Id, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            var prompt = new SecretUnlockWindow(profile.Name);
+            prompt.ShowDialogSync(this);
+            return prompt.Unlocked;
         }
 
         /// <summary>Делает выбранный профиль активным и обновляет список с подписью.</summary>

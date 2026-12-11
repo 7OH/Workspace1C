@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
+using System.Text;
 using Workspace1C.Models;
 
 namespace Workspace1C.Services;
@@ -21,6 +22,22 @@ namespace Workspace1C.Services;
 /// </summary>
 public static class RacOutputParser
 {
+    static RacOutputParser()
+    {
+        // Кодовые страницы 866/1251 нужны для mojibake-вариантов русских ключей
+        // (issue #79, v1.0.1.34); ConsoleOutputDecoder регистрирует провайдер в
+        // своём статическом конструкторе — здесь идемпотентная страховка.
+        try
+        {
+            Encoding.RegisterProvider(System.Text.CodePagesEncodingProvider.Instance);
+        }
+        catch
+        {
+            // Провайдер уже зарегистрирован/недоступен — mojibake-варианты строятся
+            // по доступным кодировкам.
+        }
+    }
+
     /// <summary>
     /// Разделитель для fallback-разбора таблицы без табуляций: 2+ пробела подряд.
     /// Одиночный пробел внутри значения (имя кластера, строка подключения) остаётся
@@ -177,7 +194,11 @@ public static class RacOutputParser
 
         foreach (var rawLine in output.Split('\n'))
         {
-            var line = rawLine.TrimEnd('\r');
+            // Issue #79 (v1.0.1.31): NUL-символы (остатки UTF-16-вывода, прошедшего
+            // чужую декодировку) ломают сравнение ключей — вычищаются из строки.
+            // Issue #79 (v1.0.1.34): вместе с NUL вычищается и BOM (U+FEFF) —
+            // по образцу санкции декодера (<see cref="ConsoleOutputDecoder"/>).
+            var line = rawLine.TrimEnd('\r').Replace("\0", string.Empty).Replace("\uFEFF", string.Empty);
             if (string.IsNullOrWhiteSpace(line))
                 continue;
 
@@ -293,7 +314,10 @@ public static class RacOutputParser
 
         foreach (var rawLine in (output ?? string.Empty).Split('\n'))
         {
-            var line = rawLine.TrimEnd('\r');
+            // Issue #79 (v1.0.1.34): NUL/BOM-символы вычищаются так же, как в
+            // <see cref="ParseInfo"/>, — ключи «db\0m\0s» не должны отличаться от «dbms»
+            // ни в стартере блока, ни в хранимых ключах.
+            var line = rawLine.TrimEnd('\r').Replace("\0", string.Empty).Replace("\uFEFF", string.Empty);
             if (string.IsNullOrWhiteSpace(line))
                 continue;
 
@@ -301,7 +325,7 @@ public static class RacOutputParser
             if (colon <= 0)
                 continue;
 
-            var key = line.Substring(0, colon).Trim();
+            var key = NormalizeKey(line.Substring(0, colon));
             if (key.Length == 0)
                 continue;
 
@@ -363,7 +387,10 @@ public static class RacOutputParser
             return false;
         foreach (var rawLine in output.Split('\n'))
         {
-            var line = rawLine.TrimEnd('\r');
+            // Issue #79 (v1.0.1.34): NUL/BOM-символы вычищаются так же, как в
+            // <see cref="ParseInfo"/>, — иначе «к\0л\0ю\0ч : …» не распознаётся
+            // как key-value вывод и fallback не включается.
+            var line = rawLine.TrimEnd('\r').Replace("\0", string.Empty).Replace("\uFEFF", string.Empty);
             if (string.IsNullOrWhiteSpace(line))
                 continue;
             if (line.IndexOf('\t') >= 0)
@@ -456,18 +483,55 @@ public static class RacOutputParser
     }
 
     /// <summary>
-    /// Разбирает вывод «session list» в список сеансов.
+    /// Разбирает вывод «session list» в список сеансов (в т.ч. команду
+    /// «session list --licenses» — поля лицензий <see cref="RacSessionInfo.LicType"/>,
+    /// <see cref="RacSessionInfo.MaxLicenses"/>, <see cref="RacSessionInfo.Licenses"/>).
     /// Колонки: cluster, session, infobase, user-name, host, app-id, started-at, last-active-at,
     /// blocked-by-ls, blocked-by-deadlock, db-proc-duration, duration-all, duration-current,
     /// duration-dbms, duration-cpu, duration-wait, memory, bytes, position, read, write,
     /// connection, hibernate, state. Минимальный набор — первые 3 колонки.
+    /// Позиции колонок лицензий в ТАБЛИЧНОМ выводе определяются по строке заголовка
+    /// («lic-type», «max-licenses», «licenses»/«used-licenses»): раc может добавлять их
+    /// в разных местах (версии 8.3.x), поэтому позиционный разбор справа от «state»
+    /// ненадёжен. Если колонок лицензий в заголовке нет — поля остаются по умолчанию.
     /// </summary>
     public static IReadOnlyList<RacSessionInfo> ToSessions(string output)
     {
         const int minColumns = 3;
         var sessions = new List<RacSessionInfo>();
 
-        foreach (var row in ParseTable(output))
+        var tabularRows = ParseTable(output);
+
+        // Индексы колонок лицензий из строки заголовка таблицы («session list --licenses»,
+        // выпуск 1.0.0.87, п.5): ключевые слова rac не зависят от локали («lic-type» и т.п.).
+        // Заголовок обычно — первая строка табуляцией/выравниванием; ищем по имени колонки.
+        var licTypeIndex = -1;
+        var maxLicensesIndex = -1;
+        var licensesIndex = -1;
+        if (tabularRows.Count > 0)
+        {
+            var header = tabularRows[0];
+            for (var i = 0; i < header.Count; i++)
+            {
+                switch (header[i].Trim().ToLowerInvariant())
+                {
+                    case "lic-type":
+                    case "license-type":
+                        licTypeIndex = i;
+                        break;
+                    case "max-licenses":
+                    case "max-users":
+                        maxLicensesIndex = i;
+                        break;
+                    case "licenses":
+                    case "used-licenses":
+                        licensesIndex = i;
+                        break;
+                }
+            }
+        }
+
+        foreach (var row in tabularRows)
         {
             if (row.Count < minColumns)
                 continue;
@@ -500,13 +564,19 @@ public static class RacOutputParser
                 Write = ParseLong(Col(row, 20)),
                 ConnectionId = ParseGuid(Col(row, 21)),
                 Hibernate = ParseBool(Col(row, 22)),
-                State = Col(row, 23).Trim()
+                State = Col(row, 23).Trim(),
+                LicType = licTypeIndex >= 0 ? Col(row, licTypeIndex).Trim() : string.Empty,
+                MaxLicenses = maxLicensesIndex >= 0 ? ParseInt(Col(row, maxLicensesIndex)) : 0,
+                Licenses = licensesIndex >= 0 ? ParseInt(Col(row, licensesIndex)) : 0
             });
         }
 
         // issue #324: новые версии rac отдают «session list» блоками «ключ : значение».
         // Стартер «session-id» (по аналогии с «conn-id» у connection list 8.5.4.1878)
         // пробуем наравне с «session»; идентификатор — из любого из двух ключей.
+        // В блочном формате поля лицензий приходят теми же ключами («lic-type»,
+        // «max-licenses», «licenses»), независимо от параметра «--licenses» — объединяем
+        // с табличным разбором (выпуск 1.0.0.87, п.5).
         if (sessions.Count == 0 && LooksLikeKeyValueOutput(output))
         {
             foreach (var block in TryParseKeyValueBlocks(
@@ -542,7 +612,19 @@ public static class RacOutputParser
                     Write = ParseLong(Get(block, "write")),
                     ConnectionId = ParseGuid(Get(block, "connection")),
                     Hibernate = ParseBool(Get(block, "hibernate")),
-                    State = Unquote(Get(block, "state"))
+                    State = Unquote(Get(block, "state")),
+                    // Issue #83 (v1.0.1.25, 7OH: «лицензия разработчика ТОЧНО используется,
+                    // но в таблице пусто»): rac «session list --licenses» отдаёт тип лицензии
+                    // ключом «license-type» (soft/HASP), а не «lic-type», лимит — «max-users»,
+                    // плюс «series», «issued-by-server», «short-presentation». Раньше
+                    // читался только «lic-type» → тип пуст → сеанс отбрасывался как
+                    // «без лицензии» и таблица занятых лицензий оставалась пустой.
+                    LicType = Unquote(GetAny(block, "lic-type", "license-type")),
+                    MaxLicenses = ParseInt(GetAny(block, "max-licenses", "max-users")),
+                    Licenses = ParseInt(GetAny(block, "licenses", "used-licenses")),
+                    LicenseSeries = Unquote(Get(block, "series")),
+                    LicensePresentation = Unquote(GetAny(block, "short-presentation", "full-presentation")),
+                    LicenseIssuedByServer = ParseOptionalOn(Get(block, "issued-by-server"))
                 });
             }
         }
@@ -760,6 +842,13 @@ public static class RacOutputParser
     /// снимаются обрамляющие двойные кавычки — по образцу блочного формата ниже (issue #3,
     /// часть 1): rac может заключать «dbms» и другие значения в кавычки, иначе
     /// клиент-серверная СУБД не распознаётся белым списком диалога удаления.
+    /// Отдельные версии rac НЕ выводят db-name (табличный формат короче 6 колонок либо в
+    /// блочном отсутствуют ключи db-name/dbName — комментарий 7OH «rac не возвращает
+    /// db-name», issue #41): у таких баз <see cref="RacInfobaseSummary.DbName"/> остаётся
+    /// пустым. Это поведение учтено в <see cref="ClusterMigrationService.BuildCreateRequest"/>:
+    /// имя БД в СУБД переносится из имени ИБ <see cref="RacInfobaseSummary.Name"/> (при
+    /// создании базы сервер 1С по умолчанию именует БД в СУБД так же, как ИБ) — без лишних
+    /// запросов к rac; поле «Имя БД» на форме миграции удалено (фикс 1.0.0.71).
     /// </summary>
     public static IReadOnlyList<RacInfobaseSummary> ToInfobaseSummaries(string output)
     {
@@ -817,7 +906,12 @@ public static class RacOutputParser
                     DbUser = Unquote(Get(block, "db-user")),
                     Locale = Unquote(Get(block, "locale")),
                     SecurityLevel = ParseInt(GetAny(block, "security-level", "securityLevel")),
-                    Licensed = ParseBool(Get(block, "licensed"))
+                    Licensed = ParseBool(Get(block, "licensed")),
+                    // Флаги блокировок (issue #69, комментарий 7OH от 2026-10-26): блочный
+                    // формат 8.5.x может содержать scheduled-jobs-deny/sessions-deny
+                    // (camelCase-алиасы учтены) — они переносятся при миграции/копировании.
+                    ScheduledJobsDeny = ParseOptionalOn(GetAny(block, "scheduled-jobs-deny", "scheduledJobsDeny")),
+                    SessionsDeny = ParseOptionalOn(GetAny(block, "sessions-deny", "sessionsDeny"))
                 });
             }
         }
@@ -935,16 +1029,115 @@ public static class RacOutputParser
         };
     }
 
-    /// <summary>Значение по ключу без учёта регистра или пустая строка.</summary>
+    /// <summary>
+    /// Русские алиасы ключей rac (issue #79, v1.0.1.34): rac ЛОКАЛИЗУЕТ вывод
+    /// (прецедент — русская справка «Использование:» в <c>RacClient.LooksLikeUsageHelp</c>),
+    /// поэтому на машинах с русской локалью сообщений вместо «dbms» приходит «субд»,
+    /// вместо «db-server» — «сервер бд» и т.д. Маппинг «английский ключ → русские алиасы»;
+    /// применяется ТОЛЬКО когда английский ключ не найден/пуст — исключает коллизии
+    /// с англоязычными значениями.
+    /// </summary>
+    private static readonly Dictionary<string, string[]> RussianKeyAliases =
+        new(StringComparer.OrdinalIgnoreCase)
+        {
+            ["infobase"] = new[] { "информационная база" },
+            ["name"] = new[] { "имя" },
+            ["descr"] = new[] { "описание" },
+            ["dbms"] = new[] { "субд", "тип субд" },
+            ["db-server"] = new[] { "сервер бд", "сервер субд" },
+            ["db-name"] = new[] { "имя базы данных", "база данных" },
+            ["db-user"] = new[] { "пользователь бд", "пользователь субд" },
+            ["locale"] = new[] { "локаль" },
+            ["sessions-deny"] = new[] { "блокировка начала сеансов" },
+            ["scheduled-jobs-deny"] = new[] { "блокировка регламентных заданий" },
+            ["hostName"] = new[] { "хост" },
+            ["port"] = new[] { "порт" }
+        };
+
+    /// <summary>Ленивый индекс алиасов с mojibake-вариантами (см. <see cref="BuildKeyAliasIndex"/>).</summary>
+    private static Dictionary<string, string[]>? _keyAliasIndex;
+
+    /// <summary>
+    /// Значение по ключу без учёта регистра или пустая строка. Issue #79 (v1.0.1.34):
+    /// сначала ищется английский ключ, затем русские алиасы (с mojibake-вариантами) —
+    /// локализованный вывод rac распознаётся без изменения маппинга полей.
+    /// </summary>
     private static string Get(IReadOnlyDictionary<string, string> properties, string key)
+    {
+        var value = Lookup(properties, key);
+        if (value.Length > 0)
+            return value;
+
+        foreach (var alias in GetKeyAliases(key))
+        {
+            value = Lookup(properties, alias);
+            if (value.Length > 0)
+                return value;
+        }
+
+        return string.Empty;
+    }
+
+    /// <summary>Прямой поиск по словарю: ключи нормализуются (Trim + удаление NUL/BOM) —
+    /// сравнение не ломается на остатках чужой декодировки UTF-16 (issue #79, v1.0.1.34).</summary>
+    private static string Lookup(IReadOnlyDictionary<string, string> properties, string key)
     {
         foreach (var pair in properties)
         {
-            if (string.Equals(pair.Key, key, StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(NormalizeKey(pair.Key), NormalizeKey(key), StringComparison.OrdinalIgnoreCase))
                 return pair.Value;
         }
 
         return string.Empty;
+    }
+
+    /// <summary>Нормализация ключа «ключ: значение» вывода rac: Trim + удаление NUL- и
+    /// BOM-символов (issue #79, v1.0.1.34). Чистый helper — применяется при сравнении
+    /// ключей в одном месте.</summary>
+    private static string NormalizeKey(string key) =>
+        key.Trim().Replace("\0", string.Empty).Replace("\uFEFF", string.Empty);
+
+    /// <summary>Алиасы ключа (русские + mojibake-варианты) или пустой массив.</summary>
+    private static string[] GetKeyAliases(string key)
+    {
+        var index = _keyAliasIndex ??= BuildKeyAliasIndex();
+        return index.TryGetValue(key, out var aliases) ? aliases : Array.Empty<string>();
+    }
+
+    /// <summary>
+    /// Индекс «ключ → алиасы» из <see cref="RussianKeyAliases"/> плюс mojibake-варианты
+    /// каждого алиаса (issue #79, v1.0.1.34, по образцу <see cref="ConsoleOutputDecoder.FixCp1251ToCp866Mojibake"/>):
+    /// cp866-вывод, декодированный как cp1251, даёт «шь Їрщыр»-подобные ключи — для
+    /// коротких известных ключей перезакодирование cp866 → cp1251 восстанавливает
+    /// соответствие. Чистый helper — построение выполняется однократно.
+    /// </summary>
+    private static Dictionary<string, string[]> BuildKeyAliasIndex()
+    {
+        var index = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            var cp866 = Encoding.GetEncoding(866);
+            var cp1251 = Encoding.GetEncoding(1251);
+            foreach (var pair in RussianKeyAliases)
+            {
+                var aliases = new List<string>(pair.Value);
+                foreach (var alias in pair.Value)
+                {
+                    var moji = cp1251.GetString(cp866.GetBytes(alias));
+                    if (moji.Length > 0 && !string.Equals(moji, alias, StringComparison.Ordinal))
+                        aliases.Add(moji);
+                }
+                index[pair.Key] = aliases.ToArray();
+            }
+        }
+        catch
+        {
+            // Провайдер кодовых страниц недоступен (не бывает на Windows/Linux со
+            // стандартным набором пакетов) — алиасы без mojibake-вариантов.
+            foreach (var pair in RussianKeyAliases)
+                index[pair.Key] = pair.Value;
+        }
+        return index;
     }
 
     /// <summary>Значение по ПЕРВОМУ найденному ключу из списка алиасов (регистронезависимо)
@@ -1000,6 +1193,28 @@ public static class RacOutputParser
             return false;
         return false;
     }
+
+    /// <summary>
+    /// Разбор признака rac «on/off» в nullable-значение (issue #69): «on»/«yes»/«allow»/
+    /// «true»/«1» → true; «off»/«no»/«deny»/«false»/«0» → false; пусто — null
+    /// (в выводе rac ключа не было — флаг неизвестен, а не снят).
+    /// </summary>
+    private static bool? ParseOptionalOn(string value)
+    {
+        var v = Unquote(value);
+        if (v.Length == 0)
+            return null;
+        return IsOnFlag(v);
+    }
+
+    /// <summary>Значение признака rac «on»/«off» (регистронезависимо): true для
+    /// «on»/«yes»/«allow»/«true»/«1», иначе false.</summary>
+    private static bool IsOnFlag(string value) =>
+        value.Equals("on", StringComparison.OrdinalIgnoreCase) ||
+        value.Equals("yes", StringComparison.OrdinalIgnoreCase) ||
+        value.Equals("allow", StringComparison.OrdinalIgnoreCase) ||
+        value.Equals("true", StringComparison.OrdinalIgnoreCase) ||
+        value == "1";
 
     private static int ParseInt(string value) =>
         int.TryParse(value.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var result)

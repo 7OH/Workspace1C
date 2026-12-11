@@ -5,6 +5,7 @@ using System.Linq;
 using System.Threading.Tasks;
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Controls.Primitives;
 using Avalonia.Layout;
 using Avalonia.Media;
 using Workspace1C.Controls;
@@ -73,7 +74,11 @@ namespace Workspace1C
 
             Title = LocalizationManager.T("CloneServer.Title");
             Width = 560;
-            SizeToContent = SizeToContent.Height;
+            // Форма длинная (14 полей). Раньше высота подстраивалась под всё
+            // содержимое, и на экранах 768 px окно почти не помещалось. Теперь
+            // высота ограничена рабочей областью, а поля прокручиваются.
+            Height = 560;
+            MinHeight = 360;
             CanResize = false;
 
             // Префилл: имя клона («— Копия»), сервер с портом, Ref с уникализацией
@@ -90,6 +95,23 @@ namespace Workspace1C
 
             Content = BuildRoot();
             UpdateModeHint();
+            ApplyWorkAreaLimits();
+        }
+
+        /// <summary>
+        /// Issue: высота окна не должна выходить за рабочую область монитора —
+        /// общая политика диалогов (<see cref="DialogWorkAreaPolicy"/>), как у
+        /// редакторов меню. Содержимое прокручивается, кнопки всегда видны.
+        /// </summary>
+        private void ApplyWorkAreaLimits()
+        {
+            var screen = Screens.ScreenFromWindow(this) ?? Screens.Primary;
+            if (screen is null)
+                return;
+            var dipHeight = screen.WorkingArea.Height / screen.Scaling;
+            MaxHeight = DialogWorkAreaPolicy.MaxHeight(dipHeight);
+            MinHeight = DialogWorkAreaPolicy.ClampMinHeight(MinHeight, dipHeight);
+            Height = DialogWorkAreaPolicy.ClampHeight(Height, MinHeight, dipHeight);
         }
 
         /// <summary>
@@ -109,9 +131,10 @@ namespace Workspace1C
         private Control BuildRoot()
         {
             var grid = new Grid { Margin = new Thickness(16) };
+            // Заголовок (Auto), прокручиваемые поля (Star), кнопки (Auto):
+            // кнопки остаются видимыми, даже если полей больше, чем помещается.
             grid.RowDefinitions.Add(new RowDefinition(GridLength.Auto));
-            grid.RowDefinitions.Add(new RowDefinition(GridLength.Auto));
-            grid.RowDefinitions.Add(new RowDefinition(GridLength.Auto));
+            grid.RowDefinitions.Add(new RowDefinition(new GridLength(1, GridUnitType.Star)));
             grid.RowDefinitions.Add(new RowDefinition(GridLength.Auto));
 
             var header = new StackPanel
@@ -161,7 +184,10 @@ namespace Workspace1C
             var createDbRow = new Grid();
             createDbRow.ColumnDefinitions.Add(new ColumnDefinition(new GridLength(150)));
             createDbRow.ColumnDefinitions.Add(new ColumnDefinition(new GridLength(1, GridUnitType.Star)));
+            // Issue #61: подписи в форме привязываются к FormLabelBrush — не зависят от
+            // глобального стиля TextBlock, который может не дойти до программного дерева.
             var cdLabel = new TextBlock { Text = LocalizationManager.T("CreateInfobase.CreateDatabase"), TextWrapping = TextWrapping.Wrap, VerticalAlignment = VerticalAlignment.Center };
+            Themes.ThemeBrushes.Bind(cdLabel, TextBlock.ForegroundProperty, "FormLabelBrush");
             Grid.SetColumn(cdLabel, 1);
             createDbRow.Children.Add(cdLabel);
             _createDbCheck.VerticalAlignment = VerticalAlignment.Center;
@@ -173,6 +199,7 @@ namespace Workspace1C
             blockJobsRow.ColumnDefinitions.Add(new ColumnDefinition(new GridLength(150)));
             blockJobsRow.ColumnDefinitions.Add(new ColumnDefinition(new GridLength(1, GridUnitType.Star)));
             var bjLabel = new TextBlock { Text = LocalizationManager.T("CreateInfobase.BlockScheduledJobs"), TextWrapping = TextWrapping.Wrap, VerticalAlignment = VerticalAlignment.Center };
+            Themes.ThemeBrushes.Bind(bjLabel, TextBlock.ForegroundProperty, "FormLabelBrush");
             Grid.SetColumn(bjLabel, 1);
             blockJobsRow.Children.Add(bjLabel);
             _blockJobsCheck.VerticalAlignment = VerticalAlignment.Center;
@@ -188,6 +215,7 @@ namespace Workspace1C
             groupRow.ColumnDefinitions.Add(new ColumnDefinition(new GridLength(1, GridUnitType.Star)));
             groupRow.ColumnDefinitions.Add(new ColumnDefinition(GridLength.Auto));
             var gl = new TextBlock { Text = LocalizationManager.T("CreateInfobase.GroupLabel"), VerticalAlignment = VerticalAlignment.Center };
+            Themes.ThemeBrushes.Bind(gl, TextBlock.ForegroundProperty, "FormLabelBrush");
             Grid.SetColumn(gl, 0);
             groupRow.Children.Add(gl);
             Grid.SetColumn(_groupPathBox, 1);
@@ -202,8 +230,14 @@ namespace Workspace1C
 
             fields.Children.Add(_hintText);
 
-            Grid.SetRow(fields, 1);
-            grid.Children.Add(fields);
+            var scroll = new ScrollViewer
+            {
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+                Content = fields
+            };
+            Grid.SetRow(scroll, 1);
+            grid.Children.Add(scroll);
 
             var buttons = new StackPanel
             {
@@ -223,7 +257,8 @@ namespace Workspace1C
                 {
                     Orientation = Orientation.Horizontal,
                     Spacing = 8,
-                    Children = { IconHelper.MakeIcon("IconCopy", 16, Brushes.White), cloneCaption }
+                    // Значок на акцентной кнопке — контрастный TextOnAccentBrush (issue #26).
+                    Children = { IconHelper.MakeIcon("IconCopy", 16, "TextOnAccentBrush"), cloneCaption }
                 },
                 Width = 150,
                 Height = 36,
@@ -235,7 +270,7 @@ namespace Workspace1C
             buttons.Children.Add(clone);
             buttons.Children.Add(BuildCancelActionButton(130));
 
-            Grid.SetRow(buttons, 3);
+            Grid.SetRow(buttons, 2);
             grid.Children.Add(buttons);
 
             return grid;
@@ -247,7 +282,9 @@ namespace Workspace1C
             grid.ColumnDefinitions.Add(new ColumnDefinition(new GridLength(150)));
             grid.ColumnDefinitions.Add(new ColumnDefinition(new GridLength(1, GridUnitType.Star)));
 
+            // Issue #61: подпись поля формы — единая кисть FormLabelBrush.
             var labelBlock = new TextBlock { Text = label, VerticalAlignment = VerticalAlignment.Center };
+            Themes.ThemeBrushes.Bind(labelBlock, TextBlock.ForegroundProperty, "FormLabelBrush");
             Grid.SetColumn(labelBlock, 0);
             grid.Children.Add(labelBlock);
 
@@ -278,6 +315,11 @@ namespace Workspace1C
 
         private void UpdateModeHint()
         {
+            // Issue #70: WPF-аналог падал NullReferenceException, когда Checked-событие
+            // RadioButton срабатывало до создания TextBlock подсказки; здесь поле создаётся
+            // сразу, но guard сохраняет устойчивость к порядку инициализации дерева.
+            if (_hintText is null)
+                return;
             var full = _modeFullRadio.IsChecked == true;
             _hintText.Text = LocalizationManager.T(full
                 ? "CloneServer.ModeFullHint"

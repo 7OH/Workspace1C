@@ -73,17 +73,19 @@ namespace Workspace1C
         // за смену): мусор vs живой рост. 0 — старт не зафиксирован (первая запись).
         private long _switchAllocBaseBytes;
         private long _lastSwitchAllocMb;
-        // Демпфер освобождения старых контейнеров (issue #21, 1.0.0.41): рекурсивный
-        // сброс Recycling-панелей всего дерева после смены вкладки планируется не чаще
-        // одного раза за смену (пока отложенный вызов не отработал). Это РАБОЧИЙ фикс
-        // (не эксперимент): эксперимент B 1.0.0.36 флашил только корневую панель
-        // MainTree, тогда как вложенные панели строк-узлов (Recycling на каждом
-        // TreeViewItem) держали рециклированные контейнеры — отсюда постоянный рост
-        // heapAfterGcMb, не устранённый CM_TREESWITCH_FLUSH.
-        private bool _treePoolFlushScheduled;
-        // Сколько панелей охвачено последним сбросом Recycling-пулов (диагностика
-        // CM_TREESWITCH: flushPanels). 0 — сброс ещё не отработал (первая смена вкладки).
+        // Сброс Recycling-пулов (issue #21, 1.0.0.52): панели дерева переведены на
+        // VirtualizationMode.Standard (MainWindow.xaml) — ItemContainerGenerator НЕ
+        // рециклирует контейнеры строк, а удаляет их по выходу из видимой области,
+        // поэтому пул и связанный с ним рост heapAfterGcMb не накапливаются вовсе.
+        // Прежние механизмы динамического переключения VirtualizationMode были
+        // неустойчивы: после Measure панели WPF запрещает его менять (InvalidOperationException
+        // в логе CM_TREESWITCH_FLUSH 1.0.0.50), а отложенные прогоны (ApplicationIdle
+        // 1.0.0.41–1.0.0.44, Background 1.0.0.46) голодали при быстрой серии переключений
+        // (flushPanels=0 всю серию, ~4 МБ/смену).
+        // Диагностика CM_TREESWITCH: flushPanels/flushMs сохранены для обратной
+        // совместимости и всегда 0 — панели сбрасывать не нужно (пула нет).
         private int _lastTreePoolFlushPanels;
+        private long _lastTreePoolFlushMs;
         // База счётчика GroupNodeViewModel.TotalDetachCount (диагностика CM_TREESWITCH:
         // detachCount — сколько узлов отписалось за смену вкладки).
         private long _lastDetachCount;
@@ -95,6 +97,30 @@ namespace Workspace1C
         /// в момент перекраски (запуск, восстановление из трея, смена темы).
         /// </summary>
         private bool _isActive;
+
+        /// <summary>
+        /// Действующий режим оформления окна (issue #183): true — стандартная системная
+        /// рамка Windows, false — собственная безрамковая шапка (<c>WindowChrome</c>).
+        /// Вычисляется один раз в конструкторе по настройке «Системный заголовок окна»
+        /// и используется при инициализации HWND и перекраске стеклянной подложки.
+        /// </summary>
+        private bool _usesSystemTitleBar;
+
+        /// <summary>
+        /// Issue #185: коалесценция обновлений стеклянной рамки. Разворот/восстановление
+        /// вызывает серию <c>SizeChanged</c>/<c>LocationChanged</c>; без очереди толщина
+        /// рамки многократно переключалась <c>-1 ↔ 0</c>, DWM пересоздавал acrylic и на
+        /// списке баз оставались «видеоартефакты» (регрессия #170).
+        /// </summary>
+        private readonly GlassFrameUpdateQueue _glassFrameUpdates = new();
+
+        /// <summary>
+        /// Обработчик routed-событий <c>TreeViewItem.Expanded/Collapsed</c> (issue #119,
+        /// issue #130). Хранится полем, чтобы снять ту же подписку при закрытии окна
+        /// (<see cref="FrameworkElement.RemoveHandler"/> сравнивает делегаты по цели
+        /// и методу, но явное поле исключает расхождение).
+        /// </summary>
+        private RoutedEventHandler? _groupExpansionHandler;
 
         /// <summary>Информационная версия сборки для заголовка окна (например «0.3.3.41»).</summary>
         private readonly string? _infoVersion;
@@ -179,10 +205,41 @@ namespace Workspace1C
         {
             InitializeComponent();
 
+            // Issue #194 (1.0.1.147): полоса заголовка главного окна сама переключает
+            // метрики кнопок на компактные (из WindowButtonMetricsPolicy). Общий обход
+            // ApplyCompact иначе умножал бы её отступы ещё на 0.7, и в компактном режиме
+            // группа кнопок главного окна смещалась относительно дочерних. Исключаем полосу
+            // из обхода — её метрики берутся ровно из политики.
+            ThemeManager.ExcludeFromCompactScaling(TitleBarBorder);
+            ApplyTitleBarButtonMetrics();
+
+            // Дефект «пустое поле внизу программы» (1.0.1.122): толщина стеклянной рамки
+            // зависит от фактического положения окна относительно рабочей области, поэтому
+            // пересчитываем её не только при StateChanged (OnWindowStateChanged), но и при
+            // изменении размеров/позиции окна и после загрузки. Иначе окно, вручную
+            // растянутое на всю рабочую область, оставляло прозрачную полосу снизу.
+            // Issue #185: запросы коалесцируются (не более одного применения за проход
+            // диспетчера), а во время перехода состояния толщина рамки не меняется.
+            Loaded += (_, _) => RequestGlassFrameUpdate();
+            SizeChanged += (_, _) => RequestGlassFrameUpdate();
+            LocationChanged += (_, _) => RequestGlassFrameUpdate();
+            // Issue #172: при переносе окна между мониторами с разным масштабом (100% ↔ 125%
+            // ↔ 150%) WPF пересчитывает DIP→пиксели, и прежняя толщина стеклянной рамки/
+            // рамки ресайза устаревает — вокруг максимизированного окна остаётся прозрачная
+            // полоса. Пересчитываем геометрию по фактическому DPI окна.
+            DpiChanged += (_, _) => RequestGlassFrameUpdate();
+
             // Глифы кнопок управления окном резолвятся по активному набору иконок (Задача 2):
             // стартовый рендер берёт Fluent/XAML-контуры, а активный набор применяется здесь
             // и при каждой смене полноценной темы (см. OnThemeChanged в MainWindow.UtilitiesMenu.cs).
             UpdateWindowControlGlyphs();
+            // Issue #188: стартовый глиф «развернуть/восстановить» сразу приводим к
+            // фактическому состоянию окна (при восстановленном Maximized XAML-разметка
+            // по умолчанию показывает 🗖, а должно быть 🗗).
+            SyncWindowControlGlyphs();
+
+            // Подвал строки состояния: версия приложения и ссылки обновления (issue #116).
+            InitializeFooterUpdateState();
 
             // issue #340 (0.3.9.308): файл диагностики trace.json (или legacy
             // menuclose_trace.json при его наличии) создаётся при КАЖДОМ старте — startup-
@@ -202,6 +259,9 @@ namespace Workspace1C
                 // которым закрыли меню, ещё может прийти (попап освободил захват).
                 StopMenuCloseGraceTimer();
                 UpdateTitleBarAppearance(true);
+                // Issue #179: после активации DWM мог пересоздать композицию окна и
+                // вернуть светлый системный заголовок — переустанавливаем атрибуты.
+                WindowChromeHelper.ApplySystemCaptionTheme(this);
                 // B-3 (0.3.9.311): запись активации окна БЕЗУСЛОВНА (прежде — только при
                 // pending-состоянии/снимке): число открытых меню и время с последнего
                 // закрытия меню дерева — для проверки гипотезы S4 (деактивация окна
@@ -231,7 +291,15 @@ namespace Workspace1C
                 // меню: при клике в другое окно/приложение открытый тултип исчезает,
                 // а не «висит» поверх браузера. Общий механизм ToolTipCloser дополнительно
                 // вешает Application.Deactivated — покрытие всех окон приложения.
-                ToolTipCloser.CloseAll();
+                // issue #131: закрытие откладываем на Background и выполняем только если окно
+                // действительно осталось неактивным — кратковременная деактивация (попап
+                // подсказки/меню) не должна гасить только что показанную подсказку.
+                Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    if (IsActive)
+                        return;
+                    ToolTipCloser.CloseAll();
+                }), System.Windows.Threading.DispatcherPriority.Background);
             };
 
             // «Стеклянный» полупрозрачный фон окна: подложка берётся из текущего цвета
@@ -280,8 +348,34 @@ namespace Workspace1C
             Themes.ThemeManager.ThemeChanged += OnThemeChanged;
             Closed += (_, _) => Themes.ThemeManager.ThemeChanged -= OnThemeChanged;
 
+            // Смена лицензии (пункт 4 плана ПРО): метка редакции «★» в заголовке должна
+            // появляться/исчезать сразу после активации/удаления ключа, без перезапуска.
+            // Событие приходит из потока активации (может быть фоновым) — обработчик
+            // пересобирает заголовок в UI-потоке; отписка — при закрытии окна.
+            Services.Licensing.EditionService.Changed += OnEditionServiceChanged;
+            Closed += (_, _) => Services.Licensing.EditionService.Changed -= OnEditionServiceChanged;
+
             _viewModel = viewModel ?? new ViewModels.MainViewModel();
             DataContext = _viewModel;
+
+            // Issue #183: «Системный заголовок окна» на Windows. Режим выбирается до
+            // создания HWND и первого показа: при включённой настройке окно получает
+            // стандартную системную рамку, при выключенной — прежнюю собственную
+            // безрамковую шапку с тематизируемыми кнопками. Применение — при запуске
+            // (смена значения в настройках вступает в силу после перезапуска).
+            ApplySystemTitleBarMode();
+
+            // Issue #146: изменение компоновки меню «Утилиты» (сохранение в редакторе
+            // или галочка в настройках) сразу перестраивает видимость кнопок разделов,
+            // без перезапуска. Первичное состояние выставляется при загрузке окна.
+            UtilitiesMenuEvents.LayoutChanged += OnUtilitiesMenuLayoutChanged;
+            Loaded += (_, _) => UpdateSectionButtonsVisibility();
+            Closed += (_, _) => UtilitiesMenuEvents.LayoutChanged -= OnUtilitiesMenuLayoutChanged;
+
+            // Контекстное меню строки базы (issue #56): строится кодом (см.
+            // MainWindow.ContextMenu.cs) вместо статического XAML-блока и пересобирается
+            // при смене темы/языка/настроек (см. RebuildRowContextMenu).
+            MainTree.ContextMenu = BuildRowContextMenu();
 
             // Заголовок с «дополнением» (issue #28/#34): первый вызов UpdateWindowTitle
             // выше выполнялся до присваивания _viewModel и собирал заголовок без суффикса.
@@ -340,7 +434,21 @@ namespace Workspace1C
             // устарел (issue #214).
             _viewModel.TreeRebuilding += () =>
             {
+                // issue #182: во время пересборки SelectedItem дерева может опустеть —
+                // выбор модели не очищаем, подсветка вернётся после раскладки.
+                _treeChanging = true;
+                // Issue #189: снимок выделения до пересборки. При сбросе фильтра
+                // отфильтрованный плоский список заменяется сгруппированным, и строка
+                // выбранной базы может потерять контейнер; снимок вернёт именно её.
+                _selectionBeforeRebuild =
+                    (object?)_viewModel.SelectedInfobase ?? _viewModel.SelectedGroupNode;
                 RememberTreeScroll();
+                // Откладываем запись MinWidth/MaxWidth контента (issue #21): во время
+                // перестроения дерева строки ещё не материализованы, и effective по
+                // промежуточным headerSumNow/viewportNow «залипал» бы (горизонтальная
+                // полоса при переключении на «Недавние»). Финальный проход
+                // TreeMinWidthFinalizeStep фиксирует значение по стабильному кадру.
+                _treeMinWidthDeferred = true;
                 // Замер VM-части чистого переключения вкладки (issue #21, Этап E):
                 // флаг IsListModeSwitchInProgress истинен на время RebuildGroupTreeCore.
                 if (_viewModel.IsListModeSwitchInProgress)
@@ -359,6 +467,26 @@ namespace Workspace1C
             _viewModel.TreeModalClosed += RestoreTreeScrollAfterCancel;
             _viewModel.TreeRebuilt += () =>
             {
+                // Issue #189: переход «фильтр активен → снят» фиксируем здесь, пока модель
+                // уже отражает НОВОЕ состояние поиска/тегов, а «прежнее» хранится в поле
+                // окна. Решение больше не зависит от того, найдётся ли строка с первой
+                // попытки reveal (раньше при отсутствии выделения/недостижимой цели флаг
+                // «залипал» и снятие фильтра восстанавливало offset в начало списка).
+                var filterReset = UpdateFilterResetState();
+                // Снимок выделения возвращаем в модель и раскрываем путь к строке, пока
+                // окно сохранения выбора ещё открыто (_treeChanging). Иначе дерево,
+                // заменившее плоский список сгруппированным, успевает прислать пустой
+                // SelectedItem и модель теряет выбранную базу.
+                if (!_viewModel.IsRevealNavigationInProgress)
+                    PrepareFilterResetSelection(filterReset);
+
+                // issue #182: пересборка завершена — опустевший SelectedItem больше не
+                // считается следствием перестроения (дальше действует обычное правило).
+                _treeChanging = false;
+                // Issue #130 (7OH): пересборка дерева (фильтр/поиск/смена группировки)
+                // меняет набор строк и их низы — высоту вертикальных линий пересчитываем
+                // после раскладки, иначе они остаются высотой прежнего дерева.
+                QueueGridLinesRefresh();
                 // Целевая навигация «переход к строке» (issue #31): НЕ планируем промежуточное
                 // восстановление выделения, пока идёт серия пересборок команды (Ctrl+T: смена
                 // вкладки + сброс поиска/тегов + повторная пересборка; Ctrl+цифра: пересборка).
@@ -370,7 +498,14 @@ namespace Workspace1C
                 // по окончании операции (см. MainWindow.Tree.cs).
                 if (_viewModel.IsRevealNavigationInProgress)
                 {
+                    // Issue #189: восстановление прокрутки здесь не выполняется (reveal
+                    // ведёт к цели сам), но состояние фильтра уже обновлено выше — иначе
+                    // снятие фильтра внутри навигации дало бы ложный переход
+                    // filtered→unfiltered на обычной пересборке.
                     QueueHeaderAlign();
+                    // Финальный проход сходимости ширины после пересборки (issue #21):
+                    // строки материализуются позже, и минимум фиксируется по стабильному кадру.
+                    QueueTreeMinWidthFinalize();
                     return;
                 }
 
@@ -385,8 +520,14 @@ namespace Workspace1C
                 {
                     RestoreTreeKeyboardFocus();
                     QueueHeaderAlign();
+                    // Финальный проход сходимости ширины после пересборки (issue #21):
+                    // строки материализуются позже, и минимум фиксируется по стабильному кадру.
+                    QueueTreeMinWidthFinalize();
                     return;
                 }
+
+                // Issue #189: состояние фильтра для следующей пересборки уже обновлено
+                // в UpdateFilterResetState() в начале обработчика.
 
                 // Диагностика переключения вкладки (issue #21, Этап E; флаг CM_TREESWITCH):
                 // число SizeChanged-событий дерева и итераций стабилизации выравнивания
@@ -449,8 +590,13 @@ namespace Workspace1C
                         $"heapMb={heapBytes / (1024 * 1024)}, heapAfterGcMb={heapAfterGc / (1024 * 1024)}, " +
                         $"collAdd={collAdd}, collRemove={collRemove}, collReset={collReset}, " +
                         $"resetMode={resetMode}, detach={detachCount}, flushPanels={_lastTreePoolFlushPanels}, " +
+                        $"flushMs={_lastTreePoolFlushMs}, " +
                         $"gc0={System.GC.CollectionCount(0)}, gc1={System.GC.CollectionCount(1)}, " +
-                        $"gc2={System.GC.CollectionCount(2)}");
+                        $"gc2={System.GC.CollectionCount(2)}, " +
+                        // issue #21, 1.0.0.62: число живых записей метрик компактного режима —
+                        // не должно расти от переключения вкладок (слабые ключи).
+                        $"compact={_viewModel.CompactMode}, compactEntries={ThemeManager.CompactMetricEntries}, " +
+                        $"rowsAlive={CountAliveProbeRows()}");
                 }
 
                 // Виртуализация создаёт новые контейнеры строк в проходе разметки ПОСЛЕ события
@@ -463,115 +609,37 @@ namespace Workspace1C
                 // MainTree.SizeChanged после материализации строк.
                 _headerAlignSinglePass = true;
                 QueueHeaderAlign();
-                // Освобождение старых контейнеров (issue #21, 1.0.0.41): после чистого
-                // переключения вкладки рекурсивно сбрасываем Recycling-пулы ВСЕХ панелей
-                // дерева (не только корневой, как эксперимент B 1.0.0.36) — старые строки
-                // прошлой вкладки освобождаются, heapAfterGcMb не растёт. Выполняется
-                // всегда, не под флагом диагностики (флаг лишь логирует результат).
+                // Финальный проход сходимости ширины после смены вкладки (issue #21):
+                // строки материализуются виртуализацией в проходе разметки ПОСЛЕ этого
+                // события, поэтому минимум фиксируется по стабильному кадру на
+                // ApplicationIdle, а не по промежуточным headerSumNow/viewportNow.
+                QueueTreeMinWidthFinalize();
+                // Освобождение старых контейнеров (issue #21, 1.0.0.52): панели дерева
+                // работают в VirtualizationMode.Standard (см. MainWindow.xaml) и не
+                // используют Recycling-пул ItemContainerGenerator — контейнеры строк
+                // прошлой вкладки удаляются WPF по выходу из видимой области, поэтому
+                // heapAfterGcMb не растёт, а динамическое переключение режима (источник
+                // InvalidOperationException в 1.0.0.50) больше не выполняется. Вызов лишь
+                // обновляет диагностику CM_TREESWITCH (flushPanels/flushMs = 0).
                 ScheduleTreePoolFlush();
             };
 
             // <summary>
-            // Планирует принудительный сброс Recycling-пулов всех панелей дерева после
-            // чистого переключения вкладки (issue #21, фикс 1.0.0.41; один отложенный вызов
-            // на смену). Выполняется ВСЕГДА: это рабочий механизм освобождения старых
-            // контейнеров, а не диагностический эксперимент (флаг CM_TREESWITCH_FLUSH
-            // оставлен для лога результата в CM_TREESWITCH — flushPanels).
+            // Диагностический вызов после смены вкладки (issue #21, 1.0.0.52).
+            // Панели дерева работают в VirtualizationMode.Standard (см. MainWindow.xaml)
+            // и НЕ используют Recycling-пул ItemContainerGenerator: контейнеры строк
+            // прошлой вкладки удаляются WPF по выходу из видимой области, поэтому
+            // отдельный сброс пула не нужен, а динамическое переключение режима после
+            // Measure панели (источник InvalidOperationException в 1.0.0.50) устранено.
+            // Поля flushPanels/flushMs оставлены в CM_TREESWITCH для обратной
+            // совместимости формата лога — всегда 0 (пул отсутствует).
             // </summary>
             void ScheduleTreePoolFlush()
             {
-                if (_treePoolFlushScheduled)
-                    return;
-                _treePoolFlushScheduled = true;
-                // Priority.Background, а не ApplicationIdle (issue #21, 1.0.0.46): отрисовка
-                // новой вкладки (Render) всё равно выполнится раньше, но при быстром
-                // переключении вкладок ApplicationIdle может не наступить — операции уровня
-                // idle обрабатываются, только когда очередь полностью пуста, а клики вкладок
-                // держат её занятой. Background же обрабатывается между событиями ввода,
-                // поэтому сброс успевает отработать до следующей смены вкладки и пул не
-                // копит контейнеры строк прежних вкладок всю серию переключений.
-                Dispatcher.BeginInvoke(new Action(FlushTreeRecycledContainers),
-                    System.Windows.Threading.DispatcherPriority.Background);
-            }
-
-            // <summary>
-            // Рекурсивно собирает MainTree и все реализованные контейнеры-узлы дерева:
-            // каждая строка-узел (GroupNodeViewModel) несёт собственную панель со списком
-            // строк (Recycling, см. стиль TreeViewItem), и именно ВЛОЖЕННАЯ панель плоского
-            // узла/группы держала рециклированные контейнеры строк прошлой вкладки.
-            // Кратковременное переключение VirtualizationMode.Standard (контейнеры
-            // выбрасываются, а не рециклируются) и возврат Recycling разбирают очередь
-            // переработанных контейнеров каждой панели — старые строки прежней вкладки
-            // освобождаются. Два принудительных UpdateLayout — цена полного освобождения
-            // один раз на смену вкладки. Эксперимент B 1.0.0.36 ограничивался MainTree,
-            // поэтому heapAfterGcMb продолжал расти. При сбое режим возвращается в Recycling.
-            // Плоский режим («Все/Избранное/Недавние» — одиночный плоский узел) не имеет
-            // дочерних контейнеров, но пул самого MainTree в этом случае тоже держит
-            // рециклированные контейнеры строк — сброс выполняется и для одного MainTree.
-            // </summary>
-            void FlushTreeRecycledContainers()
-            {
-                _treePoolFlushScheduled = false;
                 if (MainTree is null)
                     return;
-                try
-                {
-                    // Собираем контейнеры ДО переключения режима: после Standard генератор
-                    // может пересоздать часть контейнеров, и обход по ним станет циклическим.
-                    // В плоском режиме CollectTreeContainers не находит дочерних контейнеров,
-                    // и список содержит только сам MainTree. Ранний return в этом случае
-                    // оставлял очередь Recycler'а корневого дерева неразобранной: контейнеры
-                    // строк прошлой вкладки оставались в пуле ItemContainerGenerator и
-                    // удерживали данные (рост heapAfterGcMb ~5 МБ/смену, flushPanels=0 —
-                    // issue #21). Переключаем режим всегда, хотя бы для MainTree.
-                    var containers = new List<System.Windows.Controls.ItemsControl> { MainTree };
-                    CollectTreeContainers(MainTree, containers);
-                    // Standard: каждой панели «предлагаем» выбросить контейнеры, которые
-                    // не нужны для текущего фрагмента (включая очередь Recycler'а).
-                    foreach (var container in containers)
-                        VirtualizingPanel.SetVirtualizationMode(container, System.Windows.Controls.VirtualizationMode.Standard);
-                    MainTree.UpdateLayout();
-                    // Возвращаем Recycling: панели работают как раньше, но без мусора.
-                    foreach (var container in containers)
-                        VirtualizingPanel.SetVirtualizationMode(container, System.Windows.Controls.VirtualizationMode.Recycling);
-                    MainTree.UpdateLayout();
-                    _lastTreePoolFlushPanels = containers.Count;
-                    if (TraceFlags.IsEnabled(TraceFlags.TreeSwitchFlag))
-                        AppServices.GetRequiredService<IAppLogger>().Info(
-                            $"CM_TREESWITCH_FLUSH: освобождены Recycling-панели дерева ({containers.Count} шт.) после смены вкладки");
-                }
-                catch
-                {
-                    // Сброс не должен ломать раскладку: возвращаем режим Recycling.
-                    try { RestoreTreeRecyclingMode(); }
-                    catch { /* не мешаем раскладке */ }
-                }
-            }
-
-            // Возвращает всем собранным контейнерам режим Recycling (на случай сбоя флаша).
-            void RestoreTreeRecyclingMode()
-            {
-                if (MainTree is null)
-                    return;
-                VirtualizingPanel.SetVirtualizationMode(MainTree, System.Windows.Controls.VirtualizationMode.Recycling);
-                for (var i = 0; i < MainTree.Items.Count; i++)
-                {
-                    if (MainTree.ItemContainerGenerator.ContainerFromIndex(i) is System.Windows.Controls.TreeViewItem tvi)
-                        VirtualizingPanel.SetVirtualizationMode(tvi, System.Windows.Controls.VirtualizationMode.Recycling);
-                }
-            }
-
-            // Собирает реализованные контейнеры поддерева ItemsControl (рекурсивно).
-            void CollectTreeContainers(System.Windows.Controls.ItemsControl parent, List<System.Windows.Controls.ItemsControl> result)
-            {
-                for (var i = 0; i < parent.Items.Count; i++)
-                {
-                    if (parent.ItemContainerGenerator.ContainerFromIndex(i) is not System.Windows.Controls.TreeViewItem tvi)
-                        continue;
-                    result.Add(tvi);
-                    if (tvi.Items.Count > 0)
-                        CollectTreeContainers(tvi, result);
-                }
+                _lastTreePoolFlushPanels = 0;
+                _lastTreePoolFlushMs = 0;
             }
             // «Найти в списке» (issue #285): цель выставлена во вьюмодели, и при восстановлении
             // строки прокрутку нужно вести к цели, а не возвращать прежнюю позицию. Флаг читает
@@ -629,9 +697,8 @@ namespace Workspace1C
 
             UpdateThemeButton();
 
-            // Компактный режим: синхронизируем состояние кнопки на верхней панели.
-            if (CompactModeButton != null)
-                CompactModeButton.IsChecked = _viewModel.CompactMode;
+            // Навигация 1.0.1.99: отдельного переключателя компактного режима
+            // на панели больше нет — состояние хранится в настройках.
 
             // Применяем сохранённые ширины колонок списка баз.
             ApplySavedColumnWidths();
@@ -661,11 +728,27 @@ namespace Workspace1C
                 try { RegisterLaunchHotkeys(); } catch { /* ignore */ }
                 try { RegisterFavoriteHotkeys(); } catch { /* ignore */ }
 
+                // Глобальная горячая клавиша «показать главное окно» (issue #82):
+                // регистрируется после создания дескриптора окна и перерегистрируется
+                // при изменении настройки без перезапуска.
+                try { RegisterGlobalShowWindowHotkey(); } catch { /* ignore */ }
+                _viewModel.PropertyChanged += OnGlobalShowWindowHotkeyChanged;
+                Closed += (_, _) =>
+                {
+                    _viewModel.PropertyChanged -= OnGlobalShowWindowHotkeyChanged;
+                    UnregisterGlobalShowWindowHotkey();
+                };
+
                 // Блокировка приложения (issue #294): если приложение было заблокировано
                 // в прошлом сеансе (закрыто из трея, выход), при запуске окно открывается
                 // с оверлеем и окном ввода пароля. Блокировка снимается только верным
                 // паролем; закрытие запроса уводит окно обратно в трей.
                 try { _viewModel.RestoreAppLockOnStartup(); } catch { /* не блокируем запуск */ }
+
+                // Issue #198: «Сворачивать после запуска» — окно уходит в трей/панель
+                // задач. Выполняется после инициализации трея (выше) и восстановления
+                // блокировки, чтобы не прятать окно с запросом пароля.
+                try { ApplyStartupMinimize(); } catch { /* не блокируем запуск */ }
 
                 // Раскрытие/сворачивание группы меняет глубину первой видимой базы,
                 // из-за чего выравнивание заголовка с данными устаревает и колонки
@@ -673,12 +756,32 @@ namespace Workspace1C
                 // компенсатор сдвига заголовка при каждом изменении состояния узла.
                 try
                 {
-                    MainTree.AddHandler(
-                        TreeViewItem.ExpandedEvent,
-                        new RoutedEventHandler(OnMainTree_GroupExpansionChanged));
-                    MainTree.AddHandler(
-                        TreeViewItem.CollapsedEvent,
-                        new RoutedEventHandler(OnMainTree_GroupExpansionChanged));
+                    // Issue #130 (7OH): подписка на Expanded/Collapsed нужна не только
+                    // для выравнивания заголовка (issue #119), но и для пересчёта высоты
+                    // вертикальных линий сетки после разворота/сворачивания группы.
+                    _groupExpansionHandler ??= OnMainTree_GroupExpansionChanged;
+                    MainTree.AddHandler(TreeViewItem.ExpandedEvent, _groupExpansionHandler);
+                    MainTree.AddHandler(TreeViewItem.CollapsedEvent, _groupExpansionHandler);
+
+                    // issue #182 (1.0.1.135): раскрытие группы с большим числом элементов
+                    // пересоздаёт контейнеры строк несколькими проходами раскладки. Когда
+                    // виртуализация снова материализует контейнер выбранной строки,
+                    // возвращаем ей подсветку (без прокрутки — позиция списка сохраняется).
+                    MainTree.ItemContainerGenerator.StatusChanged += OnMainTreeContainersGenerated;
+
+                    // Обязательная отписка: дерево живёт дольше, чем обработчик окна
+                    // (закрытие/повторное открытие главного окна), без неё подписки
+                    // накапливались бы вместе с удержанием окна.
+                    Closed += (_, _) =>
+                    {
+                        if (MainTree is not null)
+                            MainTree.ItemContainerGenerator.StatusChanged -= OnMainTreeContainersGenerated;
+                        if (_groupExpansionHandler is null || MainTree is null)
+                            return;
+                        MainTree.RemoveHandler(TreeViewItem.ExpandedEvent, _groupExpansionHandler);
+                        MainTree.RemoveHandler(TreeViewItem.CollapsedEvent, _groupExpansionHandler);
+                        _groupExpansionHandler = null;
+                    };
                 }
                 catch
                 {
@@ -751,6 +854,29 @@ namespace Workspace1C
                     QueueHeaderAlign();
                 }
 
+                // Issue #130: линии сетки зависят от состава видимых колонок —
+                // перерисовываем их при скрытии/показе колонки и при переключении
+                // самих опций «Выводить линии». Позиции вертикальных линий считает
+                // единый оверлей по ширинам заголовка (после AlignHeaderToData),
+                // поэтому на каждое движение разделителя полная перерисовка не нужна.
+                if (e.PropertyName is nameof(MainViewModel.ShowHorizontalGridLines)
+                    or nameof(MainViewModel.ShowVerticalGridLines)
+                    or nameof(MainViewModel.ShowVersionColumn)
+                    or nameof(MainViewModel.ShowLaunchModeColumn)
+                    or nameof(MainViewModel.ShowServerColumn)
+                    or nameof(MainViewModel.ShowLastLaunchColumn)
+                    or nameof(MainViewModel.ShowSizeColumn)
+                    or nameof(MainViewModel.ShowModifiedColumn)
+                    or nameof(MainViewModel.ShowLastBackupColumn)
+                    or nameof(MainViewModel.ShowConfigurationColumn)
+                    or nameof(MainViewModel.ShowConfigurationVersionColumn)
+                    or nameof(MainViewModel.ShowActionsColumn)
+                    or nameof(MainViewModel.ShowFavoritesButton)
+                    or nameof(MainViewModel.ShowPinnedButton))
+                {
+                    RefreshGridLines();
+                }
+
                 // Меню закладок (issue #356): сочетание — часть системных биндингов
                 // закладок, перерегистрируется отдельно (RegisterFavoriteHotkeys).
                 if (e.PropertyName is nameof(MainViewModel.HotkeyBookmarksMenu))
@@ -776,6 +902,8 @@ namespace Workspace1C
                     or nameof(MainViewModel.HotkeySwitchUser)
                     // Меню служб (issue #11, пункт 6): настраиваемый хоткей.
                     or nameof(MainViewModel.HotkeyServicesMenu)
+                    // «Собрать диагностику» (issue #99, v1.0.1.23): настраиваемый хоткей.
+                    or nameof(MainViewModel.HotkeyCollectDiagnostics)
                     // Автообновление платформы 1С (функция 9, этап 0.3.9.214):
                     // сочетание применяется сразу после «ОК», а не после перезапуска
                     // (issue #38).
@@ -817,7 +945,13 @@ namespace Workspace1C
 
 
 
-        /// <summary>Современный рендерер меню трея (скругление, hover, светлый фон).</summary>
+        /// <summary>Активна ли тёмная тема приложения (для палитры меню трея, issue #107).
+        /// Читается при каждом рендере, поэтому смена темы «на лету» сразу красит меню.</summary>
+        internal static bool TrayMenuIsDark =>
+            Workspace1C.Themes.ThemeManager.CurrentTheme == Workspace1C.Themes.ThemeManager.DarkThemeName;
+
+        /// <summary>Современный рендерер меню трея (скругление, hover; палитра
+        /// выбирается по активной теме — светлый/тёмный вариант, issue #107).</summary>
         private sealed class ModernTrayMenuRenderer : Forms.ToolStripProfessionalRenderer
         {
             public ModernTrayMenuRenderer() : base(new ModernTrayColorTable())
@@ -834,7 +968,10 @@ namespace Workspace1C
                 }
 
                 var rect = new Drawing.Rectangle(2, 0, e.Item.Width - 4, e.Item.Height);
-                using var b = new Drawing.SolidBrush(Drawing.Color.FromArgb(239, 246, 255));
+                // Светлая тема: светло-голубой hover; тёмная (issue #107): slate-700.
+                using var b = new Drawing.SolidBrush(TrayMenuIsDark
+                    ? Drawing.Color.FromArgb(51, 65, 85)
+                    : Drawing.Color.FromArgb(239, 246, 255));
                 e.Graphics.SmoothingMode = Drawing.Drawing2D.SmoothingMode.AntiAlias;
                 using var path = RoundedRect(rect, 6);
                 e.Graphics.FillPath(b, path);
@@ -843,15 +980,21 @@ namespace Workspace1C
             protected override void OnRenderItemText(Forms.ToolStripItemTextRenderEventArgs e)
             {
                 e.TextColor = e.Item is Forms.ToolStripLabel
-                    ? Drawing.Color.FromArgb(100, 116, 139)
-                    : Drawing.Color.FromArgb(30, 41, 59);
+                    ? (TrayMenuIsDark
+                        ? Drawing.Color.FromArgb(148, 163, 184)   // slate-400 — заголовки блоков
+                        : Drawing.Color.FromArgb(100, 116, 139))
+                    : (TrayMenuIsDark
+                        ? Drawing.Color.FromArgb(241, 245, 249)   // slate-100 — текст пунктов
+                        : Drawing.Color.FromArgb(30, 41, 59));
                 base.OnRenderItemText(e);
             }
 
             protected override void OnRenderSeparator(Forms.ToolStripSeparatorRenderEventArgs e)
             {
                 var y = e.Item.Height / 2;
-                using var pen = new Drawing.Pen(Drawing.Color.FromArgb(226, 232, 240));
+                using var pen = new Drawing.Pen(TrayMenuIsDark
+                    ? Drawing.Color.FromArgb(51, 65, 85)
+                    : Drawing.Color.FromArgb(226, 232, 240));
                 e.Graphics.DrawLine(pen, 28, y, e.Item.Width - 8, y);
             }
 
@@ -868,21 +1011,38 @@ namespace Workspace1C
             }
         }
 
+        /// <summary>Цветовая таблица меню трея: палитра выбирается по активной теме
+        /// приложения (светлая/тёмная — issue #107). Значения читаются при каждом
+        /// рендере, поэтому смена темы «на лету» сразу перекрашивает меню.</summary>
         private sealed class ModernTrayColorTable : Forms.ProfessionalColorTable
         {
-            public override Drawing.Color MenuBorder => Drawing.Color.FromArgb(226, 232, 240);
+            // Тёмная палитра (issue #107): фон #1E293B (ContentBackground тёмной темы),
+            // hover #334155, границы #334155, текст задаёт OnRenderItemText рендерера.
+            public override Drawing.Color MenuBorder => TrayMenuIsDark
+                ? Drawing.Color.FromArgb(51, 65, 85)
+                : Drawing.Color.FromArgb(226, 232, 240);
             public override Drawing.Color MenuItemBorder => Drawing.Color.Transparent;
-            public override Drawing.Color MenuItemSelected => Drawing.Color.FromArgb(239, 246, 255);
-            public override Drawing.Color MenuItemSelectedGradientBegin => Drawing.Color.FromArgb(239, 246, 255);
-            public override Drawing.Color MenuItemSelectedGradientEnd => Drawing.Color.FromArgb(239, 246, 255);
-            public override Drawing.Color MenuItemPressedGradientBegin => Drawing.Color.FromArgb(219, 234, 254);
-            public override Drawing.Color MenuItemPressedGradientEnd => Drawing.Color.FromArgb(219, 234, 254);
-            public override Drawing.Color ImageMarginGradientBegin => Drawing.Color.FromArgb(248, 250, 252);
-            public override Drawing.Color ImageMarginGradientMiddle => Drawing.Color.FromArgb(248, 250, 252);
-            public override Drawing.Color ImageMarginGradientEnd => Drawing.Color.FromArgb(248, 250, 252);
-            public override Drawing.Color ToolStripDropDownBackground => Drawing.Color.FromArgb(255, 255, 255);
-            public override Drawing.Color SeparatorDark => Drawing.Color.FromArgb(226, 232, 240);
-            public override Drawing.Color SeparatorLight => Drawing.Color.FromArgb(241, 245, 249);
+            public override Drawing.Color MenuItemSelected => TrayMenuIsDark
+                ? Drawing.Color.FromArgb(51, 65, 85)
+                : Drawing.Color.FromArgb(239, 246, 255);
+            public override Drawing.Color MenuItemSelectedGradientBegin => MenuItemSelected;
+            public override Drawing.Color MenuItemSelectedGradientEnd => MenuItemSelected;
+            public override Drawing.Color MenuItemPressedGradientBegin => TrayMenuIsDark
+                ? Drawing.Color.FromArgb(51, 65, 85)
+                : Drawing.Color.FromArgb(219, 234, 254);
+            public override Drawing.Color MenuItemPressedGradientEnd => MenuItemPressedGradientBegin;
+            public override Drawing.Color ImageMarginGradientBegin => ToolStripDropDownBackground;
+            public override Drawing.Color ImageMarginGradientMiddle => ToolStripDropDownBackground;
+            public override Drawing.Color ImageMarginGradientEnd => ToolStripDropDownBackground;
+            public override Drawing.Color ToolStripDropDownBackground => TrayMenuIsDark
+                ? Drawing.Color.FromArgb(30, 41, 59)
+                : Drawing.Color.FromArgb(255, 255, 255);
+            public override Drawing.Color SeparatorDark => TrayMenuIsDark
+                ? Drawing.Color.FromArgb(51, 65, 85)
+                : Drawing.Color.FromArgb(226, 232, 240);
+            public override Drawing.Color SeparatorLight => TrayMenuIsDark
+                ? Drawing.Color.FromArgb(51, 65, 85)
+                : Drawing.Color.FromArgb(241, 245, 249);
         }
 
 
@@ -1081,8 +1241,9 @@ namespace Workspace1C
         /// <summary>Альфа полупрозрачной подложки «стекла» — 0xE8 (~91% непрозрачности).</summary>
         private const byte GlassBackgroundAlpha = 0xE8;
 
-        // DWMWA_SYSTEMBACKDROP_TYPE (38): 2 = Mica, 3 = Acrylic.
+        // DWMWA_SYSTEMBACKDROP_TYPE (38): 1 = None, 2 = Mica, 3 = Acrylic.
         private const int DwmSystemBackdropType = 38;
+        private const int DwmBackdropNone = 1;
         private const int DwmBackdropAcrylic = 3;
         private const int DwmBackdropMica = 2;
 
@@ -1110,24 +1271,155 @@ namespace Workspace1C
         }
 
         /// <summary>
+        /// Выбирает оформление главного окна по настройке «Системный заголовок окна»
+        /// (issue #183) до создания HWND и первого показа. Включена — стандартная
+        /// системная рамка Windows: <c>WindowChrome</c> снимается, собственная полоса
+        /// заголовка скрывается, перетаскивание/разворот/ресайз обеспечивает система.
+        /// Выключена — прежний безрамковый режим: <c>WindowChrome</c> из XAML с
+        /// <c>CaptionHeight=0</c>, собственная шапка и кнопки «свернуть/развернуть/закрыть».
+        /// Смена значения в настройках вступает в силу после перезапуска приложения.
+        /// </summary>
+        private void ApplySystemTitleBarMode()
+        {
+            var plan = SystemTitleBarPolicy.CreatePlan(_viewModel.UseSystemTitleBar);
+            _usesSystemTitleBar = plan.UseSystemTitleBar;
+
+            // Дочерние окна (диалоги) выбирают оформление тем же правилом через
+            // WindowChromeHelper: общий статический режим, чтобы новые диалоги сразу
+            // открывались в выбранном стиле (без перезапуска для них).
+            WindowChromeHelper.ConfigureSystemTitleBar(plan.UseSystemTitleBar);
+
+            try
+            {
+                if (plan.AttachWindowChrome)
+                {
+                    // Безрамковый режим: WindowChrome уже задан в XAML главного окна.
+                    // Issue #179: WindowStyle=None обязателен — иначе под WindowChrome
+                    // остаётся стандартный неклиентский каркас и кнопки окна смещаются
+                    // на его толщину. Ресайз даёт WindowChrome.ResizeBorderThickness.
+                    WindowStyle = WindowStyle.None;
+                    ResizeMode = ResizeMode.CanResize;
+                    TitleBarBorder.Visibility = Visibility.Visible;
+                    if (TitleBarSeparator is not null)
+                        TitleBarSeparator.Visibility = Visibility.Visible;
+                    if (WindowFrameBorder is not null)
+                        WindowFrameBorder.Visibility = Visibility.Visible;
+                }
+                else
+                {
+                    // Системная рамка: возвращаем окну стандартный неклиентский каркас.
+                    // WindowChrome из XAML снимается — иначе WPF продолжал бы рисовать
+                    // собственную рамку без системных кнопок.
+                    System.Windows.Shell.WindowChrome.SetWindowChrome(this, null);
+                    WindowStyle = WindowStyle.SingleBorderWindow;
+                    ResizeMode = ResizeMode.CanResize;
+                    TitleBarBorder.Visibility = Visibility.Collapsed;
+                    if (TitleBarSeparator is not null)
+                        TitleBarSeparator.Visibility = Visibility.Collapsed;
+                    // Видимая оверлей-рамка (issue #273) нужна только безрамковому окну:
+                    // с системной рамкой она рисовала бы второй контур внутри клиента.
+                    if (WindowFrameBorder is not null)
+                        WindowFrameBorder.Visibility = Visibility.Collapsed;
+                }
+            }
+            catch
+            {
+                // Сбой выбора оформления не должен мешать запуску: остаётся вид из XAML.
+            }
+
+            // Issue #179: при системной рамке включаем тёмный системный заголовок
+            // в тёмной теме; при собственной шапке системного заголовка нет.
+            // До появления HWND (конструктор) применять нечего — повторно вызываем
+            // в OnWindowSourceInitialized сразу после создания окна.
+            if (new System.Windows.Interop.WindowInteropHelper(this).Handle != IntPtr.Zero)
+                WindowChromeHelper.ApplySystemCaptionTheme(this);
+        }
+
+        /// <summary>
         /// Применяет стеклянное оформление, когда у окна появился HWND (SourceInitialized):
         /// полупрозрачная подложка темы, системный acrylic/mica (или blur-behind) и
         /// скруглённые углы. Никакие сбои DWM не должны блокировать запуск окна.
         /// </summary>
         private void OnWindowSourceInitialized(object? sender, EventArgs e)
         {
+            // Issue #188: HWND создан — фиксируем состояние до первого показа
+            // (no-op без флага CM_WINDOWSTATE).
+            Services.WindowStateTrace.Log(
+                "sourceInitialized",
+                WindowState.ToString(),
+                new Services.WindowLayoutBounds(ActualWidth, ActualHeight, Left, Top),
+                new Services.WindowLayoutBounds(RestoreBounds.Width, RestoreBounds.Height, RestoreBounds.Left, RestoreBounds.Top),
+                IsLoaded);
+
             try
             {
-                var hwnd = new System.Windows.Interop.WindowInteropHelper(this).Handle;
+                // Issue #179: HWND уже создан — сразу ставим тёмный системный заголовок
+                // и caption-цвета темы до первой отрисовки, иначе при старте в тёмной
+                // теме заголовок появлялся белым и темнел только после манипуляций.
+                WindowChromeHelper.ApplySystemCaptionTheme(this);
                 ApplyGlassBackground();
-                ApplySystemBackdrop(hwnd);
-                ApplyCornerPreference();
+                // Issue #195/#206 (1.0.2.2): СНАЧАЛА регистрируем собственный каркас
+                // (рамка/шапка/корневой контейнер), и только ПОТОМ синхронизируем DWM
+                // (backdrop/скругление). Раньше ApplySystemBackdrop/ApplyCornerPreference
+                // вызывались до регистрации: HasOwnRoundedChrome был false, и на первом
+                // кадре включался прямоугольный backdrop DWM — «чёрная заливка» за
+                // скруглением (H1) «пропадала после первого перетаскивания». Порядок
+                // «каркас → DWM» убирает артефакт первого кадра.
+                // Главное окно оформлено собственными средствами и не проходит через
+                // WindowChromeHelper.Apply, поэтому видимая рамка (issue #273) раньше
+                // оставалась прямоугольной при скруглённых углах DWM — «скругление с
+                // квадратной рамкой» (issue #126). Подключаем тот же механизм: радиус
+                // по фактическому состоянию DWM с пересчётом после показа окна, при
+                // максимизации и при смене темы/композиции. При системной рамке
+                // (issue #183) оверлей-рамки нет — системный каркас рисует DWM.
+                if (!_usesSystemTitleBar)
+                {
+                    // Issue #195: шапка главного окна получает тот же радиус верхних
+                    // углов, что рамка и содержимое (раньше TitleBarBorder не передавался
+                    // и верхние углы шапки могли расходиться с рамкой — «разные размеры
+                    // скругления»). Рамка/шапка/содержимое — один радиус.
+                    WindowChromeHelper.AttachFrameCornerTracking(this, WindowFrameBorder, TitleBarBorder);
+                    // Issue #195: главное окно клипуется по скруглённому контуру тем
+                    // же радиусом, что и видимая рамка, — скругление одинаково с
+                    // дочерними окнами, за рамкой в четырёх углах ничего не рисуется.
+                    // Обратный вызов переключает подложку при смене режима скругления
+                    // (вход/выход из RDP): прозрачный фон + непрозрачный обрезанный
+                    // слой против acrylic.
+                    WindowChromeHelper.AttachOwnContentRounding(this, RootContentHost, ApplyGlassBackground);
+                }
+                // Issue #195/#206 (1.0.2.3): ЕДИНАЯ точка применения режима окна —
+                // backdrop + corner preference + glass frame — из чистой политики
+                // WindowBackdropModePolicy (один «авторитет» скругления и фона на окно).
+                // Заменяет разрозненные ApplySystemBackdrop/ApplyCornerPreference.
+                // Системная рамка (#185) учтена внутри политики (SystemFrame → Square).
+                WindowChromeHelper.ApplyBackdropMode(this);
             }
             catch
             {
                 // Не блокируем запуск из-за недоступности эффекта стекла.
             }
+
+            // Issue #171: HWND уже создан — подтверждаем сохранённое состояние окна
+            // (Maximized/Normal) до показа. Окончательное подтверждение — на Loaded
+            // (см. OnWindowLoaded), когда окно уже размещено на экране.
+            EnsureSavedWindowState(finalAttempt: false);
+            // Issue #188: HWND создан и состояние применено — сразу рисуем правильный
+            // глиф (🗗 для Maximized), не дожидаясь StateChanged/Loaded.
+            SyncWindowControlGlyphs();
         }
+
+        /// <summary>
+        /// Issue #195 (уточнение 1.0.1.158): <b>нужно ли скруглять главное окно своими
+        /// средствами</b> — собственная шапка (не системная рамка), окно не развёрнуто
+        /// И DWM окно само НЕ скругляет (<see cref="WindowChromeHelper.IsDwmRoundingExpected"/>).
+        /// Только в этом режиме фон окна прозрачный, подложка темы — на обрезанном по
+        /// скруглению <c>RootContentHost</c>, acrylic/mica не включается, а углы HWND
+        /// срезаются регионом. На Windows 11, где DWM скругляет окно сам, доверяем
+        /// системе: регион не применяется, backdrop включён (регресс 1.0.1.156).
+        /// </summary>
+        private bool OwnContentRoundingActive =>
+            !_usesSystemTitleBar && RootContentHost is not null
+            && WindowState != WindowState.Maximized;
 
         /// <summary>
         /// Полупрозрачная подложка окна: берём текущий цвет темы (ContentBackgroundBrush,
@@ -1140,7 +1432,49 @@ namespace Workspace1C
             if (TryFindResource("ContentBackgroundBrush") is SolidColorBrush brush)
             {
                 var c = brush.Color;
-                Background = new SolidColorBrush(Color.FromArgb(GlassBackgroundAlpha, c.R, c.G, c.B));
+                // Issue #183/#185: при системной рамке «стеклянная» полупрозрачность
+                // не нужна (она рассчитана на расширенную рамку WindowChrome) — фон
+                // делаем непрозрачным, чтобы окно не просвечивало рабочим столом.
+                // Issue #195: при СОБСТВЕННОМ скруглении (RDP/Windows 10, DWM окно не
+                // скругляет) подложка тоже непрозрачная — acrylic выключен, а
+                // полупрозрачный слой поверх непрокомпозированного фона (белого в RDP)
+                // давал светлый «белый артефакт» в углах. Непрозрачная подложка
+                // совпадает с поведением дочерних окон и не «просвечивает».
+                var opaque = SystemTitleBarCompositionPolicy
+                        .RequiresOpaqueWindowBackground(_usesSystemTitleBar)
+                    || OwnContentRoundingActive;
+                var surface = opaque
+                    ? new SolidColorBrush(Color.FromRgb(c.R, c.G, c.B))
+                    : new SolidColorBrush(Color.FromArgb(GlassBackgroundAlpha, c.R, c.G, c.B));
+                // Issue #195 (H1, исправление 1.0.1.170): решение о прозрачности фона
+                // окна принимает ЕДИНАЯ политика WindowContentRoundingPolicy (та же, что
+                // у диалогов) с полным набором флагов среды.
+                // Issue #195/#206 (1.0.2.3): окно WPF НЕ многослойное
+                // (AllowsTransparency == false) — композитор прозрачность НЕ гарантирует
+                // (compositorGuaranteesTransparency: false), поэтому фон окна всегда
+                // НЕПРОЗРАЧЕН (= подложке темы). Непрокрашенный угол больше не может
+                // показать «заливку» за скруглением (H1/H3).
+                bool transparent = WindowContentRoundingPolicy.ShouldWindowBackgroundBeTransparent(
+                    WindowSizeMath.DefaultContentCornerRadius,
+                    RemoteSessionDetector.IsRemoteSession(),
+                    systemFrame: _usesSystemTitleBar,
+                    opaqueMode: false,
+                    compositorGuaranteesTransparency: false);
+                // Непрозрачный фон окна (сплошной цвет подложки темы).
+                var windowSurface = new SolidColorBrush(Color.FromRgb(c.R, c.G, c.B));
+                // Issue #195: подложка темы лежит на корневом контейнере содержимого
+                // (RootContentHost), обрезанном по скруглённому контуру, а фон самого
+                // окна — непрозрачный (= подложке темы). При системной рамке фон тоже
+                // на самом окне, как раньше.
+                if (!_usesSystemTitleBar && RootContentHost is not null)
+                {
+                    RootContentHost.Background = surface;
+                    Background = transparent ? Brushes.Transparent : windowSurface;
+                }
+                else
+                {
+                    Background = transparent ? Brushes.Transparent : windowSurface;
+                }
             }
         }
 
@@ -1165,7 +1499,9 @@ namespace Workspace1C
 
                 AppTitleBlock.SetResourceReference(
                     TextBlock.ForegroundProperty,
-                    active ? "ButtonTextBrush" : "TextPrimaryBrush");
+                    // Заголовок «на акценте» контрастен фактическому акценту (issue #26):
+                    // при тёмном пользовательском акценте белый, при светлом — чёрный.
+                    active ? "AccentTextBrush" : "TextPrimaryBrush");
 
                 // Кнопки управления окном: на акцентной шапке нужен вариант «на акценте»
                 // (значок ButtonTextBrush), на обычной — стандартный (значок TextSecondaryBrush).
@@ -1198,6 +1534,12 @@ namespace Workspace1C
                         MaximizeButton.ClearValue(WindowChromeHelper.HoverBrushProperty);
                     }
                 }
+
+                // Issue #194 (1.0.1.147): после замены Style кнопок заново применяем
+                // геометрию из общей политики — замена стиля снимала XAML-триггеры
+                // компактного режима, и кнопки главного окна оставались 40×34, пока
+                // у дочерних становились 34×30.
+                ApplyTitleBarButtonMetrics();
             }
             catch
             {
@@ -1206,21 +1548,73 @@ namespace Workspace1C
         }
 
         /// <summary>
+        /// Issue #194 (1.0.1.147): единая геометрия кнопок шапки главного окна из
+        /// <see cref="WindowButtonMetricsPolicy"/> — ширина/высота кнопок и правый отступ
+        /// группы задаются ЛОКАЛЬНО, чтобы они не терялись при замене <c>Style</c> кнопок
+        /// на акцентный/обычный вариант (<see cref="UpdateTitleBarAppearance"/>). Прежде
+        /// замена стиля снимала XAML-триггеры компактного режима, и в компактном режиме
+        /// кнопки главного окна оставались 40×34, а у дочерних становились 34×30 — именно
+        /// это видел пользователь (в обычном режиме расхождения не было). Теперь и главное,
+        /// и дочерние окна берут размеры из одной политики.
+        /// </summary>
+        private void ApplyTitleBarButtonMetrics()
+        {
+            var metrics = WindowButtonMetricsPolicy.Resolve(ThemeManager.IsCompactMode);
+
+            if (TitleBarButtonsPanel is not null)
+            {
+                TitleBarButtonsPanel.Margin = new Thickness(0, 0, metrics.RightInset, 0);
+                WindowChromeHelper.ApplyWindowButtonSpacing(TitleBarButtonsPanel, metrics.Compact);
+            }
+
+            foreach (var button in new[] { MinimizeButton, MaximizeButton, CloseButton })
+            {
+                if (button is null)
+                    continue;
+                button.Width = metrics.Width;
+                button.Height = metrics.Height;
+            }
+        }
+
+        /// <summary>
         /// Включает системный размытый фон: на Windows 11 — acrylic (DWMSBT_TRANSIENTWINDOW),
         /// при недоступности — mica (DWMSBT_MAINWINDOW); на старых Windows — blur-behind.
         /// Если ничего не удалось, откатываемся на полупрозрачный фон без размытия.
+        /// <para>
+        /// Issue #195 (уточнение 1.0.1.156): при собственном скруглении окна backdrop
+        /// явно выключается (<c>DWMSBT_NONE</c>) — прямоугольная подложка DWM заливает
+        /// четыре угла HWND за круглой рамкой («белая заливка» в светлой теме), и её
+        /// не убирают ни клип WPF-элемента, ни регион <c>SetWindowRgn</c>.
+        /// </para>
         /// </summary>
         private void ApplySystemBackdrop(IntPtr hwnd)
         {
             if (hwnd == IntPtr.Zero)
                 return;
 
+            // Issue #185: системная рамка — backdrop не включаем (no-op).
+            if (!SystemTitleBarCompositionPolicy.UseAcrylicBackdrop(_usesSystemTitleBar))
+                return;
+
             try
             {
+                // Issue #195 (1.0.1.156): при собственном скруглении backdrop запрещён.
+                bool backdropForbidden =
+                    SystemTitleBarCompositionPolicy.IsBackdropForbiddenForOwnRounding(OwnContentRoundingActive);
+
                 // Windows 11 (build >= 22000): системный acrylic backdrop,
                 // при недоступности — mica.
                 if (Environment.OSVersion.Version.Build >= 22000)
                 {
+                    if (backdropForbidden)
+                    {
+                        // Явно ставим DWMSBT_NONE: если backdrop был включён ранее
+                        // (например, окно стартовало развёрнутым), его нужно снять.
+                        int none = DwmBackdropNone;
+                        DwmSetWindowAttribute(hwnd, DwmSystemBackdropType, ref none, sizeof(int));
+                        return;
+                    }
+
                     int backdrop = DwmBackdropAcrylic;
                     if (DwmSetWindowAttribute(hwnd, DwmSystemBackdropType, ref backdrop, sizeof(int)) == 0)
                         return;
@@ -1230,7 +1624,11 @@ namespace Workspace1C
                         return;
                 }
 
-                // Старые Windows: классический blur-behind.
+                // Старые Windows: классический blur-behind. При собственном скруглении
+                // не включаем — размытие дало бы непрозрачную заливку в углах.
+                if (backdropForbidden)
+                    return;
+
                 var bb = new DwmBlurBehind { dwFlags = DwmBbEnable, fEnable = 1 };
                 DwmEnableBlurBehindWindow(hwnd, ref bb);
             }
@@ -1243,20 +1641,22 @@ namespace Workspace1C
         /// <summary>
         /// Скруглённые углы окна в стиле glass на уровне DWM (Windows 11). В развёрнутом
         /// состоянии углы обнуляются, чтобы в углах окна не просвечивал рабочий стол.
+        /// <para>
+        /// Issue #195 (уточнение 1.0.1.156): при собственном скруглении окно НЕ скругляет
+        /// DWM (<c>DWMWCP_DONOTROUND</c>) — скругление даёт регион HWND (<c>SetWindowRgn</c>),
+        /// иначе DWM рисовал бы своё скругление поверх нашей прямоугольной подложки и в
+        /// углах оставалась бы заливка. Развёрнутое окно — тоже прямые углы.
+        /// </para>
         /// </summary>
         private void ApplyCornerPreference()
         {
             try
             {
-                if (Environment.OSVersion.Version.Build < 22000)
-                    return;
-
-                var hwnd = new System.Windows.Interop.WindowInteropHelper(this).Handle;
-                if (hwnd == IntPtr.Zero)
-                    return;
-
-                int pref = WindowState == WindowState.Maximized ? DwmCornerDoNotRound : DwmCornerRound;
-                DwmSetWindowAttribute(hwnd, DwmWindowCornerPreference, ref pref, sizeof(int));
+                // Issue #195/#206 (цикл 1.0.2.5): единый авторитет формы — DWM там, где
+                // он фактически скругляет (локальная Windows 11 + композиция), иначе
+                // регион HWND. Решение принимает общий помощник (та же политика
+                // WindowBackdropModePolicy, что и у диалогов) — без дублирования логики.
+                WindowChromeHelper.ApplyBackdropMode(this);
             }
             catch
             {
@@ -1265,24 +1665,138 @@ namespace Workspace1C
         }
 
         /// <summary>
-        /// При максимизации возвращаем толщину стеклянной рамки к 0: это известное
-        /// обходное решение, иначе окно с WindowChrome и расширенной стеклянной рамкой
-        /// (GlassFrameThickness=-1) при развороте перекрывает панель задач Windows 11.
+        /// Полная геометрия рамки по фактическому положению окна и его DPI (issue #172,
+        /// дефект «пустое поле внизу программы» 1.0.1.122). Развёрнутое окно при любом
+        /// масштабе (100%, 125%, 150%) получает нулевую стеклянную рамку, нулевую рамку
+        /// ресайза и прямые углы — иначе на HiDPI WPF пересчитывал
+        /// <c>ResizeBorderThickness</c> (6 DIP = 7.5 px при 125%) в физические пиксели,
+        /// и вокруг максимизированного окна оставалась прозрачная полоса. Окно, низ
+        /// которого прижат к нижней границе рабочей области (окно на всю её высоту),
+        /// тоже получает 0; иначе — -1 (acrylic сохраняется). Прижатие только к верхней
+        /// границе (Top = 0) рамку НЕ обнуляет — иначе acrylic отключался почти всегда
+        /// и давал «видеоартефакты» на списке баз (регрессия #170). Расчёт — в чистой
+        /// <see cref="WindowGlassFramePolicy.ResolveState"/>; пересчитывается при
+        /// StateChanged/SizeChanged/LocationChanged/DpiChanged/Loaded.
+        /// <para>
+        /// Issue #185: запросы идут через <see cref="RequestGlassFrameUpdate"/> —
+        /// не более одного применения за проход диспетчера. Пока идёт переход
+        /// состояния (<see cref="GlassFrameUpdateQueue.IsTransitionActive"/>), толщина
+        /// стеклянной рамки не меняется: иначе DWM получает серию переключений
+        /// <c>-1 ↔ 0</c> и на списке баз остаются неперерисованные участки.
+        /// </para>
         /// </summary>
-        private void UpdateGlassFrameForMaximize()
+        private void ApplyGlassFrameForMaximize(bool applyGlassThickness)
         {
             try
             {
                 var chrome = System.Windows.Shell.WindowChrome.GetWindowChrome(this);
                 if (chrome is null)
                     return;
-                chrome.GlassFrameThickness = WindowState == WindowState.Maximized
-                    ? new Thickness(0)
-                    : new Thickness(-1);
+
+                var workArea = WindowWorkAreaLimiter.GetWorkAreaDip(this);
+                var work = workArea is { } area
+                    ? (area.Left, area.Top, area.Width, area.Height)
+                    : (double.NaN, double.NaN, double.NaN, double.NaN);
+
+                var state = WindowGlassFramePolicy.ResolveState(
+                    WindowState == WindowState.Maximized,
+                    (Left, Top, ActualWidth, ActualHeight),
+                    work,
+                    GetWindowDpiScale());
+
+                if (applyGlassThickness)
+                {
+                    // Issue #195: при собственном скруглении расширенная «стеклянная»
+                    // рамка снята (0) — иначе DWM рисовал бы белое ребро/подложку за
+                    // нашим скруглением в RDP. Политика геометрии рамки (issue #172)
+                    // про режим скругления не знает, поэтому переопределяем здесь.
+                    double glassThickness = OwnContentRoundingActive ? 0 : state.GlassFrameThickness;
+                    var glass = new Thickness(glassThickness);
+                    if (chrome.GlassFrameThickness != glass)
+                        chrome.GlassFrameThickness = glass;
+                }
+
+                var resize = new Thickness(state.ResizeBorderThickness);
+                if (chrome.ResizeBorderThickness != resize)
+                    chrome.ResizeBorderThickness = resize;
+
+                if (state.CornerRadiusOverride is { } corner)
+                {
+                    var radius = new CornerRadius(corner);
+                    if (chrome.CornerRadius != radius)
+                        chrome.CornerRadius = radius;
+                }
             }
             catch
             {
                 // Игнорируем: если рамку не удалось поправить, окно всё равно работает.
+            }
+        }
+
+        /// <summary>
+        /// Issue #185: ставит обновление геометрии рамки в очередь. Повторные вызовы
+        /// в пределах одного прохода диспетчера схлопываются; применяется не более
+        /// одного изменения толщины стеклянной рамки за проход.
+        /// </summary>
+        private void RequestGlassFrameUpdate()
+        {
+            // Issue #185: при системной рамке WindowChrome снят — пересчитывать
+            // геометрию стеклянной рамки нечего. Гейт покрывает все подписки
+            // (Loaded/SizeChanged/LocationChanged/DpiChanged/StateChanged):
+            // лишние проходы диспетчера и применения рамки не выполняются.
+            if (!SystemTitleBarCompositionPolicy.UseGlassFrameCoalescing(_usesSystemTitleBar))
+                return;
+
+            if (!_glassFrameUpdates.TryBeginUpdate())
+                return;
+
+            Dispatcher.BeginInvoke(new Action(() =>
+            {
+                _glassFrameUpdates.CompleteUpdate();
+                ApplyGlassFrameForMaximize(_glassFrameUpdates.CanApplyGlassThickness);
+            }), System.Windows.Threading.DispatcherPriority.Render);
+        }
+
+        /// <summary>
+        /// Issue #185: после завершения перехода состояния принудительно обновляет
+        /// композицию окна и список баз. Без этого под полупрозрачной подложкой могут
+        /// остаться участки, нарисованные до смены толщины стеклянной рамки.
+        /// </summary>
+        private void RefreshWindowComposition()
+        {
+            try
+            {
+                // Issue #185: при системной рамке WindowChrome снят — тяжёлый
+                // RedrawWindow+DwmFlush не нужен, достаточно одной инвалидации списка.
+                if (!SystemTitleBarCompositionPolicy.UseGlassFrameCoalescing(_usesSystemTitleBar))
+                {
+                    MainTree?.InvalidateVisual();
+                    return;
+                }
+
+                WindowChromeHelper.RefreshWindowComposition(this);
+                MainTree?.InvalidateVisual();
+            }
+            catch
+            {
+                // Обновление композиции — косметика: при сбое окно продолжает работать.
+            }
+        }
+
+        /// <summary>
+        /// Фактический масштаб DPI окна (issue #172): 1.0 = 96 DPI. До показа окна
+        /// <see cref="VisualTreeHelper.GetDpi"/> может быть недоступен — тогда 1.0,
+        /// а точное значение подставит пересчёт при DpiChanged/загрузке.
+        /// </summary>
+        private double GetWindowDpiScale()
+        {
+            try
+            {
+                return VisualTreeHelper.GetDpi(this).DpiScaleX;
+            }
+            catch
+            {
+                return 1.0;
             }
         }
 
@@ -1303,6 +1817,28 @@ namespace Workspace1C
         {
             e.Handled = true;
             _viewModel.ShowAppUnlockDialog();
+        }
+
+        /// <summary>
+        /// Клик по кликабельному значению блока «Информация о подключении»
+        /// (issue #138, 1.0.1.84): копирует значение в буфер обмена. Копируются только
+        /// строки с <see cref="ConnectionInfoFieldInfo.Copyable"/> = true.
+        /// </summary>
+        private void OnConnectionInfoValueClick(object sender, MouseButtonEventArgs e)
+        {
+            if (sender is not FrameworkElement { DataContext: ConnectionInfoFieldInfo { Copyable: true } field })
+                return;
+            if (string.IsNullOrWhiteSpace(field.Value))
+                return;
+
+            try
+            {
+                Clipboard.SetText(field.Value);
+            }
+            catch
+            {
+                // Буфер обмена недоступен (занят другим процессом) — окно не роняем.
+            }
         }
 
         /// <summary>
@@ -1381,22 +1917,148 @@ namespace Workspace1C
         }
 
         /// <summary>
+        /// Issue #188 (вторая итерация): единая синхронизация нарисованного глифа
+        /// «развернуть/восстановить» с фактическим состоянием окна.
+        /// <para>
+        /// Раньше видимость переключалась только в <see cref="OnWindowStateChanged"/>.
+        /// При старте с восстановленным <c>Maximized</c> состояние выставлялось
+        /// программно (после <c>SourceInitialized</c>/<c>Loaded</c>/<c>ApplicationIdle</c>),
+        /// и если событие <c>StateChanged</c> не приходило (или приходило до готовности
+        /// разметки), в собственном заголовке оставался стартовый 🗖 при фактически
+        /// развёрнутом окне. Автор issue указал: дело не в <c>WindowState</c>, а в
+        /// рисуемых кнопках — для <c>Maximized</c> должен рисоваться 🗗.
+        /// </para>
+        /// <para>
+        /// Вызывается при инициализации, на <c>SourceInitialized</c>, <c>Loaded</c>,
+        /// <c>StateChanged</c>, после подтверждения <c>Maximized</c> и при смене темы.
+        /// Для <c>Minimized</c> политика сохраняет предыдущий глиф, чтобы кнопка не мигала.
+        /// </para>
+        /// </summary>
+        private void SyncWindowControlGlyphs()
+        {
+            if (MaximizeGlyphPath is null || RestoreGlyphPath is null)
+                return;
+
+            var previous = RestoreGlyphPath.Visibility == Visibility.Visible
+                ? Services.WindowControlGlyph.Restore
+                : Services.WindowControlGlyph.Maximize;
+            var glyph = Services.WindowControlGlyphPolicy.Resolve(
+                WindowState.ToString(), previous);
+
+            MaximizeGlyphPath.Visibility =
+                Services.WindowControlGlyphPolicy.IsMaximizeVisible(glyph)
+                    ? Visibility.Visible
+                    : Visibility.Collapsed;
+            RestoreGlyphPath.Visibility =
+                Services.WindowControlGlyphPolicy.IsRestoreVisible(glyph)
+                    ? Visibility.Visible
+                    : Visibility.Collapsed;
+
+            // Issue #192: подсказка кнопки 🗗 следует фактическому состоянию окна и
+            // едина с дочерними окнами — «Свернуть в окно» в развёрнутом состоянии.
+            // Для Minimized прежнюю подсказку не трогаем (как и глиф): заголовок не
+            // виден, и сброс на «Развернуть» дал бы мигание при сворачивании.
+            if (MaximizeButton is not null && WindowState != WindowState.Minimized)
+            {
+                MaximizeButton.ToolTip = LocalizationManager.T(
+                    WindowState == WindowState.Maximized
+                        ? "Window.RestoreInWindow"
+                        : "Window.Maximize");
+                UiAutomation.SetNameFromTip(MaximizeButton);
+            }
+        }
+
+        /// <summary>
         /// Переключает значок кнопки «развернуть/восстановить» в зависимости от состояния окна
         /// (одинарный квадрат — в обычном состоянии, два квадрата — в развёрнутом).
         /// </summary>
         private void OnWindowStateChanged(object? sender, EventArgs e)
         {
-            if (MaximizeGlyphPath == null || RestoreGlyphPath == null)
-                return;
+            // Issue #188: событие StateChanged — ключевая точка потери Maximized
+            // (no-op без флага CM_WINDOWSTATE).
+            Services.WindowStateTrace.Log(
+                "stateChanged",
+                WindowState.ToString(),
+                new Services.WindowLayoutBounds(ActualWidth, ActualHeight, Left, Top),
+                new Services.WindowLayoutBounds(RestoreBounds.Width, RestoreBounds.Height, RestoreBounds.Left, RestoreBounds.Top),
+                IsLoaded);
 
-            bool maximized = WindowState == WindowState.Maximized;
-            MaximizeGlyphPath.Visibility = maximized ? Visibility.Collapsed : Visibility.Visible;
-            RestoreGlyphPath.Visibility = maximized ? Visibility.Visible : Visibility.Collapsed;
+            // Issue #188: при переходе в Maximized фиксируем restore-bounds — размер и
+            // позицию до разворота. Снимок переживает сворачивание в трей и программные
+            // развороты, когда RestoreBounds может «загрязниться» maximized-размерами.
+            // Кандидат, совпадающий с рабочей областью, не запоминаем: это уже не
+            // нормальный размер, а развёрнутый.
+            if (WindowState == WindowState.Maximized)
+            {
+                var restore = new Services.WindowLayoutBounds(
+                    RestoreBounds.Width, RestoreBounds.Height,
+                    RestoreBounds.Left, RestoreBounds.Top);
+                if (Services.WindowStateRestorePolicy.IsValidBounds(restore)
+                    && !Services.WindowStateRestorePolicy.IsMaximizedSizedBounds(
+                        restore, GetCurrentWorkAreaBounds(), tolerance: 2))
+                {
+                    _lastRestoreBounds = restore;
+                }
+            }
+
+            // Issue #179: после смены состояния окна (развернуть/восстановить/свернуть)
+            // DWM может сбросить caption-атрибуты — переустанавливаем их сразу, не
+            // дожидаясь, пока пользователь «подвинет» окно и заголовок потемнеет.
+            WindowChromeHelper.ApplySystemCaptionTheme(this);
+
+            // Issue #188: глиф кнопки следует фактическому состоянию окна. Единый метод
+            // (политика WindowControlGlyphPolicy) не прерывает обработку системного режима
+            // ниже (в системной рамке собственные глифы могут быть недоступны).
+            SyncWindowControlGlyphs();
 
             // При развороте обнуляем скругление углов и толщину стеклянной рамки,
             // чтобы окно корректно прилегало к краям экрана и панели задач.
             ApplyCornerPreference();
-            UpdateGlassFrameForMaximize();
+
+            // Issue #185: при системной рамке WindowChrome снят, стеклянной рамки нет —
+            // не запускаем BeginTransition/RequestGlassFrameUpdate (переключать нечего,
+            // а DWM получал серию пересозданий композиции). После перехода — ровно одна
+            // инвалидация списка без RedrawWindow (см. ScheduleSystemFrameRepaint).
+            if (_usesSystemTitleBar)
+            {
+                ScheduleSystemFrameRepaint();
+                return;
+            }
+
+            // Issue #185: на время анимации разворота/восстановления толщину рамки
+            // не трогаем — иначе серия SizeChanged/LocationChanged переключает
+            // GlassFrameThickness -1 ↔ 0 и DWM оставляет артефакты на списке баз.
+            _glassFrameUpdates.BeginTransition();
+            RequestGlassFrameUpdate();
+            Dispatcher.BeginInvoke(new Action(() =>
+            {
+                if (!_glassFrameUpdates.EndTransition())
+                    return;
+                // Финальное значение применяется один раз после завершения перехода.
+                RequestGlassFrameUpdate();
+                RefreshWindowComposition();
+            }), System.Windows.Threading.DispatcherPriority.ApplicationIdle);
+        }
+
+        /// <summary>
+        /// Issue #185: системная рамка — после перехода состояния окна достаточно
+        /// одной инвалидации списка баз и одного завершения кадра DWM. Никаких
+        /// <c>BeginTransition</c>/<c>RequestGlassFrameUpdate</c>/<c>RedrawWindow</c>:
+        /// WindowChrome снят, acrylic/mica не включён, переключать и пересоздавать
+        /// композицию нечего.
+        /// </summary>
+        private void ScheduleSystemFrameRepaint()
+        {
+            if (!SystemTitleBarCompositionPolicy.ShouldForceCompositionRefresh(
+                    systemFrame: _usesSystemTitleBar, stateChanged: true))
+                return;
+
+            Dispatcher.BeginInvoke(new Action(() =>
+            {
+                // Ровно одна инвалидация списка и один DwmFlush после ApplicationIdle.
+                MainTree?.InvalidateVisual();
+                WindowChromeHelper.FlushCompositionFrame();
+            }), System.Windows.Threading.DispatcherPriority.ApplicationIdle);
         }
 
         /// <summary>
@@ -1446,7 +2108,7 @@ namespace Workspace1C
         /// Панель выбора окна у индикатора загрузок (issue #359). Фон и цвет текста —
         /// как у нижней строки состояния главного окна: <c>StatusBarBorder</c>
         /// (MainWindow.xaml) залит кистью <c>SidebarBrush</c>, текст в строке —
-        /// <c>TextOnAccentBrush</c>; рамка, скругление 6 и тень остаются от стиля
+        /// <c>SidebarTextBrush</c>; рамка, скругление 6 и тень остаются от стиля
         /// <c>ModernContextMenu</c>. Панель ограничена по ширине и высоте размером окна
         /// (не шире главного окна), а позицию считает callback для <c>Placement=Custom</c>:
         /// панель стоит над индикатором, X зажат в границах окна — иначе меню, открытое у
@@ -1465,7 +2127,7 @@ namespace Workspace1C
 
             if (TryFindResource("SidebarBrush") is Brush background)
                 menu.Background = background;
-            if (TryFindResource("TextOnAccentBrush") is Brush foreground)
+            if (TryFindResource("SidebarTextBrush") is Brush foreground)
                 menu.Foreground = foreground;
 
             menu.MaxWidth = Math.Max(menu.MinWidth, PopupBoundsMath.MaxPopupSize(ActualWidth, margin));
@@ -1504,7 +2166,7 @@ namespace Workspace1C
 
         /// <summary>
         /// Цвета пунктов панели выбора окна (issue #359): текст — как в строке состояния
-        /// (<c>TextOnAccentBrush</c>), подсветка — <c>SidebarHoverBrush</c>. Пункты лежат на
+        /// (<c>SidebarTextBrush</c>), подсветка — <c>SidebarHoverBrush</c>. Пункты лежат на
         /// тёмном фоне <c>SidebarBrush</c>, поэтому <c>TextPrimaryBrush</c> светлой темы
         /// (чёрный) и <c>ItemHoverBrush</c> светлой темы (бледно-жёлтый) не годятся.
         /// Подсветка в шаблоне пункта красится <c>{DynamicResource ItemHoverBrush}</c>, а цвет
@@ -1514,7 +2176,7 @@ namespace Workspace1C
         /// </summary>
         private void ApplyDownloadsPickerItemTheme(MenuItem item)
         {
-            if (TryFindResource("TextOnAccentBrush") is Brush text)
+            if (TryFindResource("SidebarTextBrush") is Brush text)
                 item.Resources["TextPrimaryBrush"] = text;
             if (TryFindResource("SidebarHoverBrush") is Brush hover)
                 item.Resources["ItemHoverBrush"] = hover;

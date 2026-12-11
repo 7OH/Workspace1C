@@ -34,6 +34,11 @@ namespace Workspace1C
             // окну приложения (главное, оформленное самостоятельно, пропускается).
             WindowChromeHelper.RegisterGlobalWindowStyling();
 
+            // Issue #119 (1.0.1.119): единое ограничение размеров окон рабочей областью
+            // монитора. Глобальный обработчик покрывает и XAML-окна, и окна, собранные
+            // кодом через WpfUi.SetupWindow.
+            WindowWorkAreaLimiter.RegisterGlobal();
+
             // Режим COM-агента перехватывается раньше, в Program.Main: агенту не нужны
             // ни WPF, ни ресурсные словари тем. См. ComReadHost.
 
@@ -61,7 +66,11 @@ namespace Workspace1C
             };
             TaskScheduler.UnobservedTaskException += (_, args) =>
             {
-                ShowFatalError(TOr("App.Fatal.BackgroundTask", "Ошибка фоновой задачи"), args.Exception);
+                // issue #96: фоновая задача раньше не писалась в журнал (только диалог) —
+                // полнота централизованного логирования фатальных ошибок.
+                var bgTitle = TOr("App.Fatal.BackgroundTask", "Ошибка фоновой задачи");
+                LogFatal(bgTitle, args.Exception);
+                ShowFatalError(bgTitle, args.Exception);
                 args.SetObserved();
             };
 
@@ -69,6 +78,8 @@ namespace Workspace1C
             {
                 // Загружаем настройки до показа окна, чтобы проверить запрет второго экземпляра.
                 AppServices.Configure();
+                // Окно «Лицензия» для шлюза ПРО-функций (docs/pro/PRO-EDITION.md).
+                Workspace1C.LicenseWindow.RegisterGate();
 
                 // Конфиг отладочных флагов trace.json (issue #347 «Сказ о trace.json»):
                 // создаётся при каждом старте рядом с настройками (при первом старте новой
@@ -99,6 +110,77 @@ namespace Workspace1C
                 var profileService = AppServices.GetRequiredService<IProfileService>();
                 profileService.EnsureInitialized();
 
+                // Issue #164: настройки активного профиля читаем ДО окна входа — по ним
+                // решается, нужно ли активировать уже работающий экземпляр. Раньше проверка
+                // одиночного экземпляра стояла после LoginWindow.ShowLogin: повторный запуск
+                // ярлыком (в т.ч. из трея) сначала спрашивал пароль профиля, и только потом
+                // обнаруживал работающее приложение и завершался.
+                var startupRepository = AppServices.GetRequiredService<IInfobaseRepository>();
+                AppSettings startupSettings;
+                try
+                {
+                    startupSettings = startupRepository.LoadSettings();
+                }
+                catch
+                {
+                    startupSettings = new AppSettings();
+                }
+
+                // Issue #183: режим оформления дочерних окон (системная рамка или
+                // собственная «стеклянная» шапка) нужен уже окну входа и прочим
+                // диалогам до создания главного окна. Правило единое с главным окном:
+                // на Windows по умолчанию — системная рамка.
+                WindowChromeHelper.ConfigureSystemTitleBar(
+                    SystemTitleBarPolicy.ResolveEffective(startupSettings, isWindows: true));
+
+                // Команды контекстного меню проводника (функция №12): --register / --launch / --designer.
+                // Выполняются после инициализации активного профиля (репозиторий уже указывает на его
+                // каталог данных) и до проверки одиночного экземпляра: даже если приложение уже запущено,
+                // эта команда обрабатывается здесь, а затем запускается ещё один полноценный процесс.
+                ExplorerCommandLine.TryHandle(e.Args);
+
+                // Issue #164: гейт одиночного экземпляра выполняется ДО показа окна входа.
+                // Второй процесс просит работающий экземпляр показать окно (в т.ч. из трея)
+                // и завершается, не спрашивая пароль. Если приложение заблокировано, пароль
+                // по-прежнему запросит уже работающий экземпляр (RestoreFromTray →
+                // ShowAppUnlockDialog). Слушатель активации запускает только первичный экземпляр.
+                if (StartupInstancePolicy.ShouldUseSingleInstanceGate(startupSettings.AllowMultipleInstances))
+                {
+                    // Issue #362: new Mutex может бросить UnauthorizedAccessException на сервере
+                    // терминалов (например, при конфликтующих правах доступа к именованным
+                    // объектам). Раньше исключение падало в общий catch старта и показывало
+                    // фатальный диалог «Не удалось запустить приложение». Теперь при отказе
+                    // доступа запускаемся без гейта второго экземпляра — приложение работает,
+                    // просто не подавляет второй запуск.
+                    try
+                    {
+                        _instanceMutex = new Mutex(true, MutexName, out var createdNew);
+                        // Владение мутексом получает только экземпляр, создавший его (createdNew == true).
+                        // Повторный запуск владение не получает, поэтому ReleaseMutex() в OnExit допустим
+                        // только при нашем владении: иначе он бросает ApplicationException
+                        // «Object synchronization method was called from an unsynchronized block of code»,
+                        // и под отладчиком с остановкой на исключениях это выглядит как падение.
+                        _ownsInstanceMutex = createdNew;
+                        if (StartupInstancePolicy.ShouldActivateExistingInstance(
+                                startupSettings.AllowMultipleInstances, createdNew))
+                        {
+                            // Уже запущен другой экземпляр — просим его показать окно (в т.ч. из трея) и выходим.
+                            SignalExistingInstance();
+                            Shutdown();
+                            return;
+                        }
+
+                        // Слушаем сигнал от повторных запусков, чтобы поднять окно (в том числе из трея).
+                        StartActivationListener();
+                    }
+                    catch (UnauthorizedAccessException)
+                    {
+                        // Доступ к именованному объекту запрещён (возможен на RDS при
+                        // специфичных политиках безопасности) — запускаемся без гейта.
+                        _ownsInstanceMutex = false;
+                    }
+                }
+
                 // Окно входа создаётся первым и становится главным окном приложения
                 // (Application.MainWindow). При ShutdownMode=OnLastWindowClose его закрытие
                 // после успешного входа молча гасило бы приложение раньше, чем появится
@@ -107,19 +189,19 @@ namespace Workspace1C
                 var shutdownModeBeforeStartup = ShutdownMode;
                 ShutdownMode = ShutdownMode.OnExplicitShutdown;
 
-                // Если в приложении несколько учётных записей — показываем окно авторизации
-                // по аналогии со списком пользователей 1С. При одной записи входим без запроса.
-                if (profileService.Profiles.Count > 1)
+                // Окно авторизации показываем, если учётных записей несколько (выбор профиля
+                // по аналогии со списком пользователей 1С), а также если единственная запись
+                // защищена паролем (issue #164): без пароля вход невозможен. CurrentProfile
+                // может быть null при повреждённом profiles.json — условие безопасно к null.
+                if (profileService.Profiles.Count > 1 || profileService.CurrentProfile?.HasPassword == true)
                 {
-                    // Локализацию поднимаем до показа окна: настройки профиля читаются
-                    // ниже, а без словаря окно входа показывает ключи (Auth.Title,
+                    // Локализацию поднимаем до показа окна: настройки профиля прочитаны
+                    // выше, а без словаря окно входа показывает ключи (Auth.Title,
                     // Auth.SelectAccountHint, Auth.Login, Common.Cancel) вместо подписей
                     // (issue #189). Язык берётся из профиля, активного с прошлого запуска,
                     // и уточняется после выбора.
                     try
                     {
-                        var startupRepository = AppServices.GetRequiredService<IInfobaseRepository>();
-                        var startupSettings = startupRepository.LoadSettings();
                         LocalizationManager.Instance.Initialize(startupSettings.Language);
                     }
                     catch
@@ -183,12 +265,6 @@ namespace Workspace1C
                     }
                 }
 
-                // Команды контекстного меню проводника (функция №12): --register / --launch / --designer.
-                // Выполняются после инициализации активного профиля (репозиторий уже указывает на его
-                // каталог данных) и до проверки одиночного экземпляра: даже если приложение уже запущено,
-                // эта команда обрабатывается здесь, а затем запускается ещё один полноценный процесс.
-                ExplorerCommandLine.TryHandle(e.Args);
-
                 // Инициализируем локализацию: выбираем сохранённый язык, иначе язык
                 // системы. Внешние языки (.json) подгружаются из папки Languages.
                 try
@@ -202,42 +278,6 @@ namespace Workspace1C
                 catch
                 {
                     // Локализация не должна блокировать запуск приложения.
-                }
-
-                if (!settings.AllowMultipleInstances)
-                {
-                    // Issue #362: new Mutex может бросить UnauthorizedAccessException на сервере
-                    // терминалов (например, при конфликтующих правах доступа к именованным
-                    // объектам). Раньше исключение падало в общий catch старта и показывало
-                    // фатальный диалог «Не удалось запустить приложение». Теперь при отказе
-                    // доступа запускаемся без гейта второго экземпляра — приложение работает,
-                    // просто не подавляет второй запуск.
-                    try
-                    {
-                        _instanceMutex = new Mutex(true, MutexName, out var createdNew);
-                        // Владение мутексом получает только экземпляр, создавший его (createdNew == true).
-                        // Повторный запуск владение не получает, поэтому ReleaseMutex() в OnExit допустим
-                        // только при нашем владении: иначе он бросает ApplicationException
-                        // «Object synchronization method was called from an unsynchronized block of code»,
-                        // и под отладчиком с остановкой на исключениях это выглядит как падение.
-                        _ownsInstanceMutex = createdNew;
-                        if (!createdNew)
-                        {
-                            // Уже запущен другой экземпляр — просим его показать окно (в т.ч. из трея) и выходим.
-                            SignalExistingInstance();
-                            Shutdown();
-                            return;
-                        }
-
-                        // Слушаем сигнал от повторных запусков, чтобы поднять окно (в том числе из трея).
-                        StartActivationListener();
-                    }
-                    catch (UnauthorizedAccessException)
-                    {
-                        // Доступ к именованному объекту запрещён (возможен на RDS при
-                        // специфичных политиках безопасности) — запускаемся без гейта.
-                        _ownsInstanceMutex = false;
-                    }
                 }
 
                 base.OnStartup(e);
@@ -256,7 +296,11 @@ namespace Workspace1C
                 // темы: тумблер «Светлая/Тёмная» не меняет FullTheme, и без этого выбора
                 // вариант терялся при перезапуске (в т.ч. после автообновления). Вариант
                 // задаётся до ApplyScheme — тот выбирает палитру по CurrentTheme.
-                if (ThemeFeatureMap.ResolveDarkVariant(settings.Theme) is bool darkVariant)
+                // Issue #184: при включённом следовании за режимом ОС стартовый вариант
+                // берётся из текущего режима ОС, а сохранённый выбор — только фолбэк
+                // (режим ОС неизвестен/детектор недоступен). Так тема, изменённая в
+                // системе при закрытом приложении, подхватывается сразу на старте.
+                if (StartupThemeResolver.ResolveStartupDarkVariant(settings) is bool darkVariant)
                     ThemeManager.ApplyTheme(darkVariant);
                 ThemeManager.ApplyScheme(mergedScheme);
 #if DEBUG
@@ -288,6 +332,12 @@ namespace Workspace1C
                 ThemeManager.ApplyFont(mainWindow,
                     settings.FontFamily, settings.FontSize, settings.FontWeight, settings.FontStyle);
 
+                // Диалоги открываются с пользовательским шрифтом (аудит UI 1.0.1.10, п. 1.9):
+                // литералы FontFamily="Segoe UI" убраны из разметки окон, значение приходит
+                // из настроек при каждой загрузке окна.
+                WindowChromeHelper.GlobalFontApplier = w => ThemeManager.ApplyFont(
+                    w, settings.FontFamily, settings.FontSize, settings.FontWeight, settings.FontStyle);
+
                 // Применяем индивидуальные настройки шрифта отдельных областей.
                 ThemeManager.ApplyElementFonts(mainWindow, settings.ElementFonts);
 
@@ -308,19 +358,24 @@ namespace Workspace1C
                 // новой версии, когда интерфейс готов и каналы уведомлений настроены.
                 NotifyPendingUpdate();
 
+                // Диалог «Что нового» после обновления (v100112, F3): при смене версии
+                // с прошлого запуска показываем краткую сводку изменений релиза.
+                ShowWhatsNewDialog(settings, mainWindow);
+
                 // Фоновая проверка обновлений (Windows/WPF): запускаем после показа
-                // главного окна, чтобы не задерживать старт. Если пользователь отключил
-                // проверку в настройках — пропускаем. Работа выполняется асинхронно,
-                // UI при этом не блокируется.
-                if (settings.CheckForUpdatesOnStartup)
-                {
-                    var updateService = AppServices.GetRequiredService<UpdateService>();
-                    // Передаём флаг автообновления из настроек. При обнаружении новой версии
-                    // фоновая проверка ВСЕГДА покажет единый диалог с вопросом «Перезапустить
-                    // сейчас / Обновить после закрытия», независимо от этого флага.
-                    updateService.AutoUpdateEnabled = settings.AutoUpdateEnabled;
+                // главного окна, чтобы не задерживать старт. Работа выполняется
+                // асинхронно, UI при этом не блокируется. Режим обновления задаётся
+                // единым настройкой (issue #116) вместо пары флагов
+                // CheckForUpdatesOnStartup/AutoUpdateEnabled: при режимах
+                // InstallOnStartup/DownloadAskInstall/NotifyOnly проверка запускается,
+                // при Manual — проверка только вручную.
+                var updateService = AppServices.GetRequiredService<UpdateService>();
+                var updateMode = settings.GetUpdateMode();
+                updateService.ApplyUpdateMode(updateMode);
+                // issue #116 п.2 (v1.0.1.49): периодичность фоновой проверки обновлений.
+                updateService.ApplyInterval(settings.UpdateCheckIntervalMinutes);
+                if (updateMode != AppUpdateMode.Manual)
                     CheckForUpdatesInBackground(updateService);
-                }
 
                 // Задания по расписанию (issue #286): запускаем планировщик после входа
                 // в профиль и показа главного окна. Он работает, пока приложение запущено.
@@ -328,6 +383,8 @@ namespace Workspace1C
                 {
                     var scheduler = AppServices.GetRequiredService<SchedulerService>();
                     scheduler.Start();
+                    // Фоновые функции 1.0.0.69 (мониторинг, Telegram-бот, общий список баз).
+                    BackgroundFeatures.Start();
                     // Догоняющее выполнение пропущенных заданий (функция №7): задания,
                     // чьё плановое время наступило, пока приложение было выключено,
                     // выполняются сразу — один раз (если включено в настройках).
@@ -370,26 +427,93 @@ namespace Workspace1C
         /// (Telegram/email/system) при событии <see cref="NotificationEvent.Update"/>,
         /// поэтому уважает фильтр «Уведомлять о новых версиях». Ошибки не роняют старт.
         /// </summary>
-        private static void NotifyPendingUpdate()
+        private static async void NotifyPendingUpdate()
         {
             try
             {
-                var marker = AppServices.GetRequiredService<PendingUpdateStore>();
-                var markerVersion = marker.ReadAndClear();
-                if (!PendingUpdateStore.ShouldNotify(markerVersion, VersionInfo.Display()))
+                var store = AppServices.GetRequiredService<PendingUpdateStore>();
+                var marker = store.ReadMarkerAndClear();
+                // Issue #116: ручное обновление («Обновить»/«Установить») не требует
+                // уведомления после перезапуска — пользователь сам его запустил.
+                if (marker is null || !PendingUpdateStore.ShouldNotifyForMarker(marker, VersionInfo.Display()))
                     return;
+
+                // Описание изменений (issue #44): из маркера, а если его записала прежняя
+                // версия приложения без описания — из GitHub Releases по тегу (с таймаутом,
+                // при недоступности сети уведомление уходит без описания).
+                var notes = marker.ReleaseNotes;
+                var url = marker.ReleaseUrl;
+                if (string.IsNullOrWhiteSpace(notes))
+                {
+                    try
+                    {
+                        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+                        var fetched = await AppServices.GetRequiredService<GitHubReleaseService>()
+                            .GetReleaseNotesByTagAsync(marker.Version, cts.Token).ConfigureAwait(true);
+                        if (fetched is { } f)
+                        {
+                            notes = f.Body;
+                            if (string.IsNullOrWhiteSpace(url))
+                                url = f.HtmlUrl;
+                        }
+                    }
+                    catch
+                    {
+                        // Без описания — как раньше.
+                    }
+                }
 
                 var notifications = AppServices.GetRequiredService<INotificationService>();
                 notifications.Show(
                     LocalizationManager.T("App.Title"),
-                    string.Format(LocalizationManager.T("Notify.UpdateInstalled"), markerVersion),
+                    UpdateNotificationText.BuildInstalledMessage(marker.Version, notes, url),
                     NotificationKind.Success,
                     NotificationEvent.Update);
             }
-            catch (Exception ex)
+            catch
             {
                 // Уведомление не должно блокировать запуск приложения.
-                System.Diagnostics.Debug.WriteLine("[update] Ошибка уведомления об обновлении: " + ex.Message);
+            }
+        }
+
+        /// <summary>
+        /// Диалог «Что нового» после обновления (v100112, F3): если версия изменилась
+        /// с прошлого запуска (<see cref="WhatsNewService.ShouldShow"/>) — компактный
+        /// диалог со сводкой изменений релиза. Версия помечается показанной ДО открытия
+        /// диалога (сбой не должен показывать его повторно); галка «Показывать при
+        /// запуске» применяется к настройкам после закрытия. Ошибки не роняют старт.
+        /// </summary>
+        private void ShowWhatsNewDialog(Models.AppSettings settings, Window owner)
+        {
+            try
+            {
+                if (!Services.WhatsNewService.ShouldShow(settings))
+                    return;
+                Services.WhatsNewService.MarkShown(settings);
+                try
+                {
+                    AppServices.GetRequiredService<IInfobaseRepository>().SaveSettings(settings);
+                }
+                catch
+                {
+                    // Сохранение настройки — вспомогательное: диалог важнее.
+                }
+
+                var dialog = new WhatsNewWindow(settings) { Owner = owner };
+                dialog.ShowDialog();
+                dialog.ApplyShowOnStart();
+                try
+                {
+                    AppServices.GetRequiredService<IInfobaseRepository>().SaveSettings(settings);
+                }
+                catch
+                {
+                    // Сбой сохранения не должен ронять старт приложения.
+                }
+            }
+            catch
+            {
+                // Диалог не должен блокировать запуск приложения.
             }
         }
 
@@ -439,8 +563,24 @@ namespace Workspace1C
                 var logger = AppServices.GetRequiredService<IAppLogger>();
                 var sb = new StringBuilder();
                 sb.AppendLine(title);
+                // issue #96: контекст в каждой фатальной записи — версия, ОС, разрядность,
+                // время; чтобы репорт пользователя можно было сопоставить с релизом без
+                // дополнительных вопросов.
+                sb.AppendLine("Версия: " + VersionInfo.Display());
+                try
+                {
+                    sb.AppendLine("ОС: " + System.Runtime.InteropServices.RuntimeInformation.OSDescription
+                                  + " (" + System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture + ")");
+                }
+                catch
+                {
+                    sb.AppendLine("ОС: " + Environment.OSVersion.VersionString);
+                }
+                sb.AppendLine("Время: " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
                 sb.AppendLine("Исключение: " + ex.GetType().FullName);
                 sb.AppendLine("Сообщение: " + ex.Message);
+                // Полный стек БЕЗ обрезки: обрезка оставлена только для диалога
+                // (ShowFatalError), журнал должен содержать весь отчёт (issue #96).
                 sb.AppendLine("StackTrace:");
                 sb.AppendLine(ex.ToString());
                 logger.Error(sb.ToString());
@@ -453,6 +593,14 @@ namespace Workspace1C
 
         private static void ShowFatalError(string title, Exception ex)
         {
+            // Тестовый прогон (UiDialogs.SuppressModalDialogs): фатальная ошибка уже
+            // записана в журнал вызывающим кодом, реальное окно не показываем.
+            if (UiDialogs.SuppressModalDialogs)
+            {
+                UiDialogs.TraceSuppressed("App.Fatal", title);
+                return;
+            }
+
             try
             {
                 var sb = new StringBuilder();
@@ -472,6 +620,19 @@ namespace Workspace1C
                 if (stack.Length > 1200)
                     stack = stack[..1200] + "…";
                 sb.AppendLine(stack);
+                // issue #96: путь к журналу в тексте диалога — чтобы пользователь сам мог
+                // приложить полный отчёт (запись LogFatal выше содержит весь стек).
+                try
+                {
+                    sb.AppendLine();
+                    sb.AppendLine(string.Format(
+                        TOr("App.Fatal.LogPath", "Полный отчёт (журнал приложения): {0}"),
+                        Services.PlatformPaths.LogDirectory));
+                }
+                catch
+                {
+                    // Каталог данных не определён — диалог важнее строки с путём.
+                }
 
                 AppServices.GetRequiredService<IDialogService>()
                     .ShowError(sb.ToString(), TOr("App.Fatal.Title", "Workspace 1C — ошибка"));
@@ -484,6 +645,10 @@ namespace Workspace1C
 
         protected override void OnExit(ExitEventArgs e)
         {
+            // Выход очищает сеансовый ключ шифрования паролей (issue #163): пароль
+            // учётной записи не должен переживать завершение процесса даже в памяти.
+            Services.Secrets.PasswordSession.Clear();
+
             // Процесс-агент COM закрывается сам, когда закроется его stdin, но при
             // нештатном завершении лучше не полагаться на это и убрать его явно.
             try
@@ -504,8 +669,10 @@ namespace Workspace1C
 
             try
             {
-                var logger = AppServices.GetRequiredService<IAppLogger>();
-                logger.Info("Приложение завершает работу");
+                // issue #80 «Настройка логирования»: завершение приложения — направление
+                // CM_MAIN_WINDOW; INFO-запись пишется только при включённых категории
+                // и общем выключателе CM_ON (по умолчанию выключено).
+                Services.Log.Info(Services.LogCategory.MainWindow, "Приложение завершает работу");
             }
             catch
             {
@@ -516,6 +683,7 @@ namespace Workspace1C
             try
             {
                 AppServices.GetRequiredService<SchedulerService>().Stop();
+                BackgroundFeatures.Stop();
             }
             catch
             {

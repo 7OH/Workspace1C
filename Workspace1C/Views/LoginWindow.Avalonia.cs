@@ -24,6 +24,7 @@ namespace Workspace1C
         private readonly IProfileService _profileService;
         private readonly ListBox _profilesList;
         private readonly StackPanel _passwordPanel;
+        private readonly TextBlock _passwordLabel;
         private readonly PasswordBox _passwordInput;
         private readonly TextBlock _errorLabel;
 
@@ -74,13 +75,24 @@ namespace Workspace1C
                 // темы: тумблер «Светлая/Тёмная» не меняет FullTheme, и без этого выбора
                 // вариант терялся при перезапуске (в т.ч. после автообновления). Вариант
                 // задаётся до ApplyScheme — тот выбирает палитру по CurrentTheme.
-                if (ThemeFeatureMap.ResolveDarkVariant(settings.Theme) is bool darkVariant)
+                // Issue #184: при включённом следовании за режимом ОС окно входа тоже
+                // берёт текущий режим ОС (на Linux детектор возвращает null — действует
+                // сохранённая тема); сохранённый выбор — фолбэк.
+                if (StartupThemeResolver.ResolveStartupDarkVariant(settings) is bool darkVariant)
                     ThemeManager.ApplyTheme(darkVariant);
-                ThemeManager.ApplyScheme(mergedScheme);
+                // Оптимизация старта (аудит производительности): ApplyFullTheme/ApplyTheme
+                // уже наложили палитру — идентичную схему повторно не накладываем
+                // (иначе все DynamicResource-потребители перерисовывались дважды).
+                if (!ThemeManager.CurrentScheme.SamePaletteAs(mergedScheme))
+                    ThemeManager.ApplyScheme(mergedScheme);
             }
-            catch
+            catch (Exception ex)
             {
-                // Тема не должна блокировать вход: без неё используется тема по умолчанию.
+                // Тема не должна блокировать вход: без неё используется тема по умолчанию,
+                // но причина фиксируется в журнале — тема при входе бывает «виновата»
+                // в пустых окнах/нечитаемых формах, диагностика полезна.
+                try { AppServices.GetRequiredService<IAppLogger>().Warn($"LoginWindow: не удалось применить тему при старте: {ex.Message}"); }
+                catch { /* журнал недоступен — не блокируем вход */ }
             }
         }
 
@@ -91,14 +103,22 @@ namespace Workspace1C
             // Кегль окна из разметки: подписи без явного размера берут его по наследству.
             FontSize = 13;
             Width = 460;
-            Height = 360;
+            // Авторазмер по контенту (аудит UI): фиксированная высота сжимала список при
+            // 4+ профилях. NaN (Height) — авторасчёт по контенту; границы высоты — из
+            // общей политики (issue #164, 1.0.1.121): MinHeight 220, MaxHeight 560.
+            Height = double.NaN;
+            MinHeight = DialogWorkAreaPolicy.Login.MinHeight;
+            MaxHeight = DialogWorkAreaPolicy.Login.MaxHeight;
             MinWidth = 400;
             CanResize = false;
             WindowStartupLocation = WindowStartupLocation.CenterScreen;
 
             var grid = new Grid { Margin = new Thickness(16) };
             grid.RowDefinitions.Add(new RowDefinition(GridLength.Auto));
-            grid.RowDefinitions.Add(new RowDefinition(new GridLength(1, GridUnitType.Star)));
+            // Issue #164 (1.0.1.121): строка списка — Auto, а не Star. В окне с
+            // авторазмером (Height = NaN) Star-строка резервировала пустое место над
+            // полем пароля даже при скрытом списке (одна учётная запись).
+            grid.RowDefinitions.Add(new RowDefinition(GridLength.Auto));
             grid.RowDefinitions.Add(new RowDefinition(GridLength.Auto));
             grid.RowDefinitions.Add(new RowDefinition(GridLength.Auto));
             grid.RowDefinitions.Add(new RowDefinition(GridLength.Auto));
@@ -112,11 +132,25 @@ namespace Workspace1C
             };
             Grid.SetRow(hint, 0);
 
+            // Одна учётная запись (issue #164): окно показывается только ради пароля,
+            // список выбора из одной строки не нужен — скрываем его и поясняем, что
+            // требуется пароль именно этой записи.
+            if (profileService.Profiles.Count <= 1)
+            {
+                hint.Text = LocalizationManager.T("Auth.EnterPasswordHint");
+            }
+
             _profilesList = new ListBox
             {
                 Margin = new Thickness(0, 0, 0, 12),
                 ItemsSource = profileService.Profiles,
-                DisplayMemberBinding = new Avalonia.Data.Binding("Name")
+                DisplayMemberBinding = new Avalonia.Data.Binding("Name"),
+                // Аудит UI P3a: порядок табуляции совпадает с визуальным.
+                TabIndex = 0,
+                // Issue #164 (1.0.1.121): при многих профилях прокрутка остаётся внутри
+                // списка, а окно (Height = NaN) не выходит за экран.
+                MaxHeight = 280,
+                IsVisible = profileService.Profiles.Count > 1
             };
             _profilesList.SelectionChanged += (_, _) => OnSelectionChanged();
             Grid.SetRow(_profilesList, 1);
@@ -127,8 +161,13 @@ namespace Workspace1C
                 Margin = new Thickness(0, 0, 0, 12),
                 IsVisible = false
             };
-            _passwordPanel.Children.Add(new TextBlock { Text = LocalizationManager.T("Auth.Password") });
-            _passwordInput = new PasswordBox();
+            // Подпись показывает, в какую запись входим (issue #164): префикс из локализации,
+            // имя активной записи — жирным. Текст собирается в ApplySelectionState по формату
+            // Auth.PasswordForAccountFormat («Пароль учётной записи {0}»).
+            _passwordLabel = new TextBlock();
+            ThemeBrushes.Bind(_passwordLabel, TextBlock.ForegroundProperty, "FormLabelBrush");
+            _passwordPanel.Children.Add(_passwordLabel);
+            _passwordInput = new PasswordBox { TabIndex = 1 };
             _passwordInput.Styled(ControlThemes.ModernPasswordBox);
             // Отступ из разметки (LoginWindow.xaml), общая тема даёт 10,6.
             _passwordInput.Padding = new Thickness(8, 6);
@@ -136,13 +175,14 @@ namespace Workspace1C
             _passwordPanel.Children.Add(_passwordInput);
             Grid.SetRow(_passwordPanel, 2);
 
+            // Ошибка на семантической кисти темы (аудит UI, п. 2.2) вместо Brushes.IndianRed.
             _errorLabel = new TextBlock
             {
-                Foreground = Brushes.IndianRed,
                 TextWrapping = TextWrapping.Wrap,
                 Margin = new Thickness(0, 0, 0, 12),
                 IsVisible = false
             };
+            ThemeBrushes.Bind(_errorLabel, TextBlock.ForegroundProperty, "ErrorBrush");
             Grid.SetRow(_errorLabel, 3);
 
             var buttons = BuildLoginButtons();
@@ -156,12 +196,44 @@ namespace Workspace1C
 
             Content = grid;
 
+            // Issue #164 (1.0.1.121): верхняя граница высоты клампится по рабочей
+            // области текущего монитора (общая политика размеров).
+            ApplyWorkAreaLimits();
+
             Opened += (_, _) =>
             {
                 if (_profilesList.Items.Count > 0)
                     _profilesList.SelectedIndex = 0;
                 ApplySelectionState();
             };
+        }
+
+        /// <summary>
+        /// Issue #164 (1.0.1.121): окно входа растягивается по содержимому
+        /// (<c>Height = NaN</c>), поэтому <c>MinHeight</c>/<c>MaxHeight</c> берутся из
+        /// профиля <see cref="DialogWorkAreaPolicy.Login"/> и клампятся по рабочей
+        /// области текущего монитора (как в редакторе «Утилит»). Длинный список
+        /// профилей не растянет окно на весь экран — прокрутка остаётся в списке.
+        /// </summary>
+        private void ApplyWorkAreaLimits()
+        {
+            try
+            {
+                var screen = Screens.ScreenFromWindow(this) ?? Screens.Primary;
+                if (screen is null || screen.Scaling <= 0)
+                    return;
+                var dipHeight = screen.WorkingArea.Height / screen.Scaling;
+                var size = DialogWorkAreaPolicy.Recommend(
+                    DialogWorkAreaPolicy.Login,
+                    dipHeight);
+                MinHeight = size.MinHeight;
+                MaxHeight = size.MaxHeight;
+            }
+            catch
+            {
+                // Геометрия — вспомогательная возможность: окно откроется с размерами
+                // профиля (MinHeight 220, MaxHeight 560) и не заблокирует вход.
+            }
         }
 
         private UserProfile? SelectedProfile =>
@@ -175,8 +247,37 @@ namespace Workspace1C
 
         private void ApplySelectionState()
         {
-            var hasPassword = SelectedProfile?.HasPassword == true;
+            var profile = SelectedProfile;
+            var hasPassword = profile?.HasPassword == true;
             _passwordPanel.IsVisible = hasPassword;
+
+            // Формат локализации содержит подстановку {0}; имя выносим в отдельный Run
+            // с полужирным начертанием, остальной текст формата остаётся обычным.
+            var format = LocalizationManager.T("Auth.PasswordForAccountFormat");
+            var placeholder = format.IndexOf("{0}", StringComparison.Ordinal);
+            string prefix, account, suffix;
+            if (placeholder < 0)
+            {
+                prefix = format;
+                account = string.Empty;
+                suffix = string.Empty;
+            }
+            else
+            {
+                prefix = format.Substring(0, placeholder);
+                account = profile?.Name ?? string.Empty;
+                suffix = format.Substring(placeholder + 3);
+            }
+
+            _passwordLabel.Inlines.Clear();
+            _passwordLabel.Inlines.Add(new Avalonia.Controls.Documents.Run { Text = prefix });
+            _passwordLabel.Inlines.Add(new Avalonia.Controls.Documents.Run
+            {
+                Text = account,
+                FontWeight = FontWeight.Bold
+            });
+            _passwordLabel.Inlines.Add(new Avalonia.Controls.Documents.Run { Text = suffix });
+
             if (hasPassword)
             {
                 _passwordInput.Focus();
@@ -202,10 +303,10 @@ namespace Workspace1C
                 Spacing = 8
             };
 
-            // Оформление по разметке (LoginWindow.xaml:62): обе кнопки в стиле
-            // основной, у отмены заливка мягкая, у входа акцентная.
+            // Оформление по разметке (LoginWindow.xaml): обе кнопки в стиле
+            // основной, у отмены заливка мягкая, у входа акцентная. Порядок кнопок —
+            // по конвенции проекта (issue #98): главная кнопка слева, «Отмена» справа.
             var cancel = BuildCancelButton(110);
-            panel.Children.Add(cancel);
 
             var loginCaption = new TextBlock
             {
@@ -218,15 +319,19 @@ namespace Workspace1C
                 {
                     Orientation = Orientation.Horizontal,
                     Spacing = 6,
-                    Children = { IconHelper.MakeIcon("IconOk", 14, "ButtonTextBrush"), loginCaption }
+                    // Акцентная кнопка входа: значок — TextOnAccentBrush (аудит UI P0-1).
+                    Children = { IconHelper.MakeIcon("IconOk", UiMetrics.IconControl, "TextOnAccentBrush"), loginCaption }
                 },
                 Width = 130,
-                IsDefault = true
+                IsDefault = true,
+                // Аудит UI P3a: кнопки идут после полей формы.
+                TabIndex = 900
             };
-            login.Styled(ControlThemes.ModernButton);
+            login.Styled(ControlThemes.DialogConfirmButton);
             RegisterConfirmCaption(loginCaption, "Auth.Login");
             login.Click += (_, _) => TryLogin();
             panel.Children.Add(login);
+            panel.Children.Add(cancel);
 
             return panel;
         }

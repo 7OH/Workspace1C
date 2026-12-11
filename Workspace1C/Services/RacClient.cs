@@ -23,23 +23,29 @@ namespace Workspace1C.Services;
 /// </summary>
 public sealed class RacClient : IRacClient
 {
-    /// <summary>Строгий UTF-8 (невалидные байты — ошибка декодирования).</summary>
-    private static readonly UTF8Encoding StrictUtf8 =
-        new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
-
-    /// <summary>Кодовые страницы Windows для fallback-декодирования вывода rac.</summary>
-    private static readonly Encoding[] WindowsFallbackEncodings;
-
-    static RacClient()
-    {
-        // Кодовые страницы 866/1251 доступны и на Linux (.NET Core) только после
-        // регистрации провайдера CodePagesEncodingProvider.
-        Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
-        WindowsFallbackEncodings = new[] { Encoding.GetEncoding(866), Encoding.GetEncoding(1251) };
-    }
-
     /// <summary>Таймаут выполнения одной rac-команды (30 секунд).</summary>
     public static readonly TimeSpan CommandTimeout = TimeSpan.FromSeconds(30);
+
+    /// <summary>
+    /// Увеличенный таймаут для чтения свойств базы (issue #79, v1.0.1.28):
+    /// «infobase summary list» и «infobase info» в резолвере развёртывания тестовой
+    /// копии выполняются с 90 секундами — холодный rac / загруженный сервер не
+    /// укладывается в стандартные 30 с, результат отбрасывался и мастер показывал
+    /// «база не найдена». Остальные команды rac работают с прежним таймаутом.
+    /// </summary>
+    internal static readonly TimeSpan InfobaseInfoTimeout = TimeSpan.FromSeconds(90);
+
+    /// <summary>
+    /// Источник rac-команд для диагностики CM_RAC-лога (issue #90): «MONITOR» — окно
+    /// «Серверы 1С» (<see cref="ViewModels.ServerMonitorViewModel.MonitorLogSourceTag"/>),
+    /// «ALERTS» — фоновые проверки <see cref="ServerAlertsService"/>. AsyncLocal — значение
+    /// течёт по async-цепочке и не смешивается между параллельными циклами.
+    /// </summary>
+    public static readonly AsyncLocal<string?> LogSource = new();
+
+    /// <summary>Метка источника для строк CM_RAC: «RAC [MONITOR]: …» / «RAC: …» (issue #90).</summary>
+    private static string SourcePrefix =>
+        LogSource.Value is { Length: > 0 } tag ? $" [{tag}]" : string.Empty;
 
     private readonly IAppLogger _logger;
 
@@ -112,7 +118,9 @@ public sealed class RacClient : IRacClient
         // распознанные подписи кластеров — сразу видно, что вернул парсер.
         if (clusters.Count > 0)
         {
-            _logger.Info("RAC: cluster list — распознано кластеров: " + string.Join("; ",
+            // issue #80 «Настройка логирования»: события RAC — направление CM_RAC
+            // (INFO пишется при включённых категории и общем CM_ON).
+            Log.Info(LogCategory.Rac, "RAC: cluster list — распознано кластеров: " + string.Join("; ",
                 clusters.Select(c =>
                     $"«{(string.IsNullOrWhiteSpace(c.Name) ? (string.IsNullOrWhiteSpace(c.Host) ? "?" : c.Host) : c.Name)}» (порт {c.Port})")));
         }
@@ -136,7 +144,8 @@ public sealed class RacClient : IRacClient
             var block = ExtractClusterBlock(cached.Output, clusterId);
             if (block is not null)
             {
-                _logger.Info("RAC: cluster info — переиспользован кэш cluster list (экономия запуска rac, issue #324).");
+                // issue #80: события RAC — направление CM_RAC (INFO при включённых категории и CM_ON).
+                Log.Info(LogCategory.Rac, "RAC: cluster info — переиспользован кэш cluster list (экономия запуска rac, issue #324).");
                 return RacOutputParser.ToClusterInfo(block);
             }
         }
@@ -229,6 +238,31 @@ public sealed class RacClient : IRacClient
     }
 
     /// <inheritdoc />
+    public async Task<IReadOnlyList<RacSessionInfo>> GetLicensedSessionsAsync(
+        RacConnectionParams parameters, Guid clusterId, CancellationToken cancellationToken = default)
+    {
+        // п.5 «Мониторинг лицензий» (1.0.0.87): команда «session list --licenses».
+        // Данные кластера всегда запрашиваются целиком (параметр «--infobase=...» на
+        // платформе пользователя не работает и вызывает зависание — см. комментарий
+        // в LoadClusterDataAsync), поэтому фильтр по базе здесь не применяется.
+        var output = await RunAsync(parameters, cancellationToken, SessionLicensesArgs(clusterId))
+            .ConfigureAwait(false);
+        var sessions = RacOutputParser.ToSessions(output);
+        EnsureParsedOrThrow(output, sessions.Count, "session list --licenses", _logger);
+
+        // Issue #83 (v1.0.1.26): диагностика «занято 0 из N» — в CM_RAC пишутся сырой
+        // вывод команды (усечённо) и счётчики сеансов с/без lic-type: по ним видно,
+        // вернул ли rac лицензионные поля вообще (например, без кластерных кред он
+        // отдаёт сеансы без lic-type).
+        var withLicType = sessions.Count(s => !string.IsNullOrWhiteSpace(s.LicType));
+        var truncatedOutput = output.Length > 500 ? output.Substring(0, 500) + "…" : output;
+        Log.Info(LogCategory.Rac,
+            $"RAC{SourcePrefix}: session list --licenses — сеансов={sessions.Count}, " +
+            $"с lic-type={withLicType}, без lic-type={sessions.Count - withLicType}. Вывод: {truncatedOutput}");
+        return sessions;
+    }
+
+    /// <inheritdoc />
     public async Task<IReadOnlyList<RacConnectionInfo>> GetConnectionsAsync(
         RacConnectionParams parameters, Guid clusterId, Guid? infobaseId = null,
         CancellationToken cancellationToken = default)
@@ -254,7 +288,8 @@ public sealed class RacClient : IRacClient
 
     /// <inheritdoc />
     public async Task<IReadOnlyList<RacInfobaseSummary>> GetInfobasesAsync(
-        RacConnectionParams parameters, Guid clusterId, CancellationToken cancellationToken = default)
+        RacConnectionParams parameters, Guid clusterId, CancellationToken cancellationToken = default,
+        TimeSpan? timeout = null)
     {
         // issue #25: rac 8.5.x может отклонять «--cluster=<uuid>» (код -1) не только
         // в «job list» (issue #324), но и в «infobase summary list» — перебираем
@@ -265,7 +300,7 @@ public sealed class RacClient : IRacClient
         var formatKey = ClusterFormatKey(parameters, clusterId, "infobase summary list");
         var output = await RunListCommandWithFormatFallbackAsync(
                 parameters, cancellationToken, "infobase summary list", formatKey,
-                index => InfobaseSummaryListArgs(index, clusterId))
+                index => InfobaseSummaryListArgs(index, clusterId), timeout)
             .ConfigureAwait(false);
         var infobases = RacOutputParser.ToInfobaseSummaries(output);
         EnsureParsedOrThrow(output, infobases.Count, "infobase summary list", _logger);
@@ -506,7 +541,8 @@ public sealed class RacClient : IRacClient
 
         if (usedFallback)
         {
-            logger.Info(
+            // issue #80: события RAC — направление CM_RAC (INFO при включённых категории и CM_ON).
+            Log.Info(LogCategory.Rac,
                 $"RAC: {commandName} — стандартный формат '--cluster=<uuid>' не поддержан rac, " +
                 $"применён формат '{ClusterFormatName(successFormat)}' (успешно).");
         }
@@ -524,10 +560,11 @@ public sealed class RacClient : IRacClient
         CancellationToken cancellationToken,
         string commandName,
         string formatKey,
-        Func<int, string[]> argsBuilder)
+        Func<int, string[]> argsBuilder,
+        TimeSpan? timeout = null)
     {
         return await RunListCommandWithFormatFallbackAsync(
-                index => RunAsync(parameters, cancellationToken, argsBuilder(index)),
+                index => RunAsync(parameters, cancellationToken, timeout, argsBuilder(index)),
                 RacClient.LooksLikeUsageHelp,
                 _clusterFormats, formatKey, commandName, _logger)
             .ConfigureAwait(false);
@@ -540,6 +577,18 @@ public sealed class RacClient : IRacClient
     /// </summary>
     internal static string[] SessionListArgs(Guid clusterId, Guid? infobaseId = null) =>
         BuildListArgs("session", "list", clusterId, infobaseId);
+
+    /// <summary>
+    /// Аргументы команды «session list --licenses» (п.5 «Мониторинг лицензий»,
+    /// выпуск 1.0.0.87): та же команда «session list --cluster=...» + параметр
+    /// «--licenses» — rac дополняет вывод колонками/свойствами лицензий
+    /// (lic-type, max-licenses, licenses). Internal — для юнит-тестов.
+    /// </summary>
+    internal static string[] SessionLicensesArgs(Guid clusterId)
+    {
+        var args = new List<string>(5) { "session", "list", $"--cluster={clusterId}", "--licenses" };
+        return args.ToArray();
+    }
 
     /// <summary>
     /// Аргументы команды «connection list» (issue #3): фильтр по базе через
@@ -605,6 +654,12 @@ public sealed class RacClient : IRacClient
             args.Add("--create-database");
         if (request.ScheduledJobsDeny)
             args.Add("--scheduled-jobs-deny=on");
+        // issue #69, комментарий 7OH от 2026-10-26: «при переносе/копировании — копировать
+        // флаги блокировок». Только фактически выставленная блокировка начала сеансов
+        // (== true) передаётся ключом «--sessions-deny=on»; off/null — ключ не добавляется
+        // (rac и так создаёт базу без блокировки).
+        if (request.SessionsDeny == true)
+            args.Add("--sessions-deny=on");
         return args.ToArray();
     }
 
@@ -620,12 +675,12 @@ public sealed class RacClient : IRacClient
     {
         if (request is null)
             throw new ArgumentNullException(nameof(request));
-        if (string.IsNullOrWhiteSpace(request.Dbms))
-            throw new ArgumentException("Не указан тип СУБД.", nameof(request));
-        if (string.IsNullOrWhiteSpace(request.DbServer))
-            throw new ArgumentException("Не указан сервер СУБД.", nameof(request));
-        if (string.IsNullOrWhiteSpace(request.DbName))
-            throw new ArgumentException("Не указано имя базы данных.", nameof(request));
+        // Параметры СУБД «--dbms/--db-server/--db-name» добавляются ТОЛЬКО непустыми:
+        // «infobase update» с пустым значением («--dbms=») rac отклоняет малопонятной
+        // ошибкой, а отсутствующие ключи дают его же внятный текст. VM догружает
+        // параметры через «infobase info» перед блокировкой регламентных заданий
+        // (issue #69, комментарий 7OH от 2026-10-26: «Тип СУБД в удаляемой базе явно
+        // же прописан?») — ArgumentException здесь исключён.
 
         // Ключи по справке rac «infobase update» (issue #3, 7OH 17.10): имя, локаль и уровень
         // безопасности командой update не меняются (раньше передавались «--name/--locale/
@@ -643,9 +698,12 @@ public sealed class RacClient : IRacClient
             if (!string.IsNullOrEmpty(request.InfobasePassword))
                 args.Add($"--infobase-pwd={request.InfobasePassword}");
         }
-        args.Add($"--dbms={request.Dbms}");
-        args.Add($"--db-server={request.DbServer}");
-        args.Add($"--db-name={request.DbName}");
+        if (!string.IsNullOrWhiteSpace(request.Dbms))
+            args.Add($"--dbms={request.Dbms}");
+        if (!string.IsNullOrWhiteSpace(request.DbServer))
+            args.Add($"--db-server={request.DbServer}");
+        if (!string.IsNullOrWhiteSpace(request.DbName))
+            args.Add($"--db-name={request.DbName}");
         if (!string.IsNullOrWhiteSpace(request.DbUser))
             args.Add($"--db-user={request.DbUser}");
         if (!string.IsNullOrEmpty(request.DbPassword))
@@ -683,17 +741,48 @@ public sealed class RacClient : IRacClient
     private static string OnOff(bool value) => value ? "on" : "off";
 
     /// <summary>
-    /// Аргументы команды «infobase info» (issue #3): <c>infobase info --cluster=<uuid>
-    /// --infobase=<uuid> [--infobase-user=U [--infobase-pwd=P]]</c>. Internal — для тестов.
+    /// Командная строка rac для журнала с маскированием секретов (issue #79,
+    /// v1.0.1.26): значения параметров, чьё имя заканчивается на «pwd»/«password»
+    /// (—infobase-pwd, —db-pwd, —password, …), заменяются на «***». Логины не
+    /// трогаются — маскирование только по суффиксу ИМЕНИ параметра, значение
+    /// «***» не задевается. Internal — для юнит-теста.
     /// </summary>
-    internal static string[] InfobaseInfoArgs(Guid clusterId, Guid infobaseId, string? infobaseUser, string? infobasePassword)
+    internal static string MaskSecrets(IEnumerable<string> args)
     {
-        var args = new List<string>(6)
+        return string.Join(" ", args.Select(arg =>
         {
-            "infobase", "info",
-            $"--cluster={clusterId}",
-            $"--infobase={infobaseId}"
-        };
+            var eq = arg.IndexOf('=');
+            if (eq <= 0)
+                return arg;
+            var name = arg.Substring(0, eq);
+            return name.EndsWith("pwd", StringComparison.OrdinalIgnoreCase) ||
+                   name.EndsWith("password", StringComparison.OrdinalIgnoreCase)
+                ? $"{name}=***"
+                : arg;
+        }));
+    }
+
+    /// <summary>
+    /// Аргументы команды «infobase info» (issue #3): <c>infobase info --cluster=<uuid>
+    /// --infobase=<uuid> [--infobase-user=U [--infobase-pwd=P]]</c>. Формат 0
+    /// (стандартный «--cluster=<uuid>», <see cref="ClusterFormatName"/>). Internal — для тестов.
+    /// </summary>
+    internal static string[] InfobaseInfoArgs(Guid clusterId, Guid infobaseId, string? infobaseUser, string? infobasePassword) =>
+        InfobaseInfoArgsByFormat(0, clusterId, infobaseId, infobaseUser, infobasePassword);
+
+    /// <summary>
+    /// Аргументы команды «infobase info» по индексу формата передачи идентификатора
+    /// кластера (issue #79, v1.0.1.30): rac 8.5.4 может отклонять «--cluster=<uuid>»
+    /// в «infobase info» так же, как в list-командах (issue #25), — форматы 0/1/2
+    /// по образцу <see cref="ClusterArgs"/>; креды ИБ (—infobase-user/--infobase-pwd)
+    /// добавляются при заданных. Internal — для юнит-тестов без запуска rac.
+    /// </summary>
+    internal static string[] InfobaseInfoArgsByFormat(
+        int formatIndex, Guid clusterId, Guid infobaseId, string? infobaseUser, string? infobasePassword)
+    {
+        var args = new List<string>(6);
+        args.AddRange(ClusterArgs(new[] { "infobase", "info" }, formatIndex, clusterId));
+        args.Add($"--infobase={infobaseId}");
         if (!string.IsNullOrEmpty(infobaseUser))
         {
             args.Add($"--infobase-user={infobaseUser}");
@@ -705,19 +794,30 @@ public sealed class RacClient : IRacClient
 
     /// <summary>
     /// Аргументы команды «infobase drop» (issue #3, комментарий 7OH от 2026-10-17):
-    /// <c>infobase drop --cluster=<uuid> --infobase=<uuid> [--drop-database]</c>.
+    /// <c>infobase drop --cluster=<uuid> --infobase=<uuid> [--infobase-user=U
+    /// [--infobase-pwd=P]] [--drop-database]</c>. Учётные данные администратора ИБ
+    /// (issue #69) собираются по образцу <see cref="InfobaseInfoArgs"/> — rac требует
+    /// их при удалении защищённой базы; пароль маскируется при журналировании.
     /// <paramref name="dropDatabase"/> — удалить заодно базу данных на сервере СУБД
     /// (диалог удаления с выбором, как в консоли кластера). Internal — для юнит-тестов
     /// сборки аргументов без запуска rac.
     /// </summary>
-    internal static string[] InfobaseDropArgs(Guid clusterId, Guid infobaseId, bool dropDatabase)
+    internal static string[] InfobaseDropArgs(
+        Guid clusterId, Guid infobaseId, bool dropDatabase,
+        string? infobaseUser = null, string? infobasePassword = null)
     {
-        var args = new List<string>(5)
+        var args = new List<string>(7)
         {
             "infobase", "drop",
             $"--cluster={clusterId}",
             $"--infobase={infobaseId}"
         };
+        if (!string.IsNullOrEmpty(infobaseUser))
+        {
+            args.Add($"--infobase-user={infobaseUser}");
+            if (!string.IsNullOrEmpty(infobasePassword))
+                args.Add($"--infobase-pwd={infobasePassword}");
+        }
         if (dropDatabase)
             args.Add("--drop-database");
         return args.ToArray();
@@ -815,18 +915,122 @@ public sealed class RacClient : IRacClient
     }
 
     /// <inheritdoc />
-    public Task<bool> TerminateSessionAsync(
+    public async Task<bool> TerminateSessionAsync(
         RacConnectionParams parameters, Guid clusterId, Guid sessionId,
-        CancellationToken cancellationToken = default) =>
-        RunActionAsync(parameters, cancellationToken, "session", "terminate",
-            $"--cluster={clusterId}", $"--session={sessionId}");
+        Guid? processId = null, string? infobaseUser = null,
+        string? infobasePassword = null, CancellationToken cancellationToken = default)
+    {
+        // Единая точка проверки опасных операций (G1/G2): права роли и согласование.
+        var gate = Governance.DangerousOperationGate.Check(
+            Governance.DangerousOperationKind.TerminateSessions,
+            $"{parameters?.Address}:{parameters?.Port}", $"session={sessionId}");
+        if (gate.IsBlocked)
+            return false;
+
+        var args = SessionTerminateArgs(clusterId, sessionId, processId, infobaseUser, infobasePassword);
+        if (await RunActionAsync(parameters, cancellationToken, args).ConfigureAwait(false))
+        {
+            Audit.AuditHub.Write(Audit.AuditActions.SessionTerminate, $"{parameters?.Address}:{parameters?.Port}", true,
+                $"session={sessionId}");
+            return true;
+        }
+
+        // Issue #92 (v1.0.1.30, репорт 7OH): rac 8.5.4 отвергает «session terminate»
+        // с «Ошибка разбора параметра: --infobase-user=…» — эта версия rac НЕ знает
+        // параметр «--infobase-user» в «session terminate» (в отличие от «infobase info»).
+        // Ретрай без кредов ИБ (кластерные креды --user/--password остаются — их rac
+        // принимает на точке подключения); «Недостаточно прав» — не ошибка разбора,
+        // ретрай по ней бессмыслен и не выполняется.
+        if (!string.IsNullOrEmpty(infobaseUser) && LooksLikeArgumentParseError(LastActionError))
+        {
+            _logger.Info(
+                "RAC: session terminate отклонил --infobase-user (rac 8.5.4 не знает параметр " +
+                "в этой команде) — повтор без кредов ИБ.");
+            var retried = await RunActionAsync(parameters, cancellationToken,
+                SessionTerminateArgs(clusterId, sessionId, processId)).ConfigureAwait(false);
+            Audit.AuditHub.Write(Audit.AuditActions.SessionTerminate, $"{parameters?.Address}:{parameters?.Port}", retried,
+                $"session={sessionId}" + (retried ? string.Empty : "; " + LastActionError));
+            return retried;
+        }
+
+        Audit.AuditHub.Write(Audit.AuditActions.SessionTerminate, $"{parameters?.Address}:{parameters?.Port}", false,
+            $"session={sessionId}; {LastActionError}");
+        return false;
+    }
+
+    /// <summary>
+    /// Ошибка rac — «разбор параметра» (issue #92, v1.0.1.30): «Ошибка разбора параметра:
+    /// --infobase-user=…» / «Invalid option» — ретрай команды без отвергнутых параметров
+    /// имеет смысл. Internal — для юнит-теста.
+    /// </summary>
+    internal static bool LooksLikeArgumentParseError(string? error)
+    {
+        if (string.IsNullOrWhiteSpace(error))
+            return false;
+        return error.Contains("Ошибка разбора параметра", StringComparison.OrdinalIgnoreCase)
+            || error.Contains("Invalid option", StringComparison.OrdinalIgnoreCase)
+            || error.Contains("Unknown parameter", StringComparison.OrdinalIgnoreCase);
+    }
 
     /// <inheritdoc />
     public Task<bool> DisconnectConnectionAsync(
         RacConnectionParams parameters, Guid clusterId, Guid connectionId,
-        CancellationToken cancellationToken = default) =>
-        RunActionAsync(parameters, cancellationToken, "connection", "disconnect",
-            $"--cluster={clusterId}", $"--connection={connectionId}");
+        Guid? processId = null, string? infobaseUser = null,
+        string? infobasePassword = null, CancellationToken cancellationToken = default) =>
+        RunActionAsync(parameters, cancellationToken,
+            ConnectionDisconnectArgs(clusterId, connectionId, processId, infobaseUser, infobasePassword));
+
+    /// <summary>
+    /// Аргументы команды «session terminate»: «--process=<pid>» включается, когда рабочий
+    /// процесс сеанса известен (rac 8.5.4 без него: «Ошибка разбора параметра: process»,
+    /// issue #69). Учётные данные администратора ИБ (<paramref name="infobaseUser"/>/
+    /// <paramref name="infobasePassword"/>, issue #69, комментарий 7OH от 2026-10-27)
+    /// передаются аргументами «--infobase-user=…»/«--infobase-pwd=…» для защищённых баз —
+    /// без них rac возвращает «Недостаточно прав пользователя на информационную базу».
+    /// Internal — для юнит-тестов без запуска rac.
+    /// </summary>
+    internal static string[] SessionTerminateArgs(
+        Guid clusterId, Guid sessionId, Guid? processId = null,
+        string? infobaseUser = null, string? infobasePassword = null)
+    {
+        var args = new List<string>(7) { "session", "terminate", $"--cluster={clusterId}" };
+        if (processId is Guid pid && pid != Guid.Empty)
+            args.Add($"--process={pid}");
+        args.Add($"--session={sessionId}");
+        if (!string.IsNullOrEmpty(infobaseUser))
+        {
+            args.Add($"--infobase-user={infobaseUser}");
+            if (!string.IsNullOrEmpty(infobasePassword))
+                args.Add($"--infobase-pwd={infobasePassword}");
+        }
+        return args.ToArray();
+    }
+
+    /// <summary>
+    /// Аргументы команды «connection disconnect»: «--process=<pid>» включается, когда рабочий
+    /// процесс соединения известен (rac 8.5.4 без него: «Ошибка разбора параметра: process»,
+    /// issue #69). Учётные данные администратора ИБ (<paramref name="infobaseUser"/>/
+    /// <paramref name="infobasePassword"/>, issue #69, комментарий 7OH от 2026-10-27)
+    /// передаются аргументами «--infobase-user=…»/«--infobase-pwd=…» для защищённых баз —
+    /// без них rac возвращает «Недостаточно прав пользователя на информационную базу».
+    /// Internal — для юнит-тестов без запуска rac.
+    /// </summary>
+    internal static string[] ConnectionDisconnectArgs(
+        Guid clusterId, Guid connectionId, Guid? processId = null,
+        string? infobaseUser = null, string? infobasePassword = null)
+    {
+        var args = new List<string>(7) { "connection", "disconnect", $"--cluster={clusterId}" };
+        if (processId is Guid pid && pid != Guid.Empty)
+            args.Add($"--process={pid}");
+        args.Add($"--connection={connectionId}");
+        if (!string.IsNullOrEmpty(infobaseUser))
+        {
+            args.Add($"--infobase-user={infobaseUser}");
+            if (!string.IsNullOrEmpty(infobasePassword))
+                args.Add($"--infobase-pwd={infobasePassword}");
+        }
+        return args.ToArray();
+    }
 
     /// <inheritdoc />
     public Task<bool> CreateInfobaseAsync(
@@ -835,22 +1039,85 @@ public sealed class RacClient : IRacClient
         RunActionAsync(parameters, cancellationToken, InfobaseCreateArgs(clusterId, request));
 
     /// <inheritdoc />
-    public Task<bool> UpdateInfobaseAsync(
+    public async Task<bool> UpdateInfobaseAsync(
         RacConnectionParams parameters, Guid clusterId, Guid infobaseId,
-        RacInfobaseUpdateRequest request, CancellationToken cancellationToken = default) =>
-        RunActionAsync(parameters, cancellationToken,
-            InfobaseUpdateArgs(clusterId, infobaseId, request));
+        RacInfobaseUpdateRequest request, CancellationToken cancellationToken = default)
+    {
+        var ok = await RunActionAsync(parameters, cancellationToken,
+            InfobaseUpdateArgs(clusterId, infobaseId, request)).ConfigureAwait(false);
+        if (request.SessionsDeny == false)
+            Audit.AuditHub.Write(Audit.AuditActions.SessionUnlock, request.Name, ok);
+        return ok;
+    }
 
     /// <inheritdoc />
     public async Task<RacInfobaseInfo?> GetInfobaseInfoAsync(
         RacConnectionParams parameters, Guid clusterId, Guid infobaseId,
-        string? infobaseUser, string? infobasePassword, CancellationToken cancellationToken = default)
+        string? infobaseUser, string? infobasePassword, CancellationToken cancellationToken = default,
+        TimeSpan? timeout = null)
     {
         try
         {
-            var output = await RunAsync(parameters, cancellationToken,
-                InfobaseInfoArgs(clusterId, infobaseId, infobaseUser, infobasePassword)).ConfigureAwait(false);
+            // Issue #79 (v1.0.1.30): rac 8.5.4 может отклонять «--cluster=<uuid>» и в
+            // «infobase info» (как в list-командах, issue #25) — команда выполняется
+            // с перебором форматов передачи идентификатора кластера (0/1/2), рабочий
+            // формат запоминается в общем кэше форматов по ключу подключения.
+            var formatKey = ClusterFormatKey(parameters, clusterId, "infobase info");
+            var output = await RunListCommandWithFormatFallbackAsync(
+                    parameters, cancellationToken, "infobase info", formatKey,
+                    index => InfobaseInfoArgsByFormat(
+                        index, clusterId, infobaseId, infobaseUser, infobasePassword),
+                    timeout)
+                .ConfigureAwait(false);
+
+            // Issue #79 (v1.0.1.31): сырой вывод «infobase info» — в CM_RAC (первые
+            // 500 символов): по следующей ZIP-диагностике сразу видно, что фактически
+            // вернул rac (валидные поля / mojibake / пусто) — без повторного прогона
+            // вручную.
+            Log.Info(LogCategory.Rac,
+                $"RAC{SourcePrefix}: infobase info — stdout={output.Length} симв., " +
+                $"начало вывода: «{TruncatePreview(output, 500)}»");
+
             var info = RacOutputParser.ToInfobaseInfo(output);
+
+            // Issue #79 (v1.0.1.31): ответ на вопрос 7OH «нужен ли вывод в файл этой
+            // команды?» — ДА, fallback. Часть сборок rac при перенаправлении stdout в
+            // канал (как делает Process) не отдаёт данные (stdout пуст при exit=0) или
+            // отдаёт их в кодировке, не распознанной парсером. При пустом/нераспознанном
+            // выводе (нет свойств СУБД) команда выполняется ОДИН раз повторно через
+            // shell-редирект «> временный файл», файл читается байтами и декодируется
+            // общим правилом. Только для «infobase info» — list-команды не трогаем.
+            if (info is null ||
+                (string.IsNullOrWhiteSpace(info.Dbms) && string.IsNullOrWhiteSpace(info.DbServer)))
+            {
+                Log.Info(LogCategory.Rac,
+                    $"RAC{SourcePrefix}: infobase info — свойства СУБД в stdout не распознаны " +
+                    "(issue #79), повтор команды с перенаправлением вывода во временный файл.");
+                _clusterFormats.TryGetValue(formatKey, out var knownFormat);
+                var fileOutput = await TryRunViaFileRedirectAsync(
+                        parameters, cancellationToken,
+                        InfobaseInfoArgsByFormat(
+                            knownFormat, clusterId, infobaseId, infobaseUser, infobasePassword),
+                        timeout)
+                    .ConfigureAwait(false);
+                if (!string.IsNullOrWhiteSpace(fileOutput))
+                {
+                    Log.Info(LogCategory.Rac,
+                        $"RAC{SourcePrefix}: infobase info (файл) — stdout={fileOutput.Length} симв., " +
+                        $"начало вывода: «{TruncatePreview(fileOutput, 500)}»");
+                    var fileInfo = RacOutputParser.ToInfobaseInfo(fileOutput);
+                    if (fileInfo is not null &&
+                        (!string.IsNullOrWhiteSpace(fileInfo.Dbms) ||
+                         !string.IsNullOrWhiteSpace(fileInfo.DbServer)))
+                    {
+                        Log.Info(LogCategory.Rac,
+                            "RAC: infobase info — свойства СУБД получены через перенаправление вывода " +
+                            "во временный файл (issue #79).");
+                        info = fileInfo;
+                    }
+                }
+            }
+
             LastActionError = info is null ? "Не удалось разобрать вывод rac «infobase info»." : string.Empty;
             return info;
         }
@@ -866,15 +1133,154 @@ public sealed class RacClient : IRacClient
         }
     }
 
+    /// <summary>Однострочный фрагмент заданной длины для журнала (issue #79, v1.0.1.31).</summary>
+    private static string TruncatePreview(string output, int maxLength)
+    {
+        var flat = string.Join(
+            " ",
+            output.Split(new[] { '\r', '\n', '\t', '\0' }, StringSplitOptions.RemoveEmptyEntries));
+        flat = flat.Trim();
+        return flat.Length <= maxLength ? flat : flat.Substring(0, maxLength) + "…";
+    }
+
+    /// <summary>
+    /// Повторный запуск rac с перенаправлением вывода во временный файл (issue #79,
+    /// v1.0.1.31): часть сборок rac при перенаправлении stdout в канал (Process) не
+    /// отдаёт данные, а при записи в файл/консоль — отдаёт. Команда выполняется через
+    /// shell («cmd /c … > tmpfile 2>&1» на Windows, «sh -c … > tmpfile 2>&1» на Linux),
+    /// файл читается сырыми байтами и декодируется общим правилом
+    /// <see cref="DecodeRacOutput"/>. Временный файл удаляется в finally. Возврат —
+    /// вывод (может быть пустым) или null при неудаче запуска/таймауте/ненулевом
+    /// коде выхода. Не журналирует командную строку с секретами.
+    /// </summary>
+    internal async Task<string?> TryRunViaFileRedirectAsync(
+        RacConnectionParams parameters, CancellationToken cancellationToken,
+        IReadOnlyList<string> commandArgs, TimeSpan? timeout = null)
+    {
+        var rac = OneCPlatformLocator.FindRacExecutable();
+        if (rac is null || commandArgs.Count == 0)
+            return null;
+
+        var args = BuildArguments(parameters, commandArgs.ToArray());
+        var tmpFile = Path.Combine(Path.GetTempPath(), "ws1c_rac_" + Guid.NewGuid().ToString("N") + ".out");
+        try
+        {
+            // Цитирование токенов: двойные кавычки для cmd, одинарные для sh.
+            var isWindows = OperatingSystem.IsWindows();
+            var quotedArgs = string.Join(" ", args.Select(a => isWindows
+                ? "\"" + a.Replace("\"", "\\\"") + "\""
+                : "'" + a.Replace("'", "'\\''") + "'"));
+            var redirectTarget = isWindows ? tmpFile : tmpFile.Replace('\\', '/');
+            var shellCommand = quotedArgs + " > \"" + redirectTarget + "\" 2>&1";
+
+            var psi = new ProcessStartInfo
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            };
+            if (isWindows)
+            {
+                psi.FileName = Environment.GetEnvironmentVariable("ComSpec") ?? "cmd.exe";
+                // «/d /s /c "<команда>"»: /s отключает срезание внешних кавычек cmd,
+                // команда с внутренними кавычками выполняется целиком.
+                psi.ArgumentList.Add("/d");
+                psi.ArgumentList.Add("/s");
+                psi.ArgumentList.Add("/c");
+                psi.ArgumentList.Add("\"" + shellCommand + "\"");
+            }
+            else
+            {
+                psi.FileName = "/bin/sh";
+                psi.ArgumentList.Add("-c");
+                psi.ArgumentList.Add(shellCommand);
+            }
+
+            using var process = new Process { StartInfo = psi };
+            if (!process.Start())
+                return null;
+
+            var effectiveTimeout = timeout ?? CommandTimeout;
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeoutCts.CancelAfter(effectiveTimeout);
+            try
+            {
+                await process.WaitForExitAsync(timeoutCts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                KillProcess(process);
+                if (cancellationToken.IsCancellationRequested)
+                    throw;
+                return null;
+            }
+
+            if (process.ExitCode != 0 || !File.Exists(tmpFile))
+                return null;
+
+            var bytes = await File.ReadAllBytesAsync(tmpFile, CancellationToken.None).ConfigureAwait(false);
+            return DecodeRacOutput(bytes);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception)
+        {
+            // Fallback не должен ломать основной сценарий: любая ошибка — «вывода нет».
+            return null;
+        }
+        finally
+        {
+            try
+            {
+                if (File.Exists(tmpFile))
+                    File.Delete(tmpFile);
+            }
+            catch
+            {
+                // Невозможность удалить временный файл не критична.
+            }
+        }
+    }
+
     /// <inheritdoc />
-    public Task<bool> DropInfobaseAsync(
+    public async Task<bool> DropInfobaseAsync(
         RacConnectionParams parameters, Guid clusterId, Guid infobaseId,
-        bool dropDatabase = false, CancellationToken cancellationToken = default) =>
-        RunActionAsync(parameters, cancellationToken,
-            InfobaseDropArgs(clusterId, infobaseId, dropDatabase));
+        bool dropDatabase = false, string? infobaseUser = null,
+        string? infobasePassword = null, CancellationToken cancellationToken = default)
+    {
+        // Единая точка проверки опасных операций (G1/G2): права роли и согласование.
+        var gate = Governance.DangerousOperationGate.Check(
+            Governance.DangerousOperationKind.DropServerInfobase,
+            $"{parameters?.Address}:{parameters?.Port}", $"infobase={infobaseId}");
+        if (gate.IsBlocked)
+        {
+            // issue #204: причина блокировки правами роли (или требование согласования
+            // второго участника) НЕ теряется — попадает в LastActionError, чтобы
+            // вызывающий код (монитор серверов) показал пользователю понятное сообщение
+            // с указанием, где выдать право («Утилиты → Роли и права… · ПРО»), а не
+            // диалог с запросом логина/пароля администратора ИБ. Признак
+            // LastActionBlockedByPolicy позволяет отличить блокировку правами от ошибки rac.
+            LastActionError = gate.Message;
+            LastActionBlockedByPolicy = true;
+            return false;
+        }
+        LastActionBlockedByPolicy = false;
+
+        var ok = await RunActionAsync(parameters, cancellationToken,
+            InfobaseDropArgs(clusterId, infobaseId, dropDatabase, infobaseUser, infobasePassword)).ConfigureAwait(false);
+        Audit.AuditHub.Write(Audit.AuditActions.ServerInfobaseDrop, $"{parameters?.Address}:{parameters?.Port}", ok,
+            $"infobase={infobaseId}; dropDatabase={dropDatabase}" + (ok ? string.Empty : "; " + LastActionError));
+        return ok;
+    }
 
     /// <inheritdoc />
     public string LastActionError { get; private set; } = string.Empty;
+
+    /// <inheritdoc />
+    public bool LastActionBlockedByPolicy { get; private set; }
 
     /// <summary>
     /// Собирает аргументы командной строки rac:
@@ -948,8 +1354,20 @@ public sealed class RacClient : IRacClient
     /// stdout/stderr, таймаут 30 с. Возвращает stdout при ExitCode 0; при ошибке —
     /// <see cref="RacClientException"/> с текстом stderr.
     /// </summary>
+    /// <summary>Стандартный запуск rac-команды с таймаутом <see cref="CommandTimeout"/>.</summary>
+    private Task<string> RunAsync(
+        RacConnectionParams parameters, CancellationToken cancellationToken,
+        params string[] commandAndArgs)
+        => RunAsync(parameters, cancellationToken, null, commandAndArgs);
+
+    /// <summary>
+    /// Запуск rac-команды с per-call таймаутом (issue #79, v1.0.1.28):
+    /// <paramref name="timeout"/> — null — стандартный <see cref="CommandTimeout"/>
+    /// (30 с); резолвер свойств базы передаёт <see cref="InfobaseInfoTimeout"/> (90 с).
+    /// </summary>
     private async Task<string> RunAsync(
         RacConnectionParams parameters, CancellationToken cancellationToken,
+        TimeSpan? timeout,
         params string[] commandAndArgs)
     {
         var args = BuildArguments(parameters, commandAndArgs);
@@ -969,7 +1387,8 @@ public sealed class RacClient : IRacClient
         locatorStopwatch.Stop();
         if (locatorStopwatch.ElapsedMilliseconds > 200)
         {
-            _logger.Info($"RAC: поиск rac занял {locatorStopwatch.ElapsedMilliseconds} мс");
+            // issue #80: события RAC — направление CM_RAC (INFO при включённых категории и CM_ON).
+            Log.Info(LogCategory.Rac, $"RAC: поиск rac занял {locatorStopwatch.ElapsedMilliseconds} мс");
         }
 
         if (rac is null)
@@ -984,8 +1403,9 @@ public sealed class RacClient : IRacClient
         // Путь к найденному исполняемому файлу и полная командная строка (без секретов)
         // позволяют сравнить команду приложения с рабочей командой из терминала, когда
         // «в терминале rac работает, а монитор данные кластера не видит» (issue #324).
-        _logger.Info(
-            $"RAC: rac={rac}, команда: {SensitiveDataMasker.MaskRacPassword(string.Join(" ", args))}");
+        // issue #80: события RAC — направление CM_RAC (INFO при включённых категории и CM_ON).
+        Log.Info(LogCategory.Rac,
+            $"RAC{SourcePrefix}: rac={rac}, команда: {SensitiveDataMasker.MaskRacPassword(string.Join(" ", args))}");
 
         try
         {
@@ -1009,6 +1429,12 @@ public sealed class RacClient : IRacClient
             foreach (var arg in args)
                 process.StartInfo.ArgumentList.Add(arg);
 
+            // Issue #79 (v1.0.1.26): фактическая командная строка rac в CM_RAC —
+            // по ZIP-диагностике сразу видно, ушли ли --infobase-user/--infobase-pwd
+            // и с какими параметрами шла команда. Значения паролей маскируются.
+            Log.Info(LogCategory.Rac,
+                $"RAC{SourcePrefix}: {commandLabel} — команда: rac {MaskSecrets(args)}");
+
             if (!process.Start())
                 throw new RacClientException($"Не удалось запустить rac: {rac}.");
 
@@ -1019,8 +1445,12 @@ public sealed class RacClient : IRacClient
             var stdoutTask = ReadToEndBytesAsync(process.StandardOutput.BaseStream);
             var stderrTask = ReadToEndBytesAsync(process.StandardError.BaseStream);
 
+            // Issue #79 (v1.0.1.28): per-call таймаут — по умолчанию CommandTimeout (30 с),
+            // «infobase summary list»/«infobase info» в резолвере получают 90 с
+            // (InfobaseInfoTimeout); остальные команды rac не меняют поведение.
+            var effectiveTimeout = timeout ?? CommandTimeout;
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            timeoutCts.CancelAfter(CommandTimeout);
+            timeoutCts.CancelAfter(effectiveTimeout);
             try
             {
                 await process.WaitForExitAsync(timeoutCts.Token).ConfigureAwait(false);
@@ -1031,8 +1461,10 @@ public sealed class RacClient : IRacClient
                 if (cancellationToken.IsCancellationRequested)
                     throw;
 
-                const string message = "Превышен таймаут ожидания ответа rac (30 с).";
-                _logger.Warn($"RAC: {message}");
+                // Честное сообщение с ФАКТИЧЕСКИМ таймаутом команды (issue #79, v1.0.1.28):
+                // «Превышен таймаут ожидания ответа rac (90 с)» вместо безликого 30 с.
+                var message = $"Превышен таймаут ожидания ответа rac ({(int)effectiveTimeout.TotalSeconds} с).";
+                _logger.Warn($"RAC: {message} elapsed={stopwatch.ElapsedMilliseconds} мс");
                 throw new RacClientException(message);
             }
 
@@ -1064,8 +1496,11 @@ public sealed class RacClient : IRacClient
             // по ним видно, что rac вернул данные (или пустой список) и где задержка
             // при «монитор не видит кластер» / «подключение стало дольше» (issue #324).
             stopwatch.Stop();
-            _logger.Info(
-                $"RAC: {commandLabel} — выполнено, exit={process.ExitCode}, stdout={stdout.Length} симв., " +
+            // issue #80: события RAC — направление CM_RAC (INFO при включённых категории и CM_ON).
+            // Код выхода/объём вывода полезны и при выключенной категории, поэтому WARN
+            // и ERROR (выше в методе) остаются без фильтра — CM_RAC отключает только INFO.
+            Log.Info(LogCategory.Rac,
+                $"RAC{SourcePrefix}: {commandLabel} — выполнено, exit={process.ExitCode}, stdout={stdout.Length} симв., " +
                 $"stderr={stderr.Length} симв., за {stopwatch.ElapsedMilliseconds} мс");
             return stdout;
         }
@@ -1107,49 +1542,13 @@ public sealed class RacClient : IRacClient
     }
 
     /// <summary>
-    /// Декодирует байты вывода rac в текст. Сначала строгий UTF-8 (Linux/Avalonia);
-    /// если байты невалидны как UTF-8 (rac на Windows пишет в OEM/ANSI кодовой странице,
-    /// обычно cp866, issue #324) — пробуем cp866 и cp1251 и берём вариант с наименьшим
-    /// числом символов замены U+FFFD. Internal — для юнит-тестов без запуска процесса.
+    /// Декодирует байты вывода rac в текст по центральному правилу
+    /// <see cref="ConsoleOutputDecoder"/>: строгий UTF-8 (Linux/Avalonia); если байты
+    /// невалидны как UTF-8 (rac на Windows пишет в OEM/ANSI кодовой странице, обычно
+    /// cp866, issue #324) — cp866/cp1251 с наименьшим числом символов замены U+FFFD.
+    /// issue #83: реализация делегирует общему хелперу — единое правило декодирования
+    /// консольного вывода для всех мест (rac, ibcmd, ring и др.). Internal — для
+    /// юнит-тестов без запуска процесса.
     /// </summary>
-    internal static string DecodeRacOutput(byte[] bytes)
-    {
-        if (bytes is null || bytes.Length == 0)
-            return string.Empty;
-
-        try
-        {
-            return StrictUtf8.GetString(bytes);
-        }
-        catch (DecoderFallbackException)
-        {
-            // Не UTF-8 — переходим к кодовым страницам Windows.
-        }
-
-        string? best = null;
-        var bestBad = int.MaxValue;
-        foreach (var encoding in WindowsFallbackEncodings)
-        {
-            var decoded = encoding.GetString(bytes);
-            var bad = CountReplacementChars(decoded);
-            if (bad < bestBad)
-            {
-                bestBad = bad;
-                best = decoded;
-            }
-        }
-        return best ?? WindowsFallbackEncodings[0].GetString(bytes);
-    }
-
-    /// <summary>Считает символы замены U+FFFD (признак неверной кодировки).</summary>
-    private static int CountReplacementChars(string text)
-    {
-        var count = 0;
-        foreach (var ch in text)
-        {
-            if (ch == '\uFFFD')
-                count++;
-        }
-        return count;
-    }
+    internal static string DecodeRacOutput(byte[] bytes) => ConsoleOutputDecoder.Decode(bytes);
 }

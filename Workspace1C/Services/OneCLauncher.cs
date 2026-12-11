@@ -105,31 +105,33 @@ public static partial class OneCLauncher
     /// </summary>
     /// <param name="infobase">Информационная база.</param>
     /// <param name="mode">Режим запуска (Предприятие или Конфигуратор).</param>
+    /// <param name="monopol">Монопольный запуск Предприятия (/M, issue #85, v1.0.1.43).
+    /// Для «Конфигуратора» и веб-клиента игнорируется.</param>
     /// <returns>true, если запуск успешно инициирован.</returns>
-    public static bool Launch(Infobase infobase, OneCLaunchMode mode, bool runAsAdmin = false)
+    public static bool Launch(Infobase infobase, OneCLaunchMode mode, bool runAsAdmin = false, bool monopol = false)
     {
         // В режиме «Конфигуратор» тип клиента не применяется.
         if (mode == OneCLaunchMode.Configurator)
             return Launch(infobase, mode, OneCClientType.Thin, GetArchitecture(infobase), runAsAdmin);
 
-        // Веб-клиент запускается через браузер.
+        // Веб-клиент запускается через браузер (монопольный режим неприменим).
         if (string.Equals(infobase.LaunchMode, "Веб-клиент", StringComparison.OrdinalIgnoreCase))
             return LaunchWebClient(infobase);
 
         // Автоматический режим — платформа сама выбирает клиент (без /RunMode).
         if (string.Equals(infobase.LaunchMode, "Автоматический", StringComparison.OrdinalIgnoreCase))
-            return Launch(infobase, mode, null, GetArchitecture(infobase), runAsAdmin);
+            return Launch(infobase, mode, null, GetArchitecture(infobase), runAsAdmin, monopol);
 
         // Толстый клиент в обычных формах.
         if (string.Equals(infobase.LaunchMode, "Толстый клиент (обычные формы)", StringComparison.OrdinalIgnoreCase))
-            return Launch(infobase, mode, OneCClientType.Thick, OneCRunMode.Ordinary, GetArchitecture(infobase), runAsAdmin);
+            return Launch(infobase, mode, OneCClientType.Thick, OneCRunMode.Ordinary, GetArchitecture(infobase), runAsAdmin, monopol);
 
         // Толстый клиент (управляемые формы) — по умолчанию «Толстый клиент».
         if (string.Equals(infobase.LaunchMode, "Толстый клиент", StringComparison.OrdinalIgnoreCase))
-            return Launch(infobase, mode, OneCClientType.Thick, OneCRunMode.Managed, GetArchitecture(infobase), runAsAdmin);
+            return Launch(infobase, mode, OneCClientType.Thick, OneCRunMode.Managed, GetArchitecture(infobase), runAsAdmin, monopol);
 
         // По умолчанию — тонкий клиент (управляемые формы).
-        return Launch(infobase, mode, OneCClientType.Thin, OneCRunMode.Managed, GetArchitecture(infobase), runAsAdmin);
+        return Launch(infobase, mode, OneCClientType.Thin, OneCRunMode.Managed, GetArchitecture(infobase), runAsAdmin, monopol);
     }
 
     /// <summary>
@@ -158,15 +160,17 @@ public static partial class OneCLauncher
 
     /// <summary>
     /// Выбор разрядности по правилам 1С:Предприятие.
-    /// Порядок приоритетов (issue #146, комментарий 7OH):
+    /// Порядок приоритетов (issue #146, комментарий 7OH; issue #73):
     /// 1. «Текущая сессия» — выбранное значение в группе «Текущая сессия»
     ///    (свойство <see cref="SessionArchitecture"/>, передаётся из MainViewModel).
     /// 2. Суффикс разрядности в выбранной версии платформы («8.3.27.1688 (64)»).
-    /// 3. Глобальная настройка «Разрядность по умолчанию»: X64 / X86 либо
-    ///    новый режим «Использовать приоритет базы» (Priority).
-    /// 4. Если выбрано «Использовать приоритет базы» — явная настройка
-    ///    разрядности базы (вкладка «Разрядность») и приоритетные режимы
-    ///    32-priority / 64-priority по стилю 1С.
+    /// 3. Явная настройка разрядности базы (вкладка «Разрядность»): «32»/«x86» → x86,
+    ///    «64»/«x64» → x64. Явная разрядность базы перебивает глобальную настройку
+    ///    «Разрядность по умолчанию» (issue #73).
+    /// 4. Глобальная настройка «Разрядность по умолчанию»: X64 / X86 либо
+    ///    режим «Использовать приоритет базы» (Priority). Применяется, когда
+    ///    у базы разрядность не указана.
+    /// 5. Приоритетные режимы базы 32-priority / 64-priority по стилю 1С.
     /// </summary>
     public static OneCArchitecture ResolveArchitecture(string? architectureSetting, string? platformVersion)
     {
@@ -187,23 +191,26 @@ public static partial class OneCLauncher
         if (hasSuffix && !string.IsNullOrWhiteSpace(cleanVersion) && (versionArch == "32" || versionArch == "64"))
             return versionArch == "64" ? OneCArchitecture.x64 : OneCArchitecture.x86;
 
-        // 3. Глобальная настройка «Разрядность по умолчанию»
-        //    (Настройки → Платформы → «Разрядность по умолчанию»).
-        var defaultMode = string.IsNullOrWhiteSpace(DefaultArchitectureMode) ? "X64" : DefaultArchitectureMode.Trim();
-        if (string.Equals(defaultMode, "X86", StringComparison.OrdinalIgnoreCase))
-            return OneCArchitecture.x86;
-        if (string.Equals(defaultMode, "X64", StringComparison.OrdinalIgnoreCase))
-            return OneCArchitecture.x64;
-        // defaultMode == "Priority" («Использовать приоритет базы») → шаг 4.
-
-        // 4. Явная настройка разрядности базы (вкладка «Разрядность») и приоритетные режимы.
+        // 3. Явная настройка разрядности базы (вкладка «Разрядность»).
+        //    Явно указанная разрядность базы перебивает глобальную настройку
+        //    «Разрядность по умолчанию» (issue #73).
         var mode = (architectureSetting ?? string.Empty).Trim().ToLowerInvariant();
         if (mode is "64" or "x64" or "x86-64" or "x86_64")
             return OneCArchitecture.x64;
         if (mode is "32" or "x86")
             return OneCArchitecture.x86;
 
-        // Приоритетные режимы: сравниваем лучшие доступные версии 32 и 64.
+        // 4. Глобальная настройка «Разрядность по умолчанию»
+        //    (Настройки → Платформы → «Разрядность по умолчанию»).
+        //    Применяется, когда у базы разрядность не указана.
+        var defaultMode = string.IsNullOrWhiteSpace(DefaultArchitectureMode) ? "X64" : DefaultArchitectureMode.Trim();
+        if (string.Equals(defaultMode, "X86", StringComparison.OrdinalIgnoreCase))
+            return OneCArchitecture.x86;
+        if (string.Equals(defaultMode, "X64", StringComparison.OrdinalIgnoreCase))
+            return OneCArchitecture.x64;
+        // defaultMode == "Priority" («Использовать приоритет базы») → шаг 5.
+
+        // 5. Приоритетные режимы базы: сравниваем лучшие доступные версии 32 и 64.
         var prefer64 = mode is "64-priority" or "priority64" or "x86-64-priority";
         if (string.IsNullOrWhiteSpace(cleanVersion))
             cleanVersion = string.Empty;
@@ -322,9 +329,11 @@ public static partial class OneCLauncher
     /// <param name="mode">Режим запуска (Предприятие или Конфигуратор).</param>
     /// <param name="clientType">Тип клиента (тонкий или толстый). null — автоматический выбор платформой.</param>
     /// <param name="architecture">Разрядность (32 или 64 бита).</param>
+    /// <param name="monopol">Монопольный запуск Предприятия (/M, issue #85, v1.0.1.43).</param>
     /// <returns>true, если запуск успешно инициирован.</returns>
-    public static bool Launch(Infobase infobase, OneCLaunchMode mode, OneCClientType? clientType, OneCArchitecture architecture, bool runAsAdmin = false)
-        => Launch(infobase, mode, clientType, null, architecture, runAsAdmin);
+    public static bool Launch(Infobase infobase, OneCLaunchMode mode, OneCClientType? clientType,
+        OneCArchitecture architecture, bool runAsAdmin = false, bool monopol = false)
+        => Launch(infobase, mode, clientType, null, architecture, runAsAdmin, monopol);
 
     /// <summary>
     /// Запускает платформу 1С для указанной информационной базы с заданным
@@ -337,19 +346,26 @@ public static partial class OneCLauncher
     /// <param name="clientType">Тип клиента (тонкий или толстый). null — автоматический выбор платформой.</param>
     /// <param name="runMode">Режим форм (управляемые/обычные). null — из типа клиента.</param>
     /// <param name="architecture">Разрядность (32 или 64 бита).</param>
+    /// <param name="monopol">Монопольный запуск Предприятия (/M, issue #85, v1.0.1.43).
+    /// Применяется только в режиме «Предприятие» (см. <see cref="BuildArguments"/>).</param>
     /// <returns>true, если запуск успешно инициирован.</returns>
-    public static bool Launch(Infobase infobase, OneCLaunchMode mode, OneCClientType? clientType, OneCRunMode? runMode, OneCArchitecture architecture, bool runAsAdmin = false)
+    public static bool Launch(Infobase infobase, OneCLaunchMode mode, OneCClientType? clientType,
+        OneCRunMode? runMode, OneCArchitecture architecture, bool runAsAdmin = false, bool monopol = false)
     {
         // База, расположенная на веб-сервере, подключается только тонким клиентом (/WS).
         // Толстый клиент 1cv8.exe не понимает /WS и при запуске открывает стандартное
         // окно со списком информационных баз вместо подключения к базе.
+        // Issue #150: явный тонкий клиент также исключает откат на общий стартер
+        // 1CEStart.exe (ветка FindExecutable при clientType == null). Стартер
+        // пересобирает команду (/WS → /IBConnectionString) и может потерять
+        // пользовательские /WSN и /WSP, оставив только их позиционные значения.
         if (infobase.Connection.Type == ConnectionType.WebServer)
         {
             clientType = OneCClientType.Thin;
             runMode ??= OneCRunMode.Managed;
         }
 
-        var exePath = FindExecutable(infobase.PlatformVersion, architecture, clientType, mode);
+        var exePath = FindExecutable(ResolveLaunchVersion(infobase, architecture), architecture, clientType, mode);
         if (string.IsNullOrEmpty(exePath))
         {
             var archLabel = architecture == OneCArchitecture.x64
@@ -363,7 +379,7 @@ public static partial class OneCLauncher
             return false;
         }
 
-        var arguments = BuildArguments(infobase, mode, clientType, runMode);
+        var arguments = BuildArguments(infobase, mode, clientType, runMode, monopol);
 
         try
         {
@@ -375,6 +391,9 @@ public static partial class OneCLauncher
                 Verb = runAsAdmin ? "runas" : string.Empty
             };
             Process.Start(psi);
+            if (mode == OneCLaunchMode.Enterprise && !string.IsNullOrWhiteSpace(infobase.ExternalProcessingPath)
+                && IsSafeCliValue(infobase.ExternalProcessingPath.Trim()))
+                Audit.AuditHub.Write(Audit.AuditActions.ExternalProcessingLaunch, infobase.Name, true);
 
             // Обновляем дату последнего запуска базы.
             infobase.LastLaunchDate = DateTime.Now;
@@ -383,6 +402,9 @@ public static partial class OneCLauncher
         }
         catch (Exception ex)
         {
+            if (mode == OneCLaunchMode.Enterprise && !string.IsNullOrWhiteSpace(infobase.ExternalProcessingPath)
+                && IsSafeCliValue(infobase.ExternalProcessingPath.Trim()))
+                Audit.AuditHub.Write(Audit.AuditActions.ExternalProcessingLaunch, infobase.Name, false);
             GetLogger()?.Error(
                 string.Format(LocalizationManager.T("Launcher.LaunchFailedFormat"), ex.Message), ex);
             return false;
@@ -459,6 +481,10 @@ public static partial class OneCLauncher
             return false;
         }
     }
+
+    // Версия платформы с учётом закрепления базы в ibases.v8i (ResolveLaunchVersion,
+    // PickEffectiveVersion, FindPinnedVersion) — общая часть на обе платформы:
+    // Services/OneCLauncher.VersionPinning.Shared.cs.
 
     /// <summary>
     /// Ищет исполняемый файл платформы 1С нужной разрядности и типа клиента.

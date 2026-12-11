@@ -1,6 +1,7 @@
 using System.IO;
 using System.Text.Json;
 using Workspace1C.Models;
+using Workspace1C.Services.Secrets;
 
 namespace Workspace1C.Services;
 
@@ -54,6 +55,7 @@ public class InfobaseRepository : IInfobaseRepository
 
     private readonly IProfileService? _profileService;
     private readonly string? _explicitDirectory;
+    private readonly SecretJsonProtector? _secrets;
 
     /// <summary>
     /// Создаёт репозиторий. Если передан явный <paramref name="directory"/> — файлы данных
@@ -62,11 +64,24 @@ public class InfobaseRepository : IInfobaseRepository
     /// у каждой учётной записи свой список баз, групп и настроек. Если сервис профилей не задан —
     /// общий каталог данных приложения (легаси-режим).
     /// </summary>
-    public InfobaseRepository(IProfileService? profileService = null, string? directory = null)
+    public InfobaseRepository(
+        IProfileService? profileService = null,
+        string? directory = null,
+        SecretJsonProtector? secretProtector = null)
     {
         _profileService = profileService;
         _explicitDirectory = directory;
+        _secrets = secretProtector;
     }
+
+    /// <summary>Расшифровывает секретные поля прочитанного JSON (если сервис подключён).</summary>
+    private string UnprotectJson(string json) => _secrets?.Unprotect(json) ?? json;
+
+    /// <summary>
+    /// Шифрует секретные поля перед записью. Если шифрование включено, а ключа нет,
+    /// бросает <see cref="SecretProtectionException"/> — пароли открытым текстом не пишутся.
+    /// </summary>
+    private string ProtectJson(string json) => _secrets?.Protect(json) ?? json;
 
     /// <summary>Каталог, в котором репозиторий хранит файлы данных.</summary>
     private string DataDirectory =>
@@ -87,12 +102,33 @@ public class InfobaseRepository : IInfobaseRepository
             return new List<Infobase>();
         try
         {
-            var json = File.ReadAllText(InfobasesPath);
+            var json = UnprotectJson(File.ReadAllText(InfobasesPath));
             // Отбрасываем пустые элементы, которые могли прийти из легаси/повреждённого файла
             // (иначе потребители спотыкались бы о null и старт «зависал») (issue #64).
-            return (JsonSerializer.Deserialize<List<Infobase>>(json, JsonOptions) ?? new List<Infobase>())
+            var infobases = (JsonSerializer.Deserialize<List<Infobase>>(json, JsonOptions) ?? new List<Infobase>())
                 .Where(i => i is not null)
                 .ToList();
+
+            // issue #134 (1.0.1.80): у баз, импортированных из кластера (RacInfobaseMapper
+            // создаёт их с Id = ""), идентификатора не было вовсе. Матчер процессов и план
+            // подменю «Завершить процессы» такие базы пропускали — в отчёте оставались
+            // только счётчики, а подменю для них не появлялось. Восстанавливаем Id так же,
+            // как это давно делается для групп (NormalizeGroups), и сохраняем файл, чтобы
+            // починка сохранялась между запусками.
+            if (NormalizeInfobases(infobases))
+            {
+                try
+                {
+                    Save(infobases);
+                }
+                catch
+                {
+                    // Сохранение — вспомогательное: даже при отказе записи текущий сеанс
+                    // работает с восстановленными идентификаторами.
+                }
+            }
+
+            return infobases;
         }
         catch (Exception ex)
         {
@@ -109,7 +145,7 @@ public class InfobaseRepository : IInfobaseRepository
     /// </summary>
     public void Save(List<Infobase> infobases)
     {
-        WriteAtomic(InfobasesPath, JsonSerializer.Serialize(infobases, JsonOptions));
+        WriteAtomic(InfobasesPath, ProtectJson(JsonSerializer.Serialize(infobases, JsonOptions)));
     }
 
     /// <summary>
@@ -147,6 +183,44 @@ public class InfobaseRepository : IInfobaseRepository
             QuarantineCorruptFile(GroupsPath, "corrupt");
             return new List<Group>();
         }
+    }
+
+    /// <summary>
+    /// Восстанавливает корректность списка баз (issue #134, 1.0.1.80): генерирует
+    /// отсутствующие идентификаторы и устраняет дубликаты, сохраняя уже корректные Id.
+    /// Возвращает <c>true</c>, если список был изменён (тогда вызывающий сохраняет файл).
+    /// <para>
+    /// Без этого базы с пустым Id (например импортированные из кластера 1С) не участвовали
+    /// в сопоставлении процессов и не попадали в сводку завершения процессов — автор issue
+    /// видел только счётчики.
+    /// </para>
+    /// </summary>
+    internal static bool NormalizeInfobases(List<Infobase> infobases)
+    {
+        var changed = false;
+        var usedIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var infobase in infobases)
+        {
+            if (infobase is null)
+                continue;
+
+            if (string.IsNullOrWhiteSpace(infobase.Id))
+            {
+                infobase.Id = Guid.NewGuid().ToString("D");
+                changed = true;
+            }
+
+            // Дубликат Id ломает сопоставление «процесс → база»: оставляем первый,
+            // остальным выдаём новый идентификатор.
+            while (!usedIds.Add(infobase.Id))
+            {
+                infobase.Id = Guid.NewGuid().ToString("D");
+                changed = true;
+            }
+        }
+
+        return changed;
     }
 
     /// <summary>
@@ -271,7 +345,7 @@ public class InfobaseRepository : IInfobaseRepository
         }
         try
         {
-            var json = File.ReadAllText(SettingsPath);
+            var json = UnprotectJson(File.ReadAllText(SettingsPath));
             // Читаем настройки теми же опциями, что и пишем (SettingsJsonOptions):
             // так литералы NaN/±Infinity из сохранённого файла корректно разбираются
             // обратно (issue #188). JsonOptions для баз остаётся без этого флага.
@@ -291,9 +365,26 @@ public class InfobaseRepository : IInfobaseRepository
                 return new AppSettings();
             }
 
+            // Issue #146: если рядом лежит пользовательская компоновка меню «Утилиты»,
+            // а флаг правки ещё ни разу не сохранялся (обновление с версии без него),
+            // включаем правку автоматически и запоминаем это. После явного выключения
+            // пользователем флаг уже стоит — значение false уважается.
+            if (!loaded.UtilitiesMenuEditingEnabledInitialized)
+            {
+                loaded.UtilitiesMenuEditingEnabledInitialized = true;
+                if (UtilitiesMenuLayoutStore.HasValidLayoutFile(Path.GetDirectoryName(SettingsPath)))
+                    loaded.UtilitiesMenuEditingEnabled = true;
+                SaveSettings(loaded);
+            }
+
 #if DEBUG
             Console.Error.WriteLine("[l10n-debug] LoadSettings: Language=" + loaded.Language + ", file=" + SettingsPath);
 #endif
+            // issue #143 (1.0.1.125): настройка «Диагностика резервного копирования СУБД»
+            // действует сразу при старте — без переменной окружения CM_DEBUG_DBMS.
+            DbmsBackupTrace.ApplySettings(loaded.DbmsBackupDiagnosticsEnabled);
+            // issue #197: настройка «Подробное логирование создания ИБ» действует сразу.
+            CreateInfobaseTrace.ApplySettings(loaded.CreateInfobaseVerboseLogging);
             return loaded;
         }
         catch (Exception ex)
@@ -308,20 +399,52 @@ public class InfobaseRepository : IInfobaseRepository
 
     /// <summary>
     /// Сохраняет настройки интерфейса в файл.
+    /// <para>
+    /// issue #136: ошибки записи (в том числе <c>UnauthorizedAccessException</c> при
+    /// установке в <c>C:\Program Files</c>) не пробрасываются наружу — иначе глобальный
+    /// обработчик показывал бы диалог «Ошибка интерфейса» на каждое сворачивание группы.
+    /// Ошибка однократно пишется в журнал; изменения остаются в памяти текущего сеанса.
+    /// </para>
     /// </summary>
     public void SaveSettings(AppSettings settings)
     {
 #if DEBUG
         Console.Error.WriteLine("[l10n-debug] SaveSettings: Language=" + settings.Language + ", file=" + SettingsPath);
 #endif
+        // issue #143 (1.0.1.125): переключатель в «Настройки → Логирование»
+        // применяется сразу, не дожидаясь перезапуска приложения.
+        DbmsBackupTrace.ApplySettings(settings.DbmsBackupDiagnosticsEnabled);
+        // issue #197: переключатель «Подробное логирование создания ИБ».
+        CreateInfobaseTrace.ApplySettings(settings.CreateInfobaseVerboseLogging);
         settings.SchemaVersion = ConfigSchemaVersion;
-        WriteAtomic(SettingsPath, JsonSerializer.Serialize(settings, SettingsJsonOptions));
+        // Сериализация — ошибка данных, а не прав доступа: её не скрываем.
+        var json = JsonSerializer.Serialize(settings, SettingsJsonOptions);
+        try
+        {
+            // Шифрование включено, а ключа нет — файл не перезаписываем: старые
+            // (зашифрованные) значения остаются на диске, открытые пароли не пишутся.
+            json = ProtectJson(json);
+        }
+        catch (SecretProtectionException ex)
+        {
+            LogSecretsProtectionFailureOnce(ex);
+            return;
+        }
+        try
+        {
+            WriteAtomic(SettingsPath, json);
+        }
+        catch (Exception ex)
+        {
+            // issue #136: сохранение настроек — вспомогательная операция для интерфейса.
+            LogSettingsSaveFailureOnce(ex);
+        }
     }
 
 
     public async Task SaveAsync(List<Infobase> infobases, CancellationToken cancellationToken = default)
     {
-        var json = JsonSerializer.Serialize(infobases, JsonOptions);
+        var json = ProtectJson(JsonSerializer.Serialize(infobases, JsonOptions));
         await WriteAtomicAsync(InfobasesPath, json, cancellationToken).ConfigureAwait(false);
     }
 
@@ -333,11 +456,36 @@ public class InfobaseRepository : IInfobaseRepository
         await WriteAtomicAsync(GroupsPath, json, cancellationToken).ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// Асинхронно сохраняет настройки интерфейса. Ошибки записи, как и в
+    /// <see cref="SaveSettings"/>, не пробрасываются наружу (issue #136).
+    /// </summary>
     public async Task SaveSettingsAsync(AppSettings settings, CancellationToken cancellationToken = default)
     {
         settings.SchemaVersion = ConfigSchemaVersion;
         var json = JsonSerializer.Serialize(settings, SettingsJsonOptions);
-        await WriteAtomicAsync(SettingsPath, json, cancellationToken).ConfigureAwait(false);
+        try
+        {
+            json = ProtectJson(json);
+        }
+        catch (SecretProtectionException ex)
+        {
+            LogSecretsProtectionFailureOnce(ex);
+            return;
+        }
+        try
+        {
+            await WriteAtomicAsync(SettingsPath, json, cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw; // Отмена — не ошибка записи, её обрабатывает вызывающий код.
+        }
+        catch (Exception ex)
+        {
+            // issue #136: интерфейс не должен получать исключение на каждое действие.
+            LogSettingsSaveFailureOnce(ex);
+        }
     }
 
     /// <summary>
@@ -366,8 +514,93 @@ public class InfobaseRepository : IInfobaseRepository
     }
 
     /// <summary>
+    /// Тестовый переключатель: заставляет <see cref="WriteAtomic"/> и
+    /// <see cref="WriteAtomicAsync"/> сразу использовать резервную запись,
+    /// как будто <see cref="File.Replace"/>/<see cref="File.Move"/> не удались
+    /// (issue #136). В обычной работе всегда <c>false</c>.
+    /// </summary>
+    internal static bool ForceFallbackWriteForTests { get; set; }
+
+    /// <summary>
+    /// Флаг «об ошибке сохранения настроек уже сообщили»: при недоступном каталоге
+    /// данных не засоряем журнал одной и той же записью на каждое действие (issue #136).
+    /// </summary>
+    private static int _settingsSaveFailureLogged;
+
+    /// <summary>
+    /// Однократно сообщает об ошибке сохранения настроек интерфейса: в журнал приложения,
+    /// а если журнал ещё не настроен — в отладочный вывод (issue #136). Не бросает.
+    /// </summary>
+    private static void LogSettingsSaveFailureOnce(Exception exception)
+    {
+        if (Interlocked.Exchange(ref _settingsSaveFailureLogged, 1) != 0)
+            return;
+
+        try
+        {
+            var logger = AppServices.TryGetService<IAppLogger>();
+            if (logger is not null)
+            {
+                logger.Error(
+                    "Не удалось сохранить настройки интерфейса: запись в каталог данных не выполнена. " +
+                    "Изменения текущего сеанса остаются в памяти, диалог не показывается (issue #136).",
+                    exception);
+                return;
+            }
+        }
+        catch
+        {
+            // Журнал недоступен — ниже используем отладочный вывод.
+        }
+
+        System.Diagnostics.Debug.WriteLine(
+            $"Не удалось сохранить настройки интерфейса (issue #136): {exception}");
+    }
+
+    /// <summary>
+    /// Флаг «о невозможности зашифровать секреты уже сообщили» (issue #163): не засоряем
+    /// журнал одинаковыми записями. Пароли при этом не теряются — файл не перезаписывается.
+    /// </summary>
+    private static int _secretsProtectionFailureLogged;
+
+    /// <summary>
+    /// Однократно сообщает, что сохранение настроек пропущено из-за недоступного ключа
+    /// шифрования (issue #163). Не бросает и не раскрывает значения паролей.
+    /// </summary>
+    private static void LogSecretsProtectionFailureOnce(SecretProtectionException exception)
+    {
+        if (Interlocked.Exchange(ref _secretsProtectionFailureLogged, 1) != 0)
+            return;
+
+        try
+        {
+            var logger = AppServices.TryGetService<IAppLogger>();
+            if (logger is not null)
+            {
+                logger.Warn(
+                    "Сохранение настроек пропущено: шифрование паролей включено, но пароль " +
+                    "учётной записи недоступен в текущем сеансе (issue #163).");
+                return;
+            }
+        }
+        catch
+        {
+            // Журнал недоступен — ниже отладочный вывод.
+        }
+
+        System.Diagnostics.Debug.WriteLine(
+            $"Шифрование паролей: ключ недоступен, настройки не сохранены (issue #163): {exception.Status}");
+    }
+
+    /// <summary>
     /// Атомарная запись: сначала во временный файл, затем замена целевого.
     /// Снижает риск повреждения данных при сбое/отключении питания.
+    /// <para>
+    /// issue #136: если замена невозможна из-за прав доступа (например, каталог
+    /// данных защищён от записи), выполняется резервная запись — копирование
+    /// временного файла поверх целевого, затем прямая запись содержимого.
+    /// Исключение пробрасывается только если не удались все способы.
+    /// </para>
     /// </summary>
     private static void WriteAtomic(string targetPath, string content)
     {
@@ -376,16 +609,40 @@ public class InfobaseRepository : IInfobaseRepository
             Directory.CreateDirectory(directory);
 
         var tempPath = targetPath + ".tmp";
-        File.WriteAllText(tempPath, content);
-        // File.Replace надёжнее на Windows при существующем файле; иначе Move.
-        if (File.Exists(targetPath))
-            File.Replace(tempPath, targetPath, null);
-        else
-            File.Move(tempPath, targetPath);
+        try
+        {
+            File.WriteAllText(tempPath, content);
+
+            if (!ForceFallbackWriteForTests)
+            {
+                try
+                {
+                    // File.Replace надёжнее на Windows при существующем файле; иначе Move.
+                    if (File.Exists(targetPath))
+                        File.Replace(tempPath, targetPath, null);
+                    else
+                        File.Move(tempPath, targetPath);
+                    return;
+                }
+                catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
+                {
+                    // issue #136: переходим к резервной записи ниже.
+                    System.Diagnostics.Debug.WriteLine(
+                        $"Атомарная запись «{targetPath}» не удалась ({ex.GetType().Name}): {ex.Message}. " +
+                        "Используется резервная запись.");
+                }
+            }
+
+            WriteFallback(tempPath, targetPath, content);
+        }
+        finally
+        {
+            TryDeleteTempFile(tempPath);
+        }
     }
 
     /// <summary>
-    /// Асинхронная атомарная запись через временный файл.
+    /// Асинхронная атомарная запись через временный файл (issue #136 — с резервной записью).
     /// </summary>
     private static async Task WriteAtomicAsync(string targetPath, string content, CancellationToken cancellationToken)
     {
@@ -394,10 +651,112 @@ public class InfobaseRepository : IInfobaseRepository
             Directory.CreateDirectory(directory);
 
         var tempPath = targetPath + ".tmp";
-        await File.WriteAllTextAsync(tempPath, content, cancellationToken).ConfigureAwait(false);
-        if (File.Exists(targetPath))
-            File.Replace(tempPath, targetPath, null);
-        else
-            File.Move(tempPath, targetPath);
+        try
+        {
+            await File.WriteAllTextAsync(tempPath, content, cancellationToken).ConfigureAwait(false);
+
+            if (!ForceFallbackWriteForTests)
+            {
+                try
+                {
+                    if (File.Exists(targetPath))
+                        File.Replace(tempPath, targetPath, null);
+                    else
+                        File.Move(tempPath, targetPath);
+                    return;
+                }
+                catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
+                {
+                    System.Diagnostics.Debug.WriteLine(
+                        $"Атомарная запись «{targetPath}» не удалась ({ex.GetType().Name}): {ex.Message}. " +
+                        "Используется резервная запись.");
+                }
+            }
+
+            await WriteFallbackAsync(tempPath, targetPath, content, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            TryDeleteTempFile(tempPath);
+        }
+    }
+
+    /// <summary>
+    /// Резервная запись при недоступности <see cref="File.Replace"/>/<see cref="File.Move"/>
+    /// (issue #136): копирование временного файла поверх целевого, затем прямая запись
+    /// содержимого. Исключение — только если не удались оба способа.
+    /// </summary>
+    private static void WriteFallback(string tempPath, string targetPath, string content)
+    {
+        try
+        {
+            File.Copy(tempPath, targetPath, overwrite: true);
+            return;
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
+        {
+            System.Diagnostics.Debug.WriteLine(
+                $"Копирование «{tempPath}» → «{targetPath}» не удалось ({ex.GetType().Name}): {ex.Message}. " +
+                "Используется прямая запись.");
+        }
+
+        try
+        {
+            File.WriteAllText(targetPath, content);
+        }
+        catch (Exception ex)
+        {
+            throw new IOException(
+                $"Не удалось сохранить файл «{targetPath}»: {ex.Message}", ex);
+        }
+    }
+
+    /// <summary>
+    /// Асинхронный вариант резервной записи (issue #136).
+    /// </summary>
+    private static async Task WriteFallbackAsync(
+        string tempPath, string targetPath, string content, CancellationToken cancellationToken)
+    {
+        try
+        {
+            File.Copy(tempPath, targetPath, overwrite: true);
+            return;
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
+        {
+            System.Diagnostics.Debug.WriteLine(
+                $"Копирование «{tempPath}» → «{targetPath}» не удалось ({ex.GetType().Name}): {ex.Message}. " +
+                "Используется прямая запись.");
+        }
+
+        try
+        {
+            await File.WriteAllTextAsync(targetPath, content, cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            throw new IOException(
+                $"Не удалось сохранить файл «{targetPath}»: {ex.Message}", ex);
+        }
+    }
+
+    /// <summary>
+    /// Удаляет временный файл после записи; ошибки игнорируются (issue #136).
+    /// </summary>
+    private static void TryDeleteTempFile(string tempPath)
+    {
+        try
+        {
+            if (File.Exists(tempPath))
+                File.Delete(tempPath);
+        }
+        catch
+        {
+            // Временный файл не должен мешать сохранению данных.
+        }
     }
 }

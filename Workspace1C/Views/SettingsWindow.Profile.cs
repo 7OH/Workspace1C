@@ -51,11 +51,24 @@ namespace Workspace1C
                 });
             var tabHeader = new StackPanel { Orientation = Orientation.Horizontal };
             tabHeader.Children.Add(tabIcon);
-            tabHeader.Children.Add(new TextBlock
+            var title = new TextBlock
             {
                 Text = LocalizationManager.T("Settings.TabProfile"),
                 VerticalAlignment = VerticalAlignment.Center
-            });
+            };
+            // Цвет текста заголовка привязан к Foreground вкладки так же, как в
+            // статичной разметке вкладок (SettingsWindow.xaml:296): при выборе
+            // пункта тема красит подпись контрастной кистью TreeSelectedTextBrush
+            // (issue #26), а не наследуемым значением — WPF не передаёт его от
+            // шаблона в TextBlock через attached TextElement.Foreground.
+            title.SetBinding(TextBlock.ForegroundProperty,
+                new System.Windows.Data.Binding("Foreground")
+                {
+                    RelativeSource = new System.Windows.Data.RelativeSource(
+                        System.Windows.Data.RelativeSourceMode.FindAncestor,
+                        typeof(System.Windows.Controls.TabItem), 1)
+                });
+            tabHeader.Children.Add(title);
             tab.Header = tabHeader;
 
             var panel = new StackPanel { Margin = new Thickness(4, 12, 4, 0) };
@@ -88,6 +101,7 @@ namespace Workspace1C
             var browse = new Button
             {
                 Content = LocalizationManager.T("Settings.Profile.Browse"),
+                Style = TryFindResource("SecondaryButton") as Style,
                 Padding = new Thickness(10, 4, 10, 4),
                 Margin = new Thickness(8, 0, 0, 0)
             };
@@ -121,9 +135,22 @@ namespace Workspace1C
             });
 
             var buttons = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 4, 0, 0) };
-            var backup = new Button { Content = LocalizationManager.T("Settings.Profile.BackupNow"), Padding = new Thickness(12, 6, 12, 6), Margin = new Thickness(0, 0, 8, 0) };
+            // Кнопки резервного копирования профиля используют вторичный стиль темы
+            // (issue #46): раньше рисовались дефолтным стилем и не переключались с темой.
+            var backup = new Button
+            {
+                Content = LocalizationManager.T("Settings.Profile.BackupNow"),
+                Style = TryFindResource("SecondaryButton") as Style,
+                Padding = new Thickness(12, 6, 12, 6),
+                Margin = new Thickness(0, 0, 8, 0)
+            };
             backup.Click += (_, _) => OnProfileBackup_Click();
-            var restore = new Button { Content = LocalizationManager.T("Settings.Profile.RestoreNow"), Padding = new Thickness(12, 6, 12, 6) };
+            var restore = new Button
+            {
+                Content = LocalizationManager.T("Settings.Profile.RestoreNow"),
+                Style = TryFindResource("SecondaryButton") as Style,
+                Padding = new Thickness(12, 6, 12, 6)
+            };
             restore.Click += (_, _) => OnProfileRestore_Click();
             buttons.Children.Add(backup);
             buttons.Children.Add(restore);
@@ -134,12 +161,12 @@ namespace Workspace1C
             SettingsTabs.Items.Insert(Math.Max(0, SettingsTabs.Items.Count - 1), tab);
         }
 
-        /// <summary>Кисть вторичного текста темы (с запасным серым цветом).</summary>
-        private Brush SecondaryBrush()
-        {
-            try { return (Brush)FindResource("TextSecondaryBrush"); }
-            catch { return Brushes.Gray; }
-        }
+        /// <summary>
+        /// Кисть вторичного текста темы (v100114: запасной цвет — тематизированный
+        /// нейтральный #64748B, а не фиксированный серый — текст читается в обеих темах).
+        /// </summary>
+        private Brush SecondaryBrush() =>
+            Themes.WpfBrushes.Get("TextSecondaryBrush") ?? Themes.WpfBrushes.FromSpec("#64748B");
 
         /// <summary>Выбор каталога резервной копии профиля.</summary>
         private void OnBrowseProfileDir_Click()

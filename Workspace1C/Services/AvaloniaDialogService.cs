@@ -34,7 +34,63 @@ namespace Workspace1C.Services
 
         public bool Confirm(string message, string title = "")
         {
-            var win = new MaterialMessageWindowAvalonia(message, DefaultTitle(title, "Common.Confirm"), MaterialMessageKind.Question);
+            var resolvedTitle = DefaultTitle(title, "Common.Confirm");
+            // Тестовый прогон (UiDialogs.SuppressModalDialogs): окно не показываем,
+            // отвечаем отказом — «пользователь не подтвердил».
+            if (UiDialogs.SuppressModalDialogs)
+            {
+                UiDialogs.TraceSuppressed(nameof(Confirm), resolvedTitle);
+                return false;
+            }
+            var win = new MaterialMessageWindowAvalonia(message, resolvedTitle, MaterialMessageKind.Question);
+            return ShowModalSync(win);
+        }
+
+        /// <summary>
+        /// Issue #197: подтверждение с пользовательскими подписями кнопок (например
+        /// «Продолжить»/«Отмена») для диалога «Хотите продолжить создание базы?».
+        /// </summary>
+        /// <param name="message">Текст вопроса.</param>
+        /// <param name="title">Заголовок окна.</param>
+        /// <param name="okButtonText">Подпись кнопки подтверждения (например «Продолжить»).</param>
+        /// <param name="cancelButtonText">Подпись кнопки отмены (например «Отмена»).</param>
+        /// <returns>True, если пользователь подтвердил действие.</returns>
+        public bool ConfirmWithButtons(string message, string title, string okButtonText, string cancelButtonText)
+        {
+            var resolvedTitle = DefaultTitle(title, "Common.Confirm");
+            // Тестовый прогон (UiDialogs.SuppressModalDialogs): окно не показываем,
+            // отвечаем отказом — «пользователь не подтвердил».
+            if (UiDialogs.SuppressModalDialogs)
+            {
+                UiDialogs.TraceSuppressed(nameof(ConfirmWithButtons), resolvedTitle);
+                return false;
+            }
+            var win = new MaterialMessageWindowAvalonia(
+                message, resolvedTitle, MaterialMessageKind.Question,
+                okButtonText: okButtonText, cancelButtonText: cancelButtonText);
+            return ShowModalSync(win);
+        }
+
+        /// <summary>
+        /// Issue #139 (1.0.1.84): подтверждение с окном по содержимому
+        /// (<c>fitContent</c>). Используется диалогом перезапуска после скачивания
+        /// обновления, чтобы он подчинялся той же политике размеров, что и окно
+        /// «Доступна новая версия…»: ширина/высота по содержимому, ограничение
+        /// рабочей областью, перенос кнопок, без ручного ресайза.
+        /// </summary>
+        /// <param name="message">Текст вопроса.</param>
+        /// <param name="title">Заголовок окна.</param>
+        /// <returns>True, если пользователь подтвердил действие.</returns>
+        public bool ConfirmFitContent(string message, string title = "")
+        {
+            var resolvedTitle = DefaultTitle(title, "Common.Confirm");
+            if (UiDialogs.SuppressModalDialogs)
+            {
+                UiDialogs.TraceSuppressed(nameof(ConfirmFitContent), resolvedTitle);
+                return false;
+            }
+            var win = new MaterialMessageWindowAvalonia(
+                message, resolvedTitle, MaterialMessageKind.Question, fitContent: true);
             return ShowModalSync(win);
         }
 
@@ -48,9 +104,54 @@ namespace Workspace1C.Services
         /// <returns>True, если пользователь подтвердил действие.</returns>
         public bool ConfirmUpdate(string summary, string? markdownBody, string title = "")
         {
+            var resolvedTitle = DefaultTitle(title, "Common.Confirm");
+            if (UiDialogs.SuppressModalDialogs)
+            {
+                UiDialogs.TraceSuppressed(nameof(ConfirmUpdate), resolvedTitle);
+                return false;
+            }
             var win = new MaterialMessageWindowAvalonia(
-                summary, DefaultTitle(title, "Common.Confirm"), MaterialMessageKind.Question, markdownBody);
+                summary, resolvedTitle, MaterialMessageKind.Question, markdownBody,
+                fitContent: true);
             return ShowModalSync(win);
+        }
+
+        /// <summary>
+        /// Как <see cref="ConfirmUpdate"/>, но с третьей кнопкой «Пропустить эту версию»
+        /// (issue #116): пользователь может отказаться от этой версии — она больше не
+        /// будет предлагаться, пока не выйдет более новая.
+        /// </summary>
+        /// <param name="summary">Краткий текст вопроса (версии и приглашение скачать).</param>
+        /// <param name="markdownBody">Описание релиза в markdown; <c>null</c> скрывает секцию.</param>
+        /// <param name="skipButtonText">Локализованный текст кнопки пропуска.</param>
+        /// <param name="title">Заголовок окна.</param>
+        /// <returns>Кнопка, которой пользователь ответил (Esc/крестик — Cancelled).</returns>
+        /// <param name="okButtonText">
+        /// Текст основной кнопки (issue #116, 1.0.1.82): в диалоге обновления — «Обновить».
+        /// </param>
+        /// <param name="notesLinkText">
+        /// Текст ссылки «Что нового»; <c>null</c> — ссылка не показывается
+        /// (issue #116, 1.0.1.82).
+        /// </param>
+        /// <param name="showNotes">Действие по клику на ссылку «Что нового».</param>
+        public UpdateDialogResult ConfirmUpdateWithSkip(
+            string summary, string? markdownBody, string skipButtonText, string title = "",
+            string? okButtonText = null, string? notesLinkText = null, Action? showNotes = null)
+        {
+            var resolvedTitle = DefaultTitle(title, "Common.Confirm");
+            if (UiDialogs.SuppressModalDialogs)
+            {
+                UiDialogs.TraceSuppressed(nameof(ConfirmUpdateWithSkip), resolvedTitle);
+                return UpdateDialogResult.Cancelled;
+            }
+            var win = new MaterialMessageWindowAvalonia(
+                summary, resolvedTitle, MaterialMessageKind.Question,
+                markdownBody, skipButtonText, okButtonText, notesLinkText, showNotes,
+                fitContent: true);
+            ShowModalSync(win);
+            return win.SkipClicked
+                ? UpdateDialogResult.Skipped
+                : win.Confirmed ? UpdateDialogResult.Confirmed : UpdateDialogResult.Cancelled;
         }
 
         /// <summary>
@@ -65,19 +166,48 @@ namespace Workspace1C.Services
         /// <param name="title">Заголовок окна.</param>
         public void ShowManualUpdate(string message, string linkUrl, string title = "")
         {
-            var win = new ManualUpdateWindowAvalonia(
-                message, linkUrl, DefaultTitle(title, "Update.NewVersionAvailable"));
+            var resolvedTitle = DefaultTitle(title, "Update.NewVersionAvailable");
+            if (UiDialogs.SuppressModalDialogs)
+            {
+                UiDialogs.TraceSuppressed(nameof(ShowManualUpdate), resolvedTitle);
+                return;
+            }
+            var win = new ManualUpdateWindowAvalonia(message, linkUrl, resolvedTitle);
             ShowModalSync(win);
         }
 
         public string? OpenFileDialog(string title = "", string filter = "", string? initialDirectory = null)
-            => RunSync(() => PickFileAsync(DefaultTitle(title, "Dialog.OpenFile"), filter, initialDirectory));
+        {
+            var resolvedTitle = DefaultTitle(title, "Dialog.OpenFile");
+            if (UiDialogs.SuppressModalDialogs)
+            {
+                UiDialogs.TraceSuppressed(nameof(OpenFileDialog), resolvedTitle);
+                return null;
+            }
+            return RunSync(() => PickFileAsync(resolvedTitle, filter, initialDirectory));
+        }
 
         public string? SaveFileDialog(string title = "", string defaultFileName = "", string filter = "", string? initialDirectory = null)
-            => RunSync(() => PickSaveFileAsync(DefaultTitle(title, "Dialog.SaveFile"), defaultFileName, filter, initialDirectory));
+        {
+            var resolvedTitle = DefaultTitle(title, "Dialog.SaveFile");
+            if (UiDialogs.SuppressModalDialogs)
+            {
+                UiDialogs.TraceSuppressed(nameof(SaveFileDialog), resolvedTitle);
+                return null;
+            }
+            return RunSync(() => PickSaveFileAsync(resolvedTitle, defaultFileName, filter, initialDirectory));
+        }
 
         public string? OpenFolderDialog(string title = "", string? initialDirectory = null)
-            => RunSync(() => PickFolderAsync(DefaultTitle(title, "Dialog.SelectFolder"), initialDirectory));
+        {
+            var resolvedTitle = DefaultTitle(title, "Dialog.SelectFolder");
+            if (UiDialogs.SuppressModalDialogs)
+            {
+                UiDialogs.TraceSuppressed(nameof(OpenFolderDialog), resolvedTitle);
+                return null;
+            }
+            return RunSync(() => PickFolderAsync(resolvedTitle, initialDirectory));
+        }
 
         /// <summary>Подставляет локализованный заголовок по умолчанию, если переданный пуст.</summary>
         private static string DefaultTitle(string title, string fallbackKey) =>
@@ -223,7 +353,15 @@ namespace Workspace1C.Services
         }
 
         private static void ShowMessage(string message, string title, MessageWindowKind kind)
-            => ShowModalSync(new MaterialMessageWindowAvalonia(message, title, (MaterialMessageKind)kind));
+        {
+            // Тестовый прогон (UiDialogs.SuppressModalDialogs): окно не показываем.
+            if (UiDialogs.SuppressModalDialogs)
+            {
+                UiDialogs.TraceSuppressed(kind.ToString(), title);
+                return;
+            }
+            ShowModalSync(new MaterialMessageWindowAvalonia(message, title, (MaterialMessageKind)kind));
+        }
 
         /// <summary>
         /// Показывает окно модально и блокирует вызывающий поток до его закрытия,
@@ -231,6 +369,13 @@ namespace Workspace1C.Services
         /// </summary>
         private static bool ShowModalSync(Window window)
         {
+            // Issue #179 (1.0.1.141): окна, собранные кодом напрямую (сообщения,
+            // прогресс обновления, ручное обновление), не наследуют ModalWindowBase.
+            // Подключаем фон/заголовок из темы до показа — общий путь для всех таких
+            // диалогов, а не правка каждого окна.
+            AvaloniaWindowCaptionTheme.Attach(
+                window, window.SystemDecorations == Avalonia.Controls.SystemDecorations.Full);
+
             var owner = CurrentOwner();
             bool result = true;
             // Кадр снимается и по скрытию окна, а не только по закрытию: Window.Hide()
@@ -387,5 +532,18 @@ namespace Workspace1C.Services
     }
 
     internal enum MessageWindowKind { Info, Warning, Error, Question }
+
+    /// <summary>Ответ в диалоге обновления с кнопкой пропуска (issue #116).</summary>
+    // public, а не internal: используется как возвращаемый тип public-метода
+    // AvaloniaDialogService.ConfirmUpdateWithSkip (CS0050 в Linux/Avalonia-сборке).
+    public enum UpdateDialogResult
+    {
+        /// <summary>Пользователь согласился (кнопка «Да»).</summary>
+        Confirmed,
+        /// <summary>Пользователь пропустил версию (кнопка «Пропустить эту версию»).</summary>
+        Skipped,
+        /// <summary>Пользователь отказался (кнопка «Нет», Esc или крестик окна).</summary>
+        Cancelled
+    }
 }
 #endif

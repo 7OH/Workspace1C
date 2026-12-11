@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using Avalonia.Controls.ApplicationLifetimes;
 using Workspace1C.Localization;
 using Workspace1C.Models;
+using Workspace1C.Services;
 using Workspace1C.Themes;
 
 namespace Workspace1C.ViewModels;
@@ -61,7 +62,10 @@ public partial class MainViewModel : ViewModelBase
         bool showRightPanelDetails, bool showSessionLaunchPanel,
         bool groupByGroup, bool showEmptyGroups,
         List<string>? columnOrder,
-        bool showLastBackupColumn = true)
+        bool showLastBackupColumn = true,
+        bool actionsHoverOnly = false,
+        bool showHorizontalGridLines = false,
+        bool showVerticalGridLines = false)
     {
         var previousShowFavoritesButton = _settings.ShowFavoritesButton;
         var previousShowPinnedButton = _settings.ShowPinnedButton;
@@ -76,6 +80,9 @@ public partial class MainViewModel : ViewModelBase
         var previousShowModifiedColumn = _settings.ShowModifiedColumn;
         var previousShowLastBackupColumn = _settings.ShowLastBackupColumn;
         var previousShowActionsColumn = _settings.ShowActionsColumn;
+        // Issue #130: линии сетки.
+        var previousShowHorizontalGridLines = _settings.ShowHorizontalGridLines;
+        var previousShowVerticalGridLines = _settings.ShowVerticalGridLines;
         var previousColumnOrder = _settings.ColumnOrder ?? new List<string>();
         var previousGroupByGroup = _groupByGroup;
         var previousShowEmptyGroups = _showEmptyGroups;
@@ -94,6 +101,10 @@ public partial class MainViewModel : ViewModelBase
         _settings.ShowModifiedColumn = showModifiedColumn;
         _settings.ShowLastBackupColumn = showLastBackupColumn;
         _settings.ShowActionsColumn = showActionsColumn;
+        _settings.ActionsHoverOnly = actionsHoverOnly;
+        // Issue #130: линии сетки списка баз.
+        _settings.ShowHorizontalGridLines = showHorizontalGridLines;
+        _settings.ShowVerticalGridLines = showVerticalGridLines;
         _settings.ColumnOrder = columnOrder ?? new List<string>();
         _settings.ShowRightPanelDetails = showRightPanelDetails;
         _settings.ShowSessionLaunchPanel = showSessionLaunchPanel;
@@ -122,6 +133,9 @@ public partial class MainViewModel : ViewModelBase
             || showModifiedColumn != previousShowModifiedColumn
             || showLastBackupColumn != previousShowLastBackupColumn
             || showActionsColumn != previousShowActionsColumn
+            // Issue #130: включение/выключение линий пересобирает строки.
+            || showHorizontalGridLines != previousShowHorizontalGridLines
+            || showVerticalGridLines != previousShowVerticalGridLines
             || !previousColumnOrder.SequenceEqual(_settings.ColumnOrder);
 
         SaveSettingsSilently();
@@ -130,6 +144,12 @@ public partial class MainViewModel : ViewModelBase
         NotifySessionSettings();
         OnPropertyChanged(nameof(ShowTagFilterPanel));
         OnPropertyChanged(nameof(ShowActionsColumn));
+        // Issue #128: «Действия только при наведении» не влияет на состав дерева —
+        // видимость кнопок обновится через PropertyChanged без пересборки строк.
+        OnPropertyChanged(nameof(ActionsHoverOnly));
+        // Issue #130: линии сетки списка баз.
+        OnPropertyChanged(nameof(ShowHorizontalGridLines));
+        OnPropertyChanged(nameof(ShowVerticalGridLines));
         OnPropertyChanged(nameof(ShowRightPanelDetails));
         OnPropertyChanged(nameof(ShowConnectionInfo));
         OnPropertyChanged(nameof(ShowRightPanelHint));
@@ -169,7 +189,10 @@ public partial class MainViewModel : ViewModelBase
             _groupByGroup,
             _showEmptyGroups,
             _settings.ColumnOrder,
-            showLastBackupColumn: key == "LastBackup" ? visible : _settings.ShowLastBackupColumn);
+            showLastBackupColumn: key == "LastBackup" ? visible : _settings.ShowLastBackupColumn,
+            actionsHoverOnly: _settings.ActionsHoverOnly,
+            showHorizontalGridLines: _settings.ShowHorizontalGridLines,
+            showVerticalGridLines: _settings.ShowVerticalGridLines);
     }
 
     /// <summary>
@@ -292,6 +315,9 @@ public partial class MainViewModel : ViewModelBase
         if (_listMode == mode)
             return;
         _listMode = mode;
+        // Единый режим списка (issue #52): выбранная вкладка сохраняется автоматически.
+        // Старые флаги ниже продолжают писаться для обратной совместимости.
+        _settings.ListMode = mode;
         _settings.ShowFavoritesOnly = mode == "Favorites";
         _settings.ShowRunningOnly = mode == "Running";
         // При включении отбора сразу актуализируем флаги запуска — не дожидаясь таймера.
@@ -324,8 +350,13 @@ public partial class MainViewModel : ViewModelBase
     /// <summary>Переприменяет фильтр при изменении состава запущенных баз (issue #339).</summary>
     partial void RefreshListAfterRunningFlagsChanged() => ApplyFilter();
 
-    /// <summary>Активен ли отбор «Только запущенные» (issue #339).</summary>
-    private partial bool IsRunningOnlyModeActive() => _listMode == "Running";
+    /// <summary>
+    /// Активен ли отбор «Только запущенные» (issue #339, #190). Паритет с WPF:
+    /// решение принимается по фактическому режиму списка (issue #190), а не по
+    /// отдельному флагу — после старта вкладка заполняется первым же опросом.
+    /// </summary>
+    private partial bool IsRunningOnlyModeActive()
+        => RunningTabStartupPolicy.IsRunningModeActive(ListViewModes.Parse(_listMode));
 
     public bool ShowRightPanelDetails
     {
@@ -403,8 +434,24 @@ public partial class MainViewModel : ViewModelBase
     public string StatusBarInfo
     {
         get => _statusBarInfo;
-        set => SetProperty(ref _statusBarInfo, value);
+        set
+        {
+            if (SetProperty(ref _statusBarInfo, value))
+                OnPropertyChanged(nameof(StatusBarInfoTip));
+        }
     }
+
+    /// <summary>
+    /// Текст подсказки статус-панели (issue #114): та же строка, что и <see cref="StatusBarInfo"/>,
+    /// но перед частью «ID …» вставлен перенос строки — в tooltip длинный путь и ИД читаются
+    /// построчно и не усекаются экраном. Сама панель остаётся однострочной: перенос в
+    /// StatusBarInfo сломал бы нижнюю строку. Разделитель и порядок частей — источник
+    /// единый (<see cref="ComposeStatusInfo"/>), поэтому пост-обработка без дублирования состава.
+    /// </summary>
+    public string StatusBarInfoTip
+        => string.IsNullOrEmpty(_statusBarInfo)
+            ? _statusBarInfo
+            : _statusBarInfo.Replace("  ·  ID ", "\nID ");
 
     /// <summary>
     /// Идёт длительная фоновая работа: окно закрывается затемняющим индикатором,
@@ -441,6 +488,53 @@ public partial class MainViewModel : ViewModelBase
     // в нём другие. Теперь читаются оттуда.
     public string HotkeyEnterprise => _settings.HotkeyEnterprise;
     public string HotkeyConfigurator => _settings.HotkeyConfigurator;
+
+    // ---- Производные хоткеи запуска (issue #48) ----
+    // «Запуск с выбором параметров» = Ctrl + хоткей режима, «Запуск с аутентификацией» =
+    // Shift + хоткей режима. Если основной хоткей назначен с Shift/Ctrl или не задан —
+    // производные пусты, и их не регистрируют и не показывают в меню.
+    /// <summary>«Запуск с выбором параметров» Предприятия (Ctrl + хоткей запуска). Пусто — не добавлять.</summary>
+    public string HotkeyEnterpriseWithParams =>
+        Services.LaunchHotkeyDerivatives.TryDerive(HotkeyEnterprise, out _, out var withParams)
+            ? withParams ?? string.Empty
+            : string.Empty;
+
+    /// <summary>«Запуск с аутентификацией» Предприятия (Shift + хоткей запуска). Пусто — не добавлять.</summary>
+    public string HotkeyEnterpriseWithAuth =>
+        Services.LaunchHotkeyDerivatives.TryDerive(HotkeyEnterprise, out var withAuth, out _)
+            ? withAuth ?? string.Empty
+            : string.Empty;
+
+    /// <summary>«Запуск с выбором параметров» Конфигуратора (Ctrl + хоткей запуска). Пусто — не добавлять.</summary>
+    public string HotkeyConfiguratorWithParams =>
+        Services.LaunchHotkeyDerivatives.TryDerive(HotkeyConfigurator, out _, out var withParams)
+            ? withParams ?? string.Empty
+            : string.Empty;
+
+    /// <summary>«Запуск с аутентификацией» Конфигуратора (Shift + хоткей запуска). Пусто — не добавлять.</summary>
+    public string HotkeyConfiguratorWithAuth =>
+        Services.LaunchHotkeyDerivatives.TryDerive(HotkeyConfigurator, out var withAuth, out _)
+            ? withAuth ?? string.Empty
+            : string.Empty;
+
+    /// <summary>
+    /// Подсказка кнопки «Конфигуратор» (issue #180): для базы на веб-сервере
+    /// сообщает, что Конфигуратор недоступен; иначе — название запуска и хоткей.
+    /// </summary>
+    public string ConfiguratorLaunchToolTip
+    {
+        get
+        {
+            if (SelectedInfobase is not { } infobase)
+                return LocalizationManager.T("Main.SelectInfobaseHint");
+            if (!ConfiguratorAvailability.IsConfiguratorAvailable(infobase))
+                return LocalizationManager.T("Main.ConfiguratorUnavailableWeb");
+
+            var launch = LocalizationManager.T("Main.LaunchConfiguratorShort");
+            return string.IsNullOrWhiteSpace(HotkeyConfigurator) ? launch : $"{launch} ({HotkeyConfigurator})";
+        }
+    }
+
     public string HotkeyEdit => _settings.HotkeyEdit;
     public string HotkeyAdd => _settings.HotkeyAdd;
     public string HotkeyFavorite => _settings.HotkeyFavorite;
@@ -462,6 +556,8 @@ public partial class MainViewModel : ViewModelBase
     /// <summary>Горячая клавиша «Меню служб» (issue #11, пункт 6). По умолчанию Ctrl+Shift+Alt+S.</summary>
     public string HotkeyServicesMenu => _settings.HotkeyServicesMenu;
     public string HotkeySwitchUser => _settings.HotkeySwitchUser;
+    /// <summary>Горячая клавиша «Собрать диагностику» (issue #99, v1.0.1.23). По умолчанию пусто.</summary>
+    public string HotkeyCollectDiagnostics => _settings.HotkeyCollectDiagnostics;
     public string HotkeyCheckUpdate => _settings.HotkeyCheckUpdate;
     public string HotkeyActualReleases => _settings.HotkeyActualReleases;
     // Автообновление платформы 1С (функция 9, этап 0.3.9.214).
@@ -480,6 +576,8 @@ public partial class MainViewModel : ViewModelBase
         string clearSearch, string clearTags, string rightPanelDetails, string switchUser,
         string findInList = "", string sessionLock = "", string lockApp = "",
         string checkIntegrity = "", string serverConsole = "",
+        // Инспектор процессов 1С (issue #134, доработка ArtyoZ): Ctrl+Alt+I.
+        string processInspector = "",
         // Управление службами (issue #11): настраиваемый хоткей, по умолчанию Ctrl+Shift+S.
         string hotkeyServices = "",
         // Меню служб (issue #11, пункт 6): настраиваемый хоткей, по умолчанию Ctrl+Shift+Alt+S.
@@ -488,7 +586,9 @@ public partial class MainViewModel : ViewModelBase
         string commandPalette = "", string platformUpdate = "",
         string showRunning = "",
         // Меню закладок (issue #356): настраиваемая горячая клавиша, по умолчанию Ctrl+B.
-        string bookmarksMenu = "")
+        string bookmarksMenu = "",
+        // «Собрать диагностику» (issue #99, v1.0.1.23): настраиваемая горячая клавиша.
+        string collectDiagnostics = "")
     {
         _settings.HotkeyEnterprise = enterprise ?? string.Empty;
         _settings.HotkeyConfigurator = configurator ?? string.Empty;
@@ -512,12 +612,16 @@ public partial class MainViewModel : ViewModelBase
         _settings.HotkeyCommandPalette = commandPalette ?? string.Empty;
         // Меню закладок (issue #356).
         _settings.HotkeyBookmarksMenu = bookmarksMenu ?? string.Empty;
+        // «Собрать диагностику» (issue #99, v1.0.1.23).
+        _settings.HotkeyCollectDiagnostics = collectDiagnostics ?? string.Empty;
         // Блокировка сеансов ИБ (функция №20, Ctrl+Alt+L) и временная блокировка приложения (функция №19).
         _settings.HotkeySessionLock = sessionLock ?? string.Empty;
         _settings.HotkeyLockApp = lockApp ?? string.Empty;
         // Администрирование ИБ (Этап 6, функция №29 + консоль серверов).
         _settings.HotkeyCheckIntegrity = checkIntegrity ?? string.Empty;
         _settings.HotkeyServerConsole = serverConsole ?? string.Empty;
+        // Инспектор процессов 1С (issue #134, доработка ArtyoZ).
+        _settings.HotkeyProcessInspector = processInspector ?? string.Empty;
         // Управление службами (issue #11).
         _settings.HotkeyServices = hotkeyServices ?? string.Empty;
         // Меню служб (issue #11, пункт 6).
@@ -533,6 +637,13 @@ public partial class MainViewModel : ViewModelBase
 
         OnPropertyChanged(nameof(HotkeyEnterprise));
         OnPropertyChanged(nameof(HotkeyConfigurator));
+        // Issue #180: в подсказке кнопки «Конфигуратор» показывается хоткей.
+        OnPropertyChanged(nameof(ConfiguratorLaunchToolTip));
+        // Производные хоткеи запуска (issue #48): Ctrl/Shift + основной хоткей.
+        OnPropertyChanged(nameof(HotkeyEnterpriseWithParams));
+        OnPropertyChanged(nameof(HotkeyEnterpriseWithAuth));
+        OnPropertyChanged(nameof(HotkeyConfiguratorWithParams));
+        OnPropertyChanged(nameof(HotkeyConfiguratorWithAuth));
         OnPropertyChanged(nameof(HotkeyEdit));
         OnPropertyChanged(nameof(HotkeyAdd));
         OnPropertyChanged(nameof(HotkeyFavorite));
@@ -555,8 +666,11 @@ public partial class MainViewModel : ViewModelBase
         OnPropertyChanged(nameof(HotkeyLockApp));
         OnPropertyChanged(nameof(HotkeyCheckIntegrity));
         OnPropertyChanged(nameof(HotkeyServerConsole));
+        OnPropertyChanged(nameof(HotkeyProcessInspector));
         OnPropertyChanged(nameof(HotkeyServices));
         OnPropertyChanged(nameof(HotkeyServicesMenu));
+        // «Собрать диагностику» (issue #99, v1.0.1.23).
+        OnPropertyChanged(nameof(HotkeyCollectDiagnostics));
         // Масштаб строк списка (issue #303).
         OnPropertyChanged(nameof(HotkeyZoomIn));
         OnPropertyChanged(nameof(HotkeyZoomOut));
@@ -633,8 +747,15 @@ public partial class MainViewModel : ViewModelBase
     /// <summary>«Дополнить заголовок программы» (issue #28): добавлять строку из шаблона к заголовку окна.</summary>
     public bool TitleSuffixEnabled => _settings.TitleSuffixEnabled;
 
-    /// <summary>Шаблон дополнения заголовка окна (issue #28): %computer_name%, %user_name%, %user_domain%, %computer_ip%, %display_server%.</summary>
+    /// <summary>Шаблон дополнения заголовка окна (issue #28): %computer_name%, %user_name%, %user_domain%, %app_user%, %computer_ip%, %display_server%.</summary>
     public string TitleSuffixTemplate => _settings.TitleSuffixTemplate;
+
+    /// <summary>
+    /// Имя активной учётной записи для токена %app_user% в дополнении заголовка
+    /// (issue #164). null, если активного профиля нет (повреждённый profiles.json).
+    /// </summary>
+    public string? TitleSuffixAppUser =>
+        AppServices.TryGetService<IProfileService>()?.CurrentProfile?.Name;
 
     /// <summary>
     /// Применяет настройки дополнения заголовка окна (issue #28): «Дополнить заголовок
@@ -659,6 +780,25 @@ public partial class MainViewModel : ViewModelBase
 
     /// <summary>Показывать колонку «Действия» (кнопки запуска/конфигуратора/очистки кеша) в списке баз.</summary>
     public bool ShowActionsColumn => _settings.ShowActionsColumn;
+
+    /// <summary>
+    /// «Действия только при наведении» (issue #128): при включении кнопки колонки
+    /// «Действия» в строке базы видны только под курсором; кнопки запуска остаются
+    /// видимыми, пока база запущена (чипы-индикаторы без наведения).
+    /// </summary>
+    public bool ActionsHoverOnly => _settings.ActionsHoverOnly;
+
+    /// <summary>
+    /// «Выводить линии — по горизонтали» (issue #130): тонкие линии между строками
+    /// списка баз. По умолчанию выключено.
+    /// </summary>
+    public bool ShowHorizontalGridLines => _settings.ShowHorizontalGridLines;
+
+    /// <summary>
+    /// «Выводить линии — по вертикали» (issue #130): тонкие линии между столбцами
+    /// списка баз, включая заголовок. По умолчанию выключено.
+    /// </summary>
+    public bool ShowVerticalGridLines => _settings.ShowVerticalGridLines;
 
     /// <summary>
     /// Состав нижней панели: какие сведения о выбранной базе в неё попадают.
@@ -715,6 +855,10 @@ public partial class MainViewModel : ViewModelBase
         ThemeManager.ApplyFontToAllWindows(_settings.FontFamily, _settings.FontSize,
             _settings.FontWeight, _settings.FontStyle);
         PreviewElementFonts(_settings.ElementFonts);
+        // Issue #132: строки списка строятся кодом с явными размерами из UiMetrics,
+        // поэтому смена области «Список баз» (или «По умолчанию») должна сразу
+        // пересчитать масштаб и пересобрать дерево — так же, как кнопка «Применить».
+        ApplyListZoom();
         SaveSettingsSilently();
 
         OnPropertyChanged(nameof(FontFamily));

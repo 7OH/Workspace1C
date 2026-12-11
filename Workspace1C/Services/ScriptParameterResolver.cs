@@ -76,7 +76,22 @@ public static class ScriptParameterResolver
     /// Публичные свойства <see cref="Infobase"/> и <see cref="ConnectionSettings"/>
     /// попадают в карту динамически (в нижнем регистре), явные ключи — поверх.
     /// </summary>
-    public static Dictionary<string, string> BuildValueMap(Infobase? infobase)
+    /// <param name="infobase">База (может быть null — пустая карта).</param>
+    /// <param name="resolvedCredentials">
+    /// Логин/пароль, решённые для реального запуска (issue #57: общая авторизация базы —
+    /// <c>InfobaseAuthResolver</c>). Подставляются в ключи логина/пароля только когда
+    /// у самой базы собственных учётных данных нет (пусто) — сценарий «понимает все
+    /// свойства базы» в том виде, в котором база реально запускается (issue #67).
+    /// </param>
+    /// <param name="launchContext">
+    /// Контекст запуска платформы (issue #67): <c>%full_launch_enterprise%</c>,
+    /// <c>%full_launch_config%</c>, <c>%full_exe_name%</c>, <c>%platform_version%</c>.
+    /// Собирается <see cref="ScriptLaunchContextResolver"/>; null — ключи остаются пустыми
+    /// (платформа не найдена или контекст не запрошен).
+    /// </param>
+    public static Dictionary<string, string> BuildValueMap(Infobase? infobase,
+        (string? User, string? Password)? resolvedCredentials = null,
+        ScriptLaunchContext? launchContext = null)
     {
         var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         if (infobase is null)
@@ -135,21 +150,92 @@ public static class ScriptParameterResolver
         map["сервер"] = conn.Server ?? "";
         map["имянасервере"] = conn.DatabaseName ?? "";
         map["имягруппы"] = infobase.Group ?? "";
+        // Алиас «группа» — синоним полного пути группы (issue #67, полнота структуры).
+        map["группа"] = infobase.Group ?? "";
         map["пользователь"] = conn.User ?? "";
         map["пароль"] = conn.Password ?? "";
         map["вебurl"] = conn.WebUrl ?? "";
         map["порт"] = conn.Port.ToString();
 
+        // Теги и «Произвольные поля» (issue #6/#67): нескалярные коллекции базы дают
+        // производные плоские ключи «тэги»/«tags» и «дополнительныеполя»/«extrafields»
+        // (поименованные значения через запятую/точку с запятой) — «список доступных
+        // полей = структура базы 1-в-1».
+        if (infobase.Tags is { Count: > 0 })
+        {
+            var tagsText = string.Join(", ", infobase.Tags);
+            map["тэги"] = tagsText;
+            map["tags"] = tagsText;
+        }
+        var additional = infobase.AdditionalFields;
+        if (additional is { Count: > 0 })
+        {
+            var extraText = string.Join("; ", additional);
+            map["дополнительныеполя"] = extraText;
+            map["extrafields"] = extraText;
+        }
+
         // Произвольные поля базы (issue #6): ключи additional_1..N по номеру строки
         // таблицы «Произвольные поля» (вкладка «Идентификатор»). Токен %Additional_N%
         // регистронезависим (словарь OrdinalIgnoreCase); номер за пределами списка
         // остаётся в строке как есть (leaveUnknown) — корректность на откуп пользователя.
-        var additional = infobase.AdditionalFields;
         if (additional is { Count: > 0 })
         {
             for (var i = 0; i < additional.Count; i++)
                 map["additional_" + (i + 1)] = additional[i] ?? "";
         }
+
+        // Логин/пароль при общей авторизации (issue #67, продолжение #57): собственных
+        // учётных данных у базы нет (пусто) — подставляем решённые для реального запуска
+        // («Договаривались на старте, что будет понимать ВСЕ свойства базы… подставить
+        // логин оно пока не может»). Собственные данные не перезаписываются.
+        if (conn is not null && resolvedCredentials is { } creds)
+        {
+            if (string.IsNullOrWhiteSpace(conn.User) && !string.IsNullOrWhiteSpace(creds.User))
+            {
+                map["connection.user"] = creds.User;
+                map["пользователь"] = creds.User;
+            }
+            if (string.IsNullOrWhiteSpace(conn.Password) && !string.IsNullOrWhiteSpace(creds.Password))
+            {
+                map["connection.password"] = creds.Password;
+                map["пароль"] = creds.Password;
+                map["password"] = creds.Password;
+            }
+        }
+
+        // Раздельная авторизация (issue #57/#236, продолжение #67): EnterpriseAuth и
+        // ConfiguratorAuth — объекты InfobaseAuthSettings, рефлексией скалярных свойств
+        // не подхватываются («ConfiguratorAuth напрочь отсутствует» у пользователя).
+        // Даём производные ключи «enterpriseauth.*»/«configuratorauth.*» (+ русские
+        // вложенные «авторизацияпредприятия.»/«авторизацияконфигуратора.» и плоские
+        // enterpriseuser/enterprisepassword/configuratoruser/configuratorpassword).
+        // Ключи присутствуют ВСЕГДА: если авторизация не задана (null) или дефолтная
+        // (IsDefault — «Запрос» с пустыми реквизитами, означает «используется авторизация
+        // базы/общая», см. InfobaseAuthResolver), значения пустые — токен подставляется
+        // пустым, а не остаётся литералом (как для full_launch_*); собственные данные
+        // раздельной авторизации не перезаписываются resolvedCredentials.
+        AddAuthKeys(map, "enterpriseauth", "enterpriseuser", "enterprisepassword",
+            "авторизацияпредприятия", infobase.EnterpriseAuth);
+        AddAuthKeys(map, "configuratorauth", "configuratoruser", "configuratorpassword",
+            "авторизацияконфигуратора", infobase.ConfiguratorAuth);
+
+        // Полные строки запуска и платформа (issue #67): токены из первого сообщения
+        // issue — «полная строка запуска, которую бы стартер подставил для текущей базы»,
+        // «полный путь к используемому файлу платформы» и «полная версия используемой
+        // платформы». Ключи присутствуют ВСЕГДА: при отсутствии контекста (платформа не
+        // найдена/не запрошена) они пусты, и токен %full_launch_enterprise% не остаётся
+        // литералом в команде («Результата нет» у пользователя) — подставляется пусто.
+        map["full_launch_enterprise"] = launchContext?.EnterpriseCommandLine ?? string.Empty;
+        map["full_launch_config"] = launchContext?.ConfiguratorCommandLine ?? string.Empty;
+        map["full_exe_name"] = launchContext?.ExePath ?? string.Empty;
+        map["platform_version"] = launchContext?.PlatformVersion ?? string.Empty;
+
+        // Русские алиасы для удобства набора (регистронезависимо, как остальные ключи).
+        map["полнаястрокапредприятие"] = launchContext?.EnterpriseCommandLine ?? string.Empty;
+        map["полнаястрокаконфигуратор"] = launchContext?.ConfiguratorCommandLine ?? string.Empty;
+        map["путьплатформы"] = launchContext?.ExePath ?? string.Empty;
+        map["версияплатформы"] = launchContext?.PlatformVersion ?? string.Empty;
         return map;
     }
 
@@ -171,6 +257,32 @@ public static class ScriptParameterResolver
             // Значение свойства недоступно — ключ просто не попадёт в карту.
             return null;
         }
+    }
+
+    /// <summary>
+    /// Добавляет производные ключи раздельной авторизации (<see cref="InfobaseAuthSettings"/>)
+    /// в карту подстановок (issue #67): <c>prefix.mode|user|password</c>, русские вложенные
+    /// <c>ruPrefix.режим|логин|пароль</c> и плоские <c>flatUser</c>/<c>flatPassword</c>.
+    /// Авторизация не задана (null) или дефолтная (<see cref="InfobaseAuthSettings.IsDefault"/> —
+    /// «Запрос» с пустыми реквизитами, означает «используется авторизация базы/общая») —
+    /// ключи остаются в карте с пустыми значениями: токен не остаётся литералом в команде.
+    /// </summary>
+    private static void AddAuthKeys(Dictionary<string, string> map, string prefix,
+        string flatUser, string flatPassword, string ruPrefix, InfobaseAuthSettings? auth)
+    {
+        var effective = auth is not null && !auth.IsDefault;
+        var mode = effective ? auth!.AuthenticationMode.ToString() : string.Empty;
+        var user = effective ? auth!.User ?? string.Empty : string.Empty;
+        var password = effective ? auth!.Password ?? string.Empty : string.Empty;
+
+        map[prefix + ".mode"] = mode;
+        map[prefix + ".user"] = user;
+        map[prefix + ".password"] = password;
+        map[ruPrefix + ".режим"] = mode;
+        map[ruPrefix + ".логин"] = user;
+        map[ruPrefix + ".пароль"] = password;
+        map[flatUser] = user;
+        map[flatPassword] = password;
     }
 
     /// <summary>

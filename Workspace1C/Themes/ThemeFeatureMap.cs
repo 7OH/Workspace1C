@@ -36,11 +36,23 @@ public static class ThemeFeatureMap
     /// </summary>
     public const string WindowButtonMaximizeHoverBrushKey = "WindowButtonMaximizeHoverBrush";
 
+    /// <summary>
+    /// Ключ кисти подложки кнопок управления окном при НЕАКТИВНОМ окне (issue #26,
+    /// комментарий 7OH от 2026-10-29 «Подсветка кнопок управления основным окном
+    /// при неактивности - белая подсветка»): шапка неактивного окна залита тёмной
+    /// карточкой, и полупрозрачная белая <see cref="WindowButtonHoverBrushKey"/> на ней
+    /// выглядит «белой подсветкой с белыми элементами». В тёмной теме неактивная
+    /// подложка наведения — приглушённый тёмный slate (#334155), в светлой — прежние
+    /// «дневные» подложки стиля.
+    /// </summary>
+    public const string WindowButtonInactiveHoverBrushKey = "WindowButtonInactiveHoverBrush";
+
     /// <summary>Все ключи ресурсов полноценной темы (в порядке выдачи).</summary>
     public static readonly string[] AllResourceKeys =
     {
         WindowButtonHoverBrushKey, WindowButtonCloseHoverBrushKey,
         WindowButtonMinimizeHoverBrushKey, WindowButtonMaximizeHoverBrushKey,
+        WindowButtonInactiveHoverBrushKey,
         WindowButtonCornerRadiusKey, WindowButtonSizeKey, IconSetNameKey
     };
 
@@ -96,16 +108,58 @@ public static class ThemeFeatureMap
     /// классические квадратные кнопки, <see cref="WindowButtonStyle.Glass"/> — полупрозрачные
     /// кнопки (#AARRGGBB).
     /// </summary>
-    public static WindowButtonMetrics ButtonMetrics(WindowButtonStyle style) => style switch
+    /// <summary>
+    /// Подложка наведения кнопок окна в тёмной теме (issue #26, комментарий 7OH
+    /// 2026-10-28): дневные непрозрачные подложки (#E2E8F0/#FFF3CD/#EDE7F6/#D6E4F0)
+    /// в тёмной теме смотрятся «белой» подсветкой кнопок окна. В тёмной теме кнопки
+    /// «свернуть/развернуть/закрыть» получают полупрозрачную белую подложку, как в
+    /// Windows 11 / VS Code (цветной круг «светофора» macOS и полупрозрачный Glass
+    /// не трогаются).
+    /// </summary>
+    public const string DarkThemeWindowButtonHoverHex = "#33FFFFFF";
+
+    public static WindowButtonMetrics ButtonMetrics(WindowButtonStyle style)
+        => ButtonMetrics(style, dark: false);
+
+    /// <param name="dark">Активна ли тёмная тема (подложка наведения затемняется).</param>
+    public static WindowButtonMetrics ButtonMetrics(WindowButtonStyle style, bool dark)
     {
-        WindowButtonStyle.Minimal => new WindowButtonMetrics("#E2E8F0", "#E81123", 4, 40),
-        WindowButtonStyle.Classic => new WindowButtonMetrics("#E2E8F0", "#E81123", 0, 34),
-        WindowButtonStyle.Material => new WindowButtonMetrics("#EDE7F6", "#E81123", 15, 46),
-        WindowButtonStyle.MacOS => new WindowButtonMetrics("#FF5F57", "#FF5F57", 15, 46, "#F5BF4F", "#59CB59"),
-        WindowButtonStyle.WindowsXp => new WindowButtonMetrics("#D6E4F0", "#E81123", 0, 34),
-        WindowButtonStyle.Glass => new WindowButtonMetrics("#40FFFFFF", "#66E81123", 15, 46),
-        _ => new WindowButtonMetrics("#FFF3CD", "#E81123", 15, 46)
-    };
+        var metrics = style switch
+        {
+            WindowButtonStyle.Minimal => new WindowButtonMetrics("#E2E8F0", "#E81123", 4, 40),
+            WindowButtonStyle.Classic => new WindowButtonMetrics("#E2E8F0", "#E81123", 0, 34),
+            WindowButtonStyle.Material => new WindowButtonMetrics("#EDE7F6", "#E81123", 15, 46),
+            WindowButtonStyle.MacOS => new WindowButtonMetrics("#FF5F57", "#FF5F57", 15, 46, "#F5BF4F", "#59CB59"),
+            WindowButtonStyle.WindowsXp => new WindowButtonMetrics("#D6E4F0", "#E81123", 0, 34),
+            WindowButtonStyle.Glass => new WindowButtonMetrics("#40FFFFFF", "#66E81123", 15, 46),
+            _ => new WindowButtonMetrics("#FFF3CD", "#E81123", 15, 46)
+        };
+        if (dark && style is not WindowButtonStyle.MacOS and not WindowButtonStyle.Glass)
+            metrics = metrics with { HoverHex = DarkThemeWindowButtonHoverHex };
+        return metrics;
+    }
+
+    /// <summary>
+    /// Подложка наведения кнопок управления окном при НЕАКТИВНОМ окне (issue #26,
+    /// комментарий 7OH от 2026-10-29): шапка неактивного окна залита тёмной карточкой,
+    /// и полупрозрачная белая <see cref="DarkThemeWindowButtonHoverHex"/> на ней смотрится
+    /// «белой подсветкой с белыми элементами». В тёмной теме неактивная подложка —
+    /// приглушённый тёмный slate (как «зебра»/ItemHover), в светлой теме — прежние
+    /// «дневные» подложки стиля. <para>
+    /// Исправление issue #26 (1.0.1.6): исключение для Glass убрано — полупрозрачно-белая
+    /// подложка Glass-кнопок на тёмной неактивной шапке выглядела именно той «белой
+    /// подсветкой», на которую жаловался 7OH; тёмный slate применяется и к Glass.
+    /// «Светофор» macOS сохраняет собственные цветные подложки (круги всегда цветные —
+    /// это не «белая подсветка»).</para>
+    /// </summary>
+    public const string DarkThemeInactiveWindowButtonHoverHex = "#334155";
+
+    public static string InactiveHoverHex(WindowButtonStyle style, bool dark)
+    {
+        if (!dark || style is WindowButtonStyle.MacOS)
+            return ButtonMetrics(style, dark: false).HoverHex;
+        return DarkThemeInactiveWindowButtonHoverHex;
+    }
 
     /// <summary>
     /// Имя набора иконок для ресурса <see cref="IconSetNameKey"/>.

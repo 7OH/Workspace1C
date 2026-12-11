@@ -127,8 +127,10 @@ public sealed class ScriptPickWindow : ModalWindowBase
             }
         };
 
+        // Issue #61: подпись поля «Командная строка» — единая кисть подписи формы
+        // (FormLabelBrush), а не вторичная: читаема в обеих темах и схемах.
         var previewLabel = new TextBlock { Text = T("Script.CommandLinePreview"), FontSize = 11 };
-        ThemeBrushes.Bind(previewLabel, TextBlock.ForegroundProperty, "TextSecondaryColorBrush");
+        ThemeBrushes.Bind(previewLabel, TextBlock.ForegroundProperty, "FormLabelBrush");
         _previewBox.TextWrapping = Avalonia.Media.TextWrapping.Wrap;
 
         var preview = new StackPanel { Spacing = 2 };
@@ -173,7 +175,9 @@ public sealed class ScriptPickWindow : ModalWindowBase
     {
         if (Selected is not { } item)
             return;
-        var edit = new ScriptScenarioEditWindow(item.Scenario);
+        // Issue #67 (п.4): «База для примера» в редакторе — база, из которой запущен
+        // сценарий (_infobase), а не всегда первая в списке.
+        var edit = new ScriptScenarioEditWindow(item.Scenario, _infobase);
         if (edit.ShowDialogSync(this) && edit.Result is { } updated)
         {
             _store.Save(updated);

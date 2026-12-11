@@ -51,8 +51,425 @@ public sealed class UpdateService : IAppUpdateService
     /// выключен — показывается единый диалог <see cref="UpdateAvailableWindow"/>
     /// с вопросом «Перезапустить сейчас / Обновить после закрытия». Значение
     /// устанавливается из настроек при старте приложения в <c>App.OnStartup</c>.
+    /// <para>Устаревший способ управления (issue #116): новые точки входа используют
+    /// <see cref="ApplyUpdateMode(AppUpdateMode)"/>; флаг оставлен для совместимости
+    /// (SchedulerService и прежние вызовы), синхронизирован с <see cref="Mode"/>.</para>
     /// </summary>
     public bool AutoUpdateEnabled { get; set; } = true;
+
+    /// <summary>
+    /// Текущий режим обновления приложения (issue #116). Управляет поведением
+    /// фоновой (<see cref="CheckForUpdatesAsync"/>) и ручной
+    /// (<see cref="CheckForUpdatesManualAsync"/>) проверок.
+    /// </summary>
+    public AppUpdateMode Mode { get; private set; } = AppUpdateMode.InstallOnStartup;
+
+    /// <summary>
+    /// Устанавливает режим обновления (issue #116). Для <see cref="AppUpdateMode.InstallOnStartup"/>
+    /// также ставит устаревший флаг <see cref="AutoUpdateEnabled"/> (совместимость со старым кодом).
+    /// </summary>
+    public void ApplyUpdateMode(AppUpdateMode mode)
+    {
+        Mode = mode;
+        AutoUpdateEnabled = mode == AppUpdateMode.InstallOnStartup;
+        // issue #116 п.2 (v1.0.1.49): при смене режима пересоздаём таймер
+        // периодической проверки (Manual — таймер не работает).
+        RestartIntervalTimer();
+    }
+
+    // ---- Периодическая проверка обновлений (issue #116 п.2, v1.0.1.49) ----
+
+    private System.Threading.Timer? _intervalTimer;
+    private int _intervalMinutes;
+    private int _periodicCheckBusy;
+
+    // ---- Issue #116 (17.11.2026): уведомления и перекачивание более новой версии ----
+
+    /// <summary>Счётчик выполняющихся действий пользователя с обновлением (ручная
+    /// проверка, диалог). Пока он больше нуля, фоновые проверки НЕ показывают
+    /// системное уведомление «Доступна новая версия».</summary>
+    private int _userActionDepth;
+
+    /// <summary>Тег релиза, который пользователь уже увидел в ручном действии:
+    /// фоновая проверка не должна «догонять» его тем же уведомлением.</summary>
+    private string? _userActionReleaseTag;
+
+    /// <summary>Тег релиза, о котором уже показано фоновое уведомление (без повторов).</summary>
+    private string? _lastNotifiedReleaseTag;
+
+    /// <summary>1 — фоновая загрузка обновления уже идёт: параллельно вторую не
+    /// запускаем (issue #116, комментарий 7OH от 17.11.2026 14:30).</summary>
+    private int _backgroundDownloadBusy;
+
+    /// <summary>Релиз, который нужно скачать после завершения текущей фоновой
+    /// загрузки (если за время загрузки вышла ещё более новая версия).</summary>
+    private ReleaseInfo? _pendingBackgroundDownload;
+
+    /// <summary>
+    /// Устанавливает периодичность фоновой проверки обновлений (issue #116 п.2):
+    /// 0 — только при запуске и вручную (таймер выключен), положительное значение —
+    /// минуты между проверками. Пересоздаёт таймер.
+    /// </summary>
+    public void ApplyInterval(int minutes)
+    {
+        _intervalMinutes = Math.Max(0, minutes);
+        RestartIntervalTimer();
+    }
+
+    private void RestartIntervalTimer()
+    {
+        _intervalTimer?.Dispose();
+        _intervalTimer = null;
+        if (_intervalMinutes <= 0 || Mode == AppUpdateMode.Manual)
+            return;
+        var period = TimeSpan.FromMinutes(_intervalMinutes);
+        _intervalTimer = new System.Threading.Timer(_ => RunPeriodicCheck(), null, period, period);
+    }
+
+    /// <summary>
+    /// Тик периодической проверки (issue #116 п.2). Guard от спама: режим Manual
+    /// не проверяется; пока найденный релиз не обработан (<see cref="AvailableRelease"/>
+    /// заполнен) — повторно не спамим. Исключение — режим «Загружать с предложением
+    /// установки»: проверка продолжается и после того, как версия найдена/скачана,
+    /// иначе приложение «застревало» на первой скачанной версии и не замечало
+    /// выпущенные позже (issue #116, комментарий 7OH от 17.11.2026 14:30).
+    /// Предыдущая проверка не перекрывается.
+    /// </summary>
+    private async void RunPeriodicCheck()
+    {
+        if (Mode == AppUpdateMode.Manual)
+            return;
+        if (AvailableRelease is not null && Mode != AppUpdateMode.DownloadAskInstall)
+            return;
+        if (System.Threading.Interlocked.CompareExchange(ref _periodicCheckBusy, 1, 0) != 0)
+            return;
+        try
+        {
+            System.Diagnostics.Debug.WriteLine("[updates] Периодическая проверка обновлений запущена");
+            await CheckForUpdatesAsync().ConfigureAwait(false);
+        }
+        catch
+        {
+            // Фоновая проверка не должна ронять таймер.
+        }
+        finally
+        {
+            System.Threading.Interlocked.Exchange(ref _periodicCheckBusy, 0);
+        }
+    }
+
+    /// <summary>
+    /// Релиз, доступный для установки (issue #116): заполняется фоновой и ручной
+    /// проверками при обнаружении новой версии, сбрасывается, когда новой версии нет
+    /// либо обновление успешно применено. Используется подвалом главного окна
+    /// для показа ссылки «Обновить».
+    /// </summary>
+    public ReleaseInfo? AvailableRelease { get; private set; }
+
+    /// <summary>Событие смены <see cref="AvailableRelease"/> (вызывается из фонового потока;
+    /// подписчик обязан сам перейти в UI-поток).</summary>
+    public event Action? AvailableReleaseChanged;
+
+    /// <summary>Обновляет состояние «доступна новая версия» и уведомляет подписчиков.</summary>
+    private void SetAvailableRelease(ReleaseInfo? release)
+    {
+        if (ReferenceEquals(AvailableRelease, release))
+            return;
+        // Та же версия, полученная повторной фоновой проверкой: объект обновляем,
+        // но событие не поднимаем — иначе подвал мигал бы на каждом интервале.
+        if (AvailableRelease is not null && release is not null
+            && string.Equals(AvailableRelease.TagName, release.TagName, StringComparison.Ordinal))
+        {
+            AvailableRelease = release;
+            return;
+        }
+        AvailableRelease = release;
+        try { AvailableReleaseChanged?.Invoke(); }
+        catch { /* подписчик не должен ронять проверку обновлений */ }
+    }
+
+    /// <summary>
+    /// Пересчитывает доступность кэшированного релиза БЕЗ сети (issue #129): после
+    /// переключения галки «Считать версию прошлой» эффективная версия меняется, и
+    /// ранее найденный релиз (равный реальной сборке) должен снова предлагаться,
+    /// а переставший быть новее — сниматься с предложения. Возвращает true, если
+    /// кэша нет и нужна фоновая проверка (её запускает подписчик на
+    /// <see cref="TraceFlags.SettingsSaved"/>).
+    /// </summary>
+    public bool ReevaluateAvailability()
+    {
+        var current = AvailableRelease;
+        var evaluation = UpdateAvailabilityLogic.Reevaluate(
+            current,
+            EffectiveVersionService.CurrentForUpdates,
+            current is not null && IsSkipped(current));
+        SetAvailableRelease(evaluation.Release);
+        return evaluation.NeedsNetworkCheck;
+    }
+
+    /// <summary>
+    /// Реакция на сохранение флагов диагностики (issue #129): при смене
+    /// <see cref="TraceFlags.PrevVersionFlag"/> доступность обновления пересчитывается
+    /// сразу; если кэшированного релиза нет — планируется фоновая проверка.
+    /// </summary>
+    private void OnTraceSettingsSaved(TraceSettingsSavedEventArgs args)
+    {
+        if (args is null || !args.Contains(TraceFlags.PrevVersionFlag))
+            return;
+        try
+        {
+            if (ReevaluateAvailability())
+                _ = Task.Run(() => CheckForUpdatesAsync());
+        }
+        catch
+        {
+            // Пересчёт не должен ронять сохранение настроек.
+        }
+    }
+
+    /// <summary>
+    /// Проверяет, была ли версия релиза пропущена пользователем («Пропустить эту
+    /// версию», issue #116). Пропуск действует, пока релиз не новее пропущенной
+    /// версии (сравнение по компаратору версий <see cref="GitHubReleaseService.IsNewerThan"/>):
+    /// «пропущена 1.0.1.48, вышла 1.0.1.49» — обновление снова предлагается.
+    /// Issue #155: нераспознанная сохранённая версия ничего не блокирует.
+    /// </summary>
+    public bool IsSkipped(ReleaseInfo release)
+        => UpdateManualCheckLogic.IsSkipped(release, LoadSkippedVersion());
+
+    /// <summary>
+    /// Записывает версию релиза как «пропущенную» (issue #116) и сбрасывает состояние
+    /// «доступна новая версия» (ссылка «Обновить» в подвале главного окна скрывается).
+    /// </summary>
+    public void SkipVersion(ReleaseInfo release)
+    {
+        if (release is null)
+            return;
+        try
+        {
+            var repository = AppServices.TryGetService<IInfobaseRepository>();
+            if (repository is not null)
+            {
+                var settings = repository.LoadSettings();
+                settings.SkippedUpdateVersion = release.TagName?.Trim() ?? string.Empty;
+                repository.SaveSettings(settings);
+            }
+        }
+        catch
+        {
+            // Не удалось сохранить пропуск — обновление просто предложится снова.
+        }
+        SetAvailableRelease(null);
+    }
+
+    /// <summary>
+    /// Сбрасывает сохранённый пропуск версии (issue #155): вызывается, когда
+    /// пользователь в диалоге явно выбрал «Обновить» (скачивание/установку).
+    /// Последующие фоновые проверки больше не скрывают эту версию. Ошибки профиля
+    /// не пробрасываются — как и в <see cref="SkipVersion"/>.
+    /// </summary>
+    public void ClearSkippedVersion()
+    {
+        try
+        {
+            var repository = AppServices.TryGetService<IInfobaseRepository>();
+            if (repository is null)
+                return;
+            var settings = repository.LoadSettings();
+            if (string.IsNullOrWhiteSpace(settings.SkippedUpdateVersion))
+                return;
+            settings.SkippedUpdateVersion = string.Empty;
+            repository.SaveSettings(settings);
+        }
+        catch
+        {
+            // Не удалось очистить пропуск — не критично: диалог уже показан.
+        }
+    }
+
+    /// <summary>Читает пропущенную версию из настроек; при ошибке — «ничего не пропущено».</summary>
+    private static string? LoadSkippedVersion()
+    {
+        try
+        {
+            return AppServices.TryGetService<IInfobaseRepository>()?.LoadSettings().SkippedUpdateVersion;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    // ---- Готовый к установке файл обновления (issue #116, v1.0.1.58) ----
+
+    /// <summary>
+    /// Релиз, установочный файл которого уже скачан и готов к установке (issue #116).
+    /// Заполняется фоновой загрузкой режима «Загружать с предложением установки»
+    /// (<see cref="StartBackgroundDownload"/>); сбрасывается при применении обновления.
+    /// </summary>
+    public ReleaseInfo? ReadyRelease { get; private set; }
+
+    /// <summary>Путь к скачанному файлу обновления для <see cref="ReadyRelease"/>;
+    /// null — готового файла нет.</summary>
+    public string? ReadyFilePath { get; private set; }
+
+    /// <summary>Событие смены состояния «файл обновления скачан и готов к установке»
+    /// (вызывается из фонового потока; подписчик обязан сам перейти в UI-поток).</summary>
+    public event Action? ReadyStateChanged;
+
+    /// <summary>
+    /// True — установочный файл этого релиза уже скачан и существует на диске
+    /// (issue #116): состояние «готов к установке» отличается от «доступно
+    /// обновление» (файл ещё не скачан).
+    /// </summary>
+    public bool IsReadyFor(ReleaseInfo? release)
+    {
+        if (release is null || ReadyRelease is null || ReadyFilePath is null)
+            return false;
+        if (!string.Equals(ReadyRelease.TagName, release.TagName, StringComparison.Ordinal))
+            return false;
+        try
+        {
+            return File.Exists(ReadyFilePath);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>Обновляет состояние «файл обновления скачан» и уведомляет подписчиков.</summary>
+    private void SetReadyState(ReleaseInfo? release, string? path)
+    {
+        if (ReferenceEquals(ReadyRelease, release)
+            && string.Equals(ReadyFilePath, path, StringComparison.Ordinal))
+            return;
+        ReadyRelease = release;
+        ReadyFilePath = path;
+        try { ReadyStateChanged?.Invoke(); }
+        catch { /* подписчик не должен ронять фоновую загрузку */ }
+    }
+
+    /// <summary>
+    /// Запускает фоновую загрузку установочного файла релиза без подтверждения
+    /// (issue #116, режим «Загружать с предложением установки»). Загрузка идёт через
+    /// <see cref="DownloadNewExeCoreAsync"/> — тот же путь, что и в режиме «Обновлять
+    /// при запуске»: единый реестр фоновых загрузок, проверка размера/сигнатуры,
+    /// single-writer. Повторные вызовы при уже идущей или завершённой (готовой)
+    /// загрузке того же релиза ничего не делают.
+    /// </summary>
+    public void StartBackgroundDownload(ReleaseInfo release)
+    {
+        if (release is null)
+            return;
+        // Issue #116 (17.11.2026): перекачиваем только версию НОВЕЕ уже скачанной.
+        // Та же или более старая версия (отставание GitHub API) готовый файл не трогает.
+        if (!UpdateRedownloadPolicy.ShouldDownload(release, ReadyRelease, IsReadyFor(ReadyRelease)))
+            return;
+        if (IsReadyFor(release) || IsUpdateDownloadInProgress(release))
+            return;
+        if (string.IsNullOrWhiteSpace(release.DownloadUrl))
+            return;
+
+        // Параллельно две загрузки не запускаем: если одна уже идёт, запоминаем
+        // самый новый релиз и начнём его сразу после завершения текущей.
+        if (System.Threading.Interlocked.CompareExchange(ref _backgroundDownloadBusy, 1, 0) != 0)
+        {
+            System.Threading.Volatile.Write(ref _pendingBackgroundDownload, release);
+            return;
+        }
+
+        _ = DownloadInBackgroundAsync(release);
+    }
+
+    /// <summary>
+    /// Тело фоновой загрузки (issue #116): по успешном завершении предыдущий
+    /// скачанный файл обновления удаляется
+    /// (<see cref="UpdateDownloadCleanup.RemoveStaleDownload"/>) и публикуется
+    /// состояние «готов к установке» через <see cref="ReadyStateChanged"/>.
+    /// </summary>
+    private async Task DownloadInBackgroundAsync(ReleaseInfo release)
+    {
+        try
+        {
+            var previousReadyPath = ReadyFilePath;
+            var (path, _) = await DownloadNewExeCoreAsync(release).ConfigureAwait(false);
+            if (path is null)
+                return;
+
+            // Успешная загрузка: устаревший скачанный файл обновления больше не нужен.
+            // При неудаче (path == null) старый файл остаётся нетронутым.
+            if (UpdateRedownloadPolicy.ShouldCleanup(previousReadyPath, path))
+                UpdateDownloadCleanup.RemoveStaleDownload(previousReadyPath, path);
+            SetReadyState(release, path);
+        }
+        catch
+        {
+            // Фоновая загрузка не должна ронять приложение.
+        }
+        finally
+        {
+            System.Threading.Interlocked.Exchange(ref _backgroundDownloadBusy, 0);
+            // Пока шла загрузка, мог выйти ещё более новый релиз — начинаем его.
+            var pending = System.Threading.Interlocked.Exchange(ref _pendingBackgroundDownload, null);
+            if (pending is not null)
+                StartBackgroundDownload(pending);
+        }
+    }
+
+    /// <summary>
+    /// Применяет уже скачанный файл обновления (issue #116): тот же путь, что и
+    /// автообновление — создаётся помощник замены exe (<see cref="ApplyRestartNow"/>)
+    /// и записывается маркер pending_update.json. Закрытие приложения выполняет
+    /// вызывающий (после показа подтверждения), как и в диалоговом пути
+    /// «Перезапустить сейчас». Возвращает true при успехе.
+    /// </summary>
+    public bool ApplyReadyInstall(ReleaseInfo release)
+    {
+        try
+        {
+            if (!IsReadyFor(release))
+                return false;
+            var newExe = ReadyFilePath!;
+            var targetExe = ResolveTargetExe();
+            if (targetExe is null)
+                return false;
+
+            if (!ApplyRestartNow(targetExe, newExe))
+                return false;
+
+            // Маркер об успешном обновлении (issue #10): уведомление о завершении
+            // отправит новая версия при следующем старте. Issue #116: установку
+            // инициировал пользователь («Установить» в диалоге) — уведомление
+            // «Приложение обновлено» после перезапуска не нужно.
+            try { _pendingUpdate.Write(release.TagName, release.Body, release.HtmlUrl, notifyOnNextStart: false); }
+            catch { /* маркер сервисный — установка не должна срываться */ }
+
+            // Issue #129: флаг «Считать версию прошлой» сбрасывается — новая версия
+            // после перезапуска снова считает себя реальной текущей.
+            EffectiveVersionService.ResetPrevVersionFlag();
+
+            SetReadyState(null, null);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Открывает диалог обновления для уже скачанного релиза (issue #116): без
+    /// сетевой проверки — файл готов, окно <see cref="UpdateAvailableWindow"/>
+    /// само покажет кнопку «Обновить». Клик по значку готовности в статус-баре.
+    /// </summary>
+    public void ShowReadyInstallDialog()
+    {
+        var release = ReadyRelease;
+        if (release is null || !IsReadyFor(release))
+            return;
+        ShowUpdateDialog(release);
+    }
 
     /// <summary>
     /// Событие прогресса скачивания exe. Значение — проценты 0–100. Если длина файла
@@ -80,6 +497,10 @@ public sealed class UpdateService : IAppUpdateService
         // Маркер «запланировано уведомление об успешном обновлении» (issue #10).
         _pendingUpdate = pendingUpdate;
 
+        // Issue #129: переключение галки «Считать версию прошлой» пересчитывает
+        // доступность обновления сразу — без перезапуска приложения.
+        TraceFlags.SettingsSaved += OnTraceSettingsSaved;
+
         _http = new HttpClient();
         // GitHub требует корректный User-Agent.
         _http.DefaultRequestHeaders.UserAgent.ParseAdd("Workspace1C/1.0");
@@ -103,30 +524,81 @@ public sealed class UpdateService : IAppUpdateService
             if (release is null)
                 return;
 
-            // Сравниваем с текущей версией приложения.
-            if (!GitHubReleaseService.IsNewerThan(release, VersionInfo.Display()))
-                return;
-
-            // Системное уведомление (функция №4): при молчаливом автообновлении диалог
-            // не показывается, и если окно свёрнуто в трей — пользователь узнает о новой
-            // версии только из уведомления. Когда диалог будет показан (автообновление
-            // выключено), дублировать уведомлением не нужно.
-            if (AutoUpdateEnabled)
+            // Сравниваем с текущей версией приложения. Issue #129: при включённом
+            // «Считать версию прошлой» сравнение идёт с ЭФФЕКТИВНОЙ (понижённой)
+            // версией — иначе обновление на свою же сборку не предлагалось.
+            if (!GitHubReleaseService.IsNewerThan(release, EffectiveVersionService.CurrentForUpdates))
             {
-                NotifyUpdateAvailable(release);
-                // Автообновление включено — применяем новую версию без вопросов.
-                await DownloadAndInstallAutoAsync(release).ConfigureAwait(false);
+                // Новой версии нет — сбрасываем состояние «доступна версия»
+                // (ссылка «Обновить» в подвале главного окна скрывается).
+                SetAvailableRelease(null);
                 return;
             }
 
-            var app = Application.Current;
-            if (app is null)
+            // Пропущенная версия (issue #116, «Пропустить эту версию») ведёт себя
+            // как «новой версии нет» — во всех режимах, включая автоприменение
+            // InstallOnStartup: пропущенный релиз не ставится молча.
+            if (IsSkipped(release))
+            {
+                SetAvailableRelease(null);
                 return;
+            }
 
-            // Автообновление выключено — показываем единый диалог, который сам
-            // скачивает файл и задаёт пользователю вопрос «Перезапустить сейчас /
-            // Обновить после закрытия».
-            await app.Dispatcher.InvokeAsync(() => ShowUpdateDialog(release));
+            // Ветвление по режиму обновления (issue #116).
+            switch (Mode)
+            {
+                case AppUpdateMode.InstallOnStartup:
+                    // Системное уведомление (функция №4): при молчаливом автообновлении
+                    // диалог не показывается, и если окно свёрнуто в трей — пользователь
+                    // узнает о новой версии только из уведомления.
+                    NotifyUpdateAvailable(release);
+                    // issue #129: при виртуально понижённой версии найденный релиз может
+                    // совпадать с РЕАЛЬНОЙ сборкой — молча его не ставим (установка ничего
+                    // не изменит, кроме сброса флага), а только предлагаем в подвале.
+                    if (EffectiveVersionService.ShouldOfferInsteadOfAutoInstall(release))
+                    {
+                        SetAvailableRelease(release);
+                        return;
+                    }
+                    // Применяем новую версию без вопросов.
+                    if (await DownloadAndInstallAutoAsync(release).ConfigureAwait(false))
+                        SetAvailableRelease(null);
+                    return;
+
+                case AppUpdateMode.DownloadAskInstall:
+                    // Фоновая загрузка без подтверждения (issue #116, v1.0.1.58):
+                    // файл обновления скачивается сразу, как в режиме «Обновлять
+                    // при запуске», но установка молча НЕ применяется. Диалог не
+                    // показывается: когда файл готов, значок в статус-баре отражает
+                    // готовность, клик по нему открывает диалог со списком изменений
+                    // и кнопкой «Обновить» (применение готового файла).
+                    // Issue #116 (17.11.2026): если уже скачан файл не старше
+                    // предложенного (GitHub API отстаёт), готовое состояние не теряем.
+                    if (ReadyRelease is not null && IsReadyFor(ReadyRelease)
+                        && !UpdateRedownloadPolicy.ShouldDownload(release, ReadyRelease, true))
+                    {
+                        SetAvailableRelease(ReadyRelease);
+                        return;
+                    }
+                    SetAvailableRelease(release);
+                    StartBackgroundDownload(release);
+                    return;
+
+                case AppUpdateMode.NotifyOnly:
+                    // Только уведомление (функция №4): файл НЕ скачивается, диалог
+                    // не показывается. Состояние «доступна версия» остаётся для
+                    // ссылки «Обновить» в подвале главного окна.
+                    SetAvailableRelease(release);
+                    NotifyUpdateAvailable(release);
+                    return;
+
+                case AppUpdateMode.Manual:
+                    // Manual: фоновая проверка при старте не запускается (App не вызывает
+                    // этот метод), но на случай внешнего вызова состояние фиксируем без
+                    // скачивания и диалогов.
+                    SetAvailableRelease(release);
+                    return;
+            }
         }
         catch
         {
@@ -141,6 +613,9 @@ public sealed class UpdateService : IAppUpdateService
     /// </summary>
     public async Task CheckForUpdatesManualAsync()
     {
+        // Issue #116 (17.11.2026 14:04): пользователь сам инициировал проверку —
+        // фоновые уведомления о найденной версии показывать нельзя.
+        BeginUserAction();
         try
         {
             var release = await _gitHub.GetLatestReleaseAsync().ConfigureAwait(false);
@@ -152,15 +627,32 @@ public sealed class UpdateService : IAppUpdateService
                 return;
             }
 
-            if (!GitHubReleaseService.IsNewerThan(release, VersionInfo.Display()))
+            // Issue #155: «Пропустить эту версию» влияет только на фоновые проверки.
+            // Ручная проверка обязана показать диалог даже для пропущенного релиза —
+            // пользователь мог передумать. Пропуск учитывается лишь в том, что в
+            // режиме «Обновлять при запуске» такой релиз НЕ ставится молча.
+            var plan = UpdateManualCheckLogic.Plan(
+                release,
+                EffectiveVersionService.CurrentForUpdates,
+                LoadSkippedVersion(),
+                Mode);
+
+            if (!plan.HasNewerRelease)
             {
+                SetAvailableRelease(null);
                 ShowOnUi(() => _dialogs.ShowInfo(
                     LocalizationManager.T("Update.UpToDate"),
                     LocalizationManager.T(CheckResultTitleKey)));
                 return;
             }
 
-            if (AutoUpdateEnabled)
+            // Новая версия найдена — фиксируем состояние для ссылки «Обновить»
+            // в подвале главного окна (issue #116). Тег запоминаем: если фоновая
+            // проверка завершится позже, она не покажет уведомление о том же релизе.
+            SetAvailableRelease(release);
+            RememberUserActionRelease(release);
+
+            if (plan.InstallAutomatically)
             {
                 // issue #22 (1.0.0.28): если тот же файл уже качается (фоновая проверка,
                 // задание UpdateApp) — повторный запуск блокируется предупреждением.
@@ -172,22 +664,33 @@ public sealed class UpdateService : IAppUpdateService
                     return;
                 }
 
-                // Автообновление включено — применяем новую версию без вопросов.
-                await DownloadAndInstallAutoAsync(release).ConfigureAwait(false);
+                // Режим «обновлять при запуске» — применяем новую версию без вопросов.
+                // Issue #116: установка инициирована пользователем — уведомление
+                // «Приложение обновлено» после перезапуска не нужно.
+                if (await DownloadAndInstallAutoAsync(release, notifyOnNextStart: false)
+                        .ConfigureAwait(false))
+                    SetAvailableRelease(null);
                 return;
             }
 
+            // Остальные режимы (issue #116), а также пропущенная версия в любом режиме
+            // (issue #155) — показываем единый диалог, который сам скачивает файл и
+            // задаёт вопрос «Перезапустить сейчас / Обновить после закрытия».
             var app = Application.Current;
             if (app is null)
                 return;
 
-            await app.Dispatcher.InvokeAsync(() => ShowUpdateDialog(release));
+            await app.Dispatcher.InvokeAsync(() => ShowUpdateDialog(release, plan.WasSkipped));
         }
         catch
         {
             ShowOnUi(() => _dialogs.ShowError(
                 LocalizationManager.T("Update.CheckFailed"),
                 LocalizationManager.T(CheckResultTitleKey)));
+        }
+        finally
+        {
+            EndUserAction();
         }
     }
 
@@ -196,40 +699,105 @@ public sealed class UpdateService : IAppUpdateService
     /// отображает прогресс и по завершении спрашивает, как применить обновление
     /// («Перезапустить сейчас» или «Обновить после закрытия») — без системного
     /// MessageBox. Все ошибки обрабатываются внутри окна/метода.
+    /// <para>Issue #116: в ручных режимах (<see cref="AppUpdateMode.Manual"/>,
+    /// <see cref="AppUpdateMode.NotifyOnly"/>) блок «Что нового» в диалоге скрывается —
+    /// пользователь сам запросил обновление и уже знает, что ищет.</para>
     /// </summary>
-    private void ShowUpdateDialog(ReleaseInfo release)
+    private void ShowUpdateDialog(ReleaseInfo release, bool wasSkipped = false)
     {
+        // Issue #116: открытие диалога — тоже действие пользователя; фоновые
+        // уведомления на это время подавлены.
+        BeginUserAction();
         try
         {
-            var window = new UpdateAvailableWindow(release, this);
+            var window = new UpdateAvailableWindow(
+                release, this, AppUpdateModeHelper.ShouldShowReleaseNotes(Mode), wasSkipped);
             window.ShowDialog();
         }
         catch
         {
             // Диалог не должен ронять приложение.
         }
+        finally
+        {
+            EndUserAction();
+        }
     }
 
     /// <summary>
-    /// Системное уведомление «Доступна новая версия X.Y.Z» (функция №4). Вызывается из
-    /// фоновой проверки при молчаливом автообновлении; ошибки уведомления не влияют на
-    /// обновление.
+    /// Системное уведомление «Доступна новая версия X.Y.Z» (функция №4; issue #44).
+    /// Issue #116: описание выпуска в уведомление больше НЕ добавляется — обрезанный
+    /// список изменений не давал полной картины; остаются заголовок и ссылка на
+    /// страницу релиза. Вызывается из фоновой проверки при молчаливом автообновлении;
+    /// ошибки уведомления не влияют на обновление.
     /// </summary>
-    private void NotifyUpdateAvailable(ReleaseInfo release)
+    private void NotifyUpdateAvailable(
+        ReleaseInfo release,
+        UpdateNotificationOrigin origin = UpdateNotificationOrigin.Background)
     {
+        // Issue #116: уведомление допустимо только на фоновом пути. Ручное действие
+        // пользователя и уже увиденный им тег релиза уведомление не показывают.
+        if (!UpdateNotificationPolicy.ShouldNotify(origin, IsUserActionInProgress))
+            return;
+        if (IsUserActionRelease(release))
+            return;
+        if (IsLastNotifiedRelease(release))
+            return;
+
         try
         {
             _notifications.Show(
                 LocalizationManager.T("App.Title"),
-                string.Format(LocalizationManager.T("Notify.UpdateAvailable"), release.TagName),
+                BuildUpdateAvailableMessage(release),
                 NotificationKind.Info,
                 NotificationEvent.Update);
+            System.Threading.Volatile.Write(ref _lastNotifiedReleaseTag, release.TagName);
         }
         catch
         {
             // Уведомление не должно ронять фоновую проверку.
         }
     }
+
+    /// <summary>Начинает действие пользователя с обновлением (ручная проверка/диалог):
+    /// пока счётчик больше нуля, фоновые уведомления подавлены (issue #116).</summary>
+    private void BeginUserAction()
+        => System.Threading.Interlocked.Increment(ref _userActionDepth);
+
+    /// <summary>Завершает действие пользователя с обновлением.</summary>
+    private void EndUserAction()
+        => System.Threading.Interlocked.Decrement(ref _userActionDepth);
+
+    /// <summary>True — сейчас выполняется действие пользователя с обновлением.</summary>
+    private bool IsUserActionInProgress
+        => System.Threading.Volatile.Read(ref _userActionDepth) > 0;
+
+    /// <summary>Запоминает тег релиза, показанного пользователю в ручном действии.</summary>
+    private void RememberUserActionRelease(ReleaseInfo release)
+        => System.Threading.Volatile.Write(ref _userActionReleaseTag, release?.TagName);
+
+    /// <summary>True — этот релиз пользователь уже увидел в ручном действии.</summary>
+    private bool IsUserActionRelease(ReleaseInfo release)
+        => string.Equals(
+            System.Threading.Volatile.Read(ref _userActionReleaseTag),
+            release.TagName, StringComparison.Ordinal);
+
+    /// <summary>True — фоновое уведомление об этом релизе уже показывалось.</summary>
+    private bool IsLastNotifiedRelease(ReleaseInfo release)
+        => string.Equals(
+            System.Threading.Volatile.Read(ref _lastNotifiedReleaseTag),
+            release.TagName, StringComparison.Ordinal);
+
+    /// <summary>
+    /// Текст уведомления о доступной новой версии (issue #44; issue #116; issue #169):
+    /// только заголовок «Доступна новая версия X». Ссылка на страницу релиза в текст
+    /// НЕ добавляется: в системном тосте она не кликабельна (issue #169), а описание
+    /// выпуска (release.Body) не помещается целиком (issue #116). Метод internal —
+    /// чтобы сборка тестов проверяла состав текста без запуска уведомления.
+    /// </summary>
+    internal static string BuildUpdateAvailableMessage(ReleaseInfo release)
+        => string.Format(
+            LocalizationManager.T("Notify.UpdateAvailable"), release.TagName);
 
     /// <summary>
     /// Скачивает Windows-версию (single-file exe) из GitHub releases во временный файл
@@ -246,7 +814,14 @@ public sealed class UpdateService : IAppUpdateService
     /// <c>false</c> — применить не удалось. Ошибки по-прежнему показываются, но наружу
     /// не выбрасываются.
     /// </returns>
-    public async Task<bool> DownloadAndInstallAutoAsync(ReleaseInfo release)
+    public Task<bool> DownloadAndInstallAutoAsync(ReleaseInfo release)
+        => DownloadAndInstallAutoAsync(release, notifyOnNextStart: true);
+
+    /// <param name="notifyOnNextStart">Issue #116: показывать ли уведомление
+    /// «Приложение обновлено» после перезапуска. Фоновое автообновление — true;
+    /// установка по кнопке «Обновить» из ручной проверки — false.</param>
+    public async Task<bool> DownloadAndInstallAutoAsync(
+        ReleaseInfo release, bool notifyOnNextStart)
     {
         try
         {
@@ -292,9 +867,18 @@ public sealed class UpdateService : IAppUpdateService
             // Маркер об успешном обновлении (issue #10): помощник запущен и обновление
             // применится уже после нашего выхода, поэтому уведомление о завершении
             // из этого процесса до Telegram не доедет. Пишем версию, на которую
-            // обновляемся; новая версия отправит уведомление при следующем старте.
-            try { _pendingUpdate.Write(release.TagName); }
+            // обновляемся; новая версия отправит уведомление при следующем старте
+            // (issue #116: только если обновление было фоновым).
+            try
+            {
+                _pendingUpdate.Write(
+                    release.TagName, release.Body, release.HtmlUrl, notifyOnNextStart);
+            }
             catch { /* маркер сервисный — обновление не должно срываться */ }
+
+            // Issue #129: флаг «Считать версию прошлой» сбрасывается — новая версия
+            // после перезапуска снова считает себя реальной текущей.
+            EffectiveVersionService.ResetPrevVersionFlag();
 
             // Помощник запущен — закрываем приложение, чтобы exe освободился и был заменён.
             ShutdownNow();
@@ -356,10 +940,34 @@ public sealed class UpdateService : IAppUpdateService
         var probe = await ProbeAssetAsync(url).ConfigureAwait(false);
         var totalBytes = probe.TotalSize;
 
+        // Issue #129: полный файл того же размера переиспользуется, если ETag/дата
+        // не противоречат серверу. Пустой ETag ответа (сбой зонда) файл не удаляет.
+        var existingLength = TryGetFileLength(dest);
+        var cachedMarker = UpdateDownloadCache.TryReadMarker(dest);
+        if (existingLength > 0 && expectedSize > 0 && existingLength == expectedSize)
+        {
+            var decision = UpdateDownloadCache.Decide(
+                dest, expectedSize, cachedMarker, probe.ETag, probe.LastModifiedUtc);
+            if (decision == UpdateCacheDecision.Reuse)
+            {
+                UpdateDownloadCache.WriteReadyMarker(
+                    dest, existingLength, probe.ETag ?? TryReadText(etagPath), probe.LastModifiedUtc);
+                return (dest, false);
+            }
+            if (decision == UpdateCacheDecision.Redownload)
+                TryDelete(dest);
+        }
+
         // Сервер отдаёт не тот файл, что заявлен GitHub API (размер ассета не совпал):
         // качать такой гибрид бессмысленно, считаем загрузку неудачной (issue #302).
+        // Диагностика CM_UPDATES (issue #89, 1.0.1.11): причина видна в журнале.
         if (expectedSize > 0 && totalBytes > 0 && totalBytes != expectedSize)
+        {
+            Log.Info(TraceFlags.UpdatesFlag,
+                $"Загрузка обновления {versionKey}: размер с сервера ({totalBytes} байт) " +
+                $"не совпал с ожидаемым ({expectedSize}) — загрузка не принята (issue #302).");
             return (null, false);
+        }
 
         // Докачка допустима только в тот же ассет: ETag из прошлого сеанса обязан
         // совпадать с текущим. Отсутствие метки (остаток старой версии приложения)
@@ -381,7 +989,10 @@ public sealed class UpdateService : IAppUpdateService
         var parallelResult = await ParallelDownloader.TryDownloadAsync(
             _http, url, dest, ReportDownloadProgressPercent, expectedSize);
         if (parallelResult is not null)
+        {
+            MarkDownloadComplete(parallelResult, probe.ETag ?? TryReadText(etagPath));
             return (parallelResult, false);
+        }
 
         const int maxAttempts = 12;
 
@@ -396,7 +1007,10 @@ public sealed class UpdateService : IAppUpdateService
             if (accepted > 0 && existing >= accepted)
             {
                 if (existing == accepted)
+                {
+                    MarkDownloadComplete(dest, probe.ETag ?? TryReadText(etagPath));
                     return (dest, false);
+                }
                 // Длиннее ожидаемого — повреждён, начинаем заново.
                 TryDelete(dest);
                 existing = 0;
@@ -415,7 +1029,10 @@ public sealed class UpdateService : IAppUpdateService
                     // Без эталона вовсе (обе стороны размер не сообщили) — как раньше,
                     // принимаем любой непустой файл.
                     if (accepted > 0 ? size == accepted : size > 0)
+                    {
+                        MarkDownloadComplete(dest, probe.ETag ?? TryReadText(etagPath));
                         return (dest, false);
+                    }
                 }
             }
             catch
@@ -427,8 +1044,25 @@ public sealed class UpdateService : IAppUpdateService
                 await Task.Delay(TimeSpan.FromSeconds(Math.Min(attempt, 5)));
         }
 
+        // Диагностика CM_UPDATES (issue #89, 1.0.1.11): исчерпание попыток — с причиной;
+        // .etag недокачанной загрузки стирается (не остаётся мусора «в temp только .etag»).
+        Log.Info(TraceFlags.UpdatesFlag,
+            $"Загрузка обновления {versionKey}: не удалось скачать после {maxAttempts} попыток " +
+            $"(URL={url}); скачано байт={TryGetFileLength(dest)}.");
         TryDelete(dest);
+        TryDelete(etagPath);
         return (null, false);
+    }
+
+    /// <summary>
+    /// Фиксирует успешную загрузку маркером <c>*.ready</c> (issue #129): размер, ETag
+    /// и дата позволяют в следующий раз переиспользовать файл без сети.
+    /// </summary>
+    private static void MarkDownloadComplete(string dest, string? etag)
+    {
+        var size = TryGetFileLength(dest);
+        if (size > 0)
+            UpdateDownloadCache.WriteReadyMarker(dest, size, etag, null);
     }
 
     /// <summary>Имя временного файла загрузки, привязанное к версии релиза (issue #302).</summary>
@@ -467,7 +1101,11 @@ public sealed class UpdateService : IAppUpdateService
             {
                 var name = Path.GetFileName(file);
                 if (string.Equals(name, currentTemp, StringComparison.OrdinalIgnoreCase)
-                    || string.Equals(name, currentTemp + ".etag", StringComparison.OrdinalIgnoreCase))
+                    || string.Equals(name, currentTemp + ".etag", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(
+                        name,
+                        currentTemp + UpdateDownloadCache.ReadyMarkerExtension,
+                        StringComparison.OrdinalIgnoreCase))
                     continue;
                 TryDelete(file);
             }
@@ -485,7 +1123,7 @@ public sealed class UpdateService : IAppUpdateService
     /// байты разных ассетов. При любой ошибке возвращает пустой результат: загрузка
     /// пойдёт без докачки, а размер сверится с ожидаемым из GitHub API.
     /// </summary>
-    private async Task<(string? ETag, long TotalSize)> ProbeAssetAsync(string url)
+    private async Task<(string? ETag, long TotalSize, DateTime? LastModifiedUtc)> ProbeAssetAsync(string url)
     {
         try
         {
@@ -501,16 +1139,17 @@ public sealed class UpdateService : IAppUpdateService
                 ? response.Content.Headers.ContentRange?.Length ?? -1
                 : response.Content.Headers.ContentLength ?? -1;
             var etag = response.Headers.ETag?.ToString();
+            var lastModified = response.Content.Headers.LastModified?.UtcDateTime;
 
             // Дренируем тело (1 байт), чтобы соединение вернулось в пул.
             try { await response.Content.ReadAsByteArrayAsync(cts.Token); }
             catch { /* не критично */ }
 
-            return (etag, total);
+            return (etag, total, lastModified);
         }
         catch
         {
-            return (null, -1);
+            return (null, -1, null);
         }
     }
 
@@ -728,6 +1367,20 @@ public sealed class UpdateService : IAppUpdateService
     }
 
     /// <summary>
+    /// Возвращает путь к уже скачанному полному файлу обновления для релиза или null
+    /// (issue #129). Проверяется ТОЛЬКО точный размер ассета из GitHub API — сеть не
+    /// нужна, поэтому файл из прошлого сеанса переиспользуется при каждом запуске.
+    /// </summary>
+    internal string? TryGetCachedUpdateFile(ReleaseInfo release)
+    {
+        if (release is null || string.IsNullOrWhiteSpace(release.TagName))
+            return null;
+        var dir = Path.Combine(Path.GetTempPath(), UpdateTempDir);
+        return UpdateDownloadCache.ResolveCachedFile(
+            dir, TempFileName(release.TagName), release.AssetSize);
+    }
+
+    /// <summary>
     /// Скачивает exe по прямой ссылке релиза и поднимает события прогресса/завершения
     /// для строки состояния главного окна. Возвращает путь к файлу или null при неудаче.
     /// Имя временного файла и проверка размера привязаны к версии релиза (issue #302).
@@ -740,6 +1393,13 @@ public sealed class UpdateService : IAppUpdateService
     /// (<see cref="DownloadAndInstallAutoAsync"/>), и диалог
     /// <see cref="UpdateAvailableWindow"/> (перед ApplyRestartNow/ApplyAfterClose).
     /// </para>
+    /// <para>
+    /// Windows-путь валидации платформы (issue #89): <see cref="UpdatePayload.EnsureExecutablePayload"/>
+    /// принимает только PE («MZ») и ZIP с exe внутри; скачанный ELF-файл (иный формат)
+    /// отклоняется тем же механизмом, что и на Linux-пути
+    /// (<see cref="UpdatePayload.ValidatePlatformMagic(ReadOnlySpan{byte}, bool)"/>),
+    /// поэтому отдельная проверка магических байт здесь не требуется.
+    /// </para>
     /// </summary>
     internal async Task<(string? Path, bool JoinedExisting)> DownloadNewExeCoreAsync(ReleaseInfo release)
     {
@@ -747,6 +1407,28 @@ public sealed class UpdateService : IAppUpdateService
         bool joined = false;
         try
         {
+            var dir = Path.Combine(Path.GetTempPath(), UpdateTempDir);
+            Directory.CreateDirectory(dir);
+
+            // Issue #129: полный файл, скачанный в прошлом сеансе, переиспользуется —
+            // повторной загрузки при каждом запуске больше нет. Файл обязан быть
+            // точного размера и пройти проверку сигнатуры (PE/ZIP).
+            var cached = TryGetCachedUpdateFile(release);
+            if (cached is not null)
+            {
+                var cachedPayload = UpdatePayload.EnsureExecutablePayload(cached, dir);
+                if (cachedPayload is not null)
+                {
+                    Log.Info(TraceFlags.UpdatesFlag,
+                        $"Обновление {release.TagName}: используется уже скачанный файл {cached} " +
+                        $"(размер {release.AssetSize} байт) — повторная загрузка не требуется.");
+                    return (cachedPayload, false);
+                }
+
+                // Кэш повреждён/не тот формат — удаляем и качаем заново.
+                UpdateDownloadCache.DeleteCachedFile(cached);
+            }
+
             var (downloaded, joinedExisting) = await DownloadAsync(
                 release.DownloadUrl!, release.TagName, release.AssetSize);
             joined = joinedExisting;
@@ -755,7 +1437,6 @@ public sealed class UpdateService : IAppUpdateService
 
             // Защита от «не того» файла (issue #358): PE — как есть, ZIP — распаковать exe,
             // иное (HTML и пр.) — удалить и вернуть null (ошибка скачивания).
-            var dir = Path.Combine(Path.GetTempPath(), UpdateTempDir);
             result = UpdatePayload.EnsureExecutablePayload(downloaded, dir);
             return (result, false);
         }

@@ -99,6 +99,15 @@ namespace Workspace1C
         /// </summary>
         private void OnTreeDragPointerPressed(object? sender, PointerPressedEventArgs e)
         {
+            // issue #96: туннельный DnD-перехват защищён guard'ом — сбой фиксации payload
+            // не должен уходить в Dispatcher как «Ошибка интерфейса».
+            UiExceptionGuard.Guard(
+                nameof(OnTreeDragPointerPressed),
+                () => OnTreeDragPointerPressedCore(sender, e));
+        }
+
+        private void OnTreeDragPointerPressedCore(object? sender, PointerPressedEventArgs e)
+        {
             _dragPayload = null;
             var point = e.GetCurrentPoint(this);
             if (!point.Properties.IsLeftButtonPressed)
@@ -128,6 +137,15 @@ namespace Workspace1C
         {
             if (_isDragging || _dragPayload is null || _vm is null)
                 return;
+
+            // Issue #112: при активном поиске/фильтре дерево пересобрано в плоский
+            // список — перетаскивание не запускаем, чтобы ghost-payload после
+            // снятия фильтра не перенёс базу в «Без группы».
+            if (!string.IsNullOrEmpty(_vm.SearchText))
+            {
+                _dragPayload = null;
+                return;
+            }
 
             var point = e.GetCurrentPoint(this);
             if (!point.Properties.IsLeftButtonPressed)

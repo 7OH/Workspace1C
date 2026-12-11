@@ -12,7 +12,6 @@
         Width="440" SizeToContent="Height"
         WindowStartupLocation="CenterOwner"
         ResizeMode="NoResize"
-        FontFamily="Segoe UI"
         FontSize="13"
         ShowInTaskbar="False"
         Background="{DynamicResource ContentBackgroundBrush}">
@@ -24,12 +23,16 @@
         </Style>
         <Style TargetType="TextBox" BasedOn="{StaticResource ModernTextBox}"/>
         <Style TargetType="ComboBox" BasedOn="{StaticResource ModernComboBox}"/>
-        <!-- Превью иконок каталога (issue #374): строковый ключ → PackIconKind. -->
-        <conv:PackIconKindConverter x:Key="PackIconKindConverter"/>
+        <!-- Превью иконок каталога (issue #374): ТА ЖЕ геометрия приложения, что рисуют
+             меню «Утилиты» и адаптер трея (Path по ключу через IconKeyToGeometryConverter),
+             а не MaterialDesign PackIcon — выбранная иконка не должна «меняться по дороге». -->
+        <conv:IconKeyToGeometryConverter x:Key="IconKeyToGeometry"/>
     </Window.Resources>
 
     <Grid Margin="16">
         <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="Auto"/>
@@ -51,61 +54,42 @@
             <ComboBox.ItemTemplate>
                 <DataTemplate>
                     <StackPanel Orientation="Horizontal">
-                        <materialDesign:PackIcon Kind="{Binding Key, Converter={StaticResource PackIconKindConverter}}"
-                                                 Width="16" Height="16" Margin="0,0,6,0"
-                                                 VerticalAlignment="Center" Foreground="{Binding Color}"/>
+                        <!-- Issue #146: единый ключ геометрии (WpfIconGeometryKey) — та же
+                             иконка, что в дереве и в реальном меню. -->
+                        <Path Data="{Binding GeometryKey, Converter={StaticResource IconKeyToGeometry}}"
+                              Width="16" Height="16" Stretch="Uniform" Margin="0,0,6,0"
+                              VerticalAlignment="Center" Fill="{Binding Color}"/>
                         <TextBlock Text="{Binding Label}" VerticalAlignment="Center"/>
                     </StackPanel>
                 </DataTemplate>
             </ComboBox.ItemTemplate>
         </ComboBox>
 
-        <!-- ============ Кнопки ============ -->
-        <StackPanel Grid.Row="4" Orientation="Horizontal"
+        <!-- ============ Отображение группы (issue #146): только для групп
+             верхнего уровня; вложенные всегда показываются с подписью. -->
+        <TextBlock x:Name="DisplayModeLabel" Grid.Row="4"
+                   Text="{loc:Loc Utilities.Editor.DisplayHeader}"
+                   Margin="0,12,0,6"/>
+        <ComboBox x:Name="DisplayCombo" Grid.Row="5" Margin="0,0,0,0"
+                  HorizontalAlignment="Left" Width="220">
+            <ComboBox.ItemTemplate>
+                <DataTemplate>
+                    <TextBlock Text="{Binding Label}" VerticalAlignment="Center"/>
+                </DataTemplate>
+            </ComboBox.ItemTemplate>
+        </ComboBox>
+
+        <!-- ============ Кнопки — единый контракт (issue #26): акцентная
+             ModernButton и вторичная SecondaryButton. -->
+        <StackPanel Grid.Row="6" Orientation="Horizontal"
                     HorizontalAlignment="Right" Margin="0,16,0,0">
             <Button x:Name="OkButton" Width="130" Height="38" Margin="0,0,10,0"
                     IsDefault="True" Click="OnOk_Click"
-                    Background="#16A34A" BorderThickness="0" Cursor="Hand" Foreground="White">
-                <Button.Template>
-                    <ControlTemplate TargetType="Button">
-                        <Border x:Name="bd" Background="{TemplateBinding Background}"
-                                CornerRadius="8" Padding="12,8">
-                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                        </Border>
-                        <ControlTemplate.Triggers>
-                            <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="bd" Property="Background" Value="#15803D"/>
-                            </Trigger>
-                            <Trigger Property="IsPressed" Value="True">
-                                <Setter TargetName="bd" Property="Background" Value="#166534"/>
-                            </Trigger>
-                            <Trigger Property="IsEnabled" Value="False">
-                                <Setter TargetName="bd" Property="Background" Value="#9CA3AF"/>
-                            </Trigger>
-                        </ControlTemplate.Triggers>
-                    </ControlTemplate>
-                </Button.Template>
-                <TextBlock Text="{loc:Loc Common.Ok}" VerticalAlignment="Center" Foreground="White" FontWeight="SemiBold"/>
+                    Style="{DynamicResource PrimaryButton}">
+                <TextBlock Text="{loc:Loc Common.Ok}" VerticalAlignment="Center" FontWeight="SemiBold"/>
             </Button>
             <Button Width="130" Height="38" IsCancel="True"
-                    Background="Transparent" Cursor="Hand" BorderThickness="1.5"
-                    BorderBrush="{DynamicResource BorderBrushColor}"
-                    Foreground="{DynamicResource TextPrimaryBrush}">
-                <Button.Template>
-                    <ControlTemplate TargetType="Button">
-                        <Border x:Name="bd" Background="{TemplateBinding Background}"
-                                BorderBrush="{TemplateBinding BorderBrush}"
-                                BorderThickness="{TemplateBinding BorderThickness}"
-                                CornerRadius="8" Padding="12,8">
-                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                        </Border>
-                        <ControlTemplate.Triggers>
-                            <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="bd" Property="Background" Value="{DynamicResource ItemHoverBrush}"/>
-                            </Trigger>
-                        </ControlTemplate.Triggers>
-                    </ControlTemplate>
-                </Button.Template>
+                    Style="{DynamicResource SecondaryButton}">
                 <TextBlock Text="{loc:Loc Common.Cancel}" VerticalAlignment="Center"/>
             </Button>
         </StackPanel>

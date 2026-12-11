@@ -4,11 +4,10 @@
         xmlns:materialDesign="http://materialdesigninxaml.net/winfx/xaml/themes"
         xmlns:loc="clr-namespace:Workspace1C.Localization"
         Icon="{StaticResource AppIcon}"
-        Width="700" Height="720"
-        MinHeight="620" MinWidth="600"
+        Width="700" Height="680"
+        MinHeight="560" MinWidth="600"
         WindowStartupLocation="CenterOwner"
         ResizeMode="CanResizeWithGrip"
-        FontFamily="Segoe UI"
         FontSize="13"
         ShowInTaskbar="False"
         Background="{DynamicResource ContentBackgroundBrush}">
@@ -18,61 +17,8 @@
             <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}"/>
         </Style>
 
-        <!-- Основная зелёная кнопка -->
-        <Style x:Key="PrimaryButtonStyle" TargetType="Button">
-            <Setter Property="Background" Value="#16A34A"/>
-            <Setter Property="BorderThickness" Value="0"/>
-            <Setter Property="Cursor" Value="Hand"/>
-            <Setter Property="Foreground" Value="White"/>
-            <Setter Property="FontWeight" Value="SemiBold"/>
-            <Setter Property="Template">
-                <Setter.Value>
-                    <ControlTemplate TargetType="Button">
-                        <Border x:Name="bd" Background="{TemplateBinding Background}" CornerRadius="8" Padding="14,8">
-                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                        </Border>
-                        <ControlTemplate.Triggers>
-                            <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="bd" Property="Background" Value="#15803D"/>
-                            </Trigger>
-                            <Trigger Property="IsPressed" Value="True">
-                                <Setter TargetName="bd" Property="Background" Value="#166534"/>
-                            </Trigger>
-                            <Trigger Property="IsEnabled" Value="False">
-                                <Setter TargetName="bd" Property="Opacity" Value="0.45"/>
-                            </Trigger>
-                        </ControlTemplate.Triggers>
-                    </ControlTemplate>
-                </Setter.Value>
-            </Setter>
-        </Style>
-
-        <!-- Серая кнопка-контур -->
-        <Style x:Key="OutlineButtonStyle" TargetType="Button">
-            <Setter Property="Background" Value="Transparent"/>
-            <Setter Property="BorderThickness" Value="1.5"/>
-            <Setter Property="BorderBrush" Value="{DynamicResource BorderBrushColor}"/>
-            <Setter Property="Cursor" Value="Hand"/>
-            <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}"/>
-            <Setter Property="FontWeight" Value="SemiBold"/>
-            <Setter Property="Template">
-                <Setter.Value>
-                    <ControlTemplate TargetType="Button">
-                        <Border x:Name="bd" Background="{TemplateBinding Background}"
-                                BorderBrush="{TemplateBinding BorderBrush}"
-                                BorderThickness="{TemplateBinding BorderThickness}"
-                                CornerRadius="8" Padding="14,8">
-                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                        </Border>
-                        <ControlTemplate.Triggers>
-                            <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="bd" Property="Background" Value="{DynamicResource ItemHoverBrush}"/>
-                            </Trigger>
-                        </ControlTemplate.Triggers>
-                    </ControlTemplate>
-                </Setter.Value>
-            </Setter>
-        </Style>
+        <!-- Кнопки — единый контракт (issue #26): акцентная ModernButton и вторичная
+             SecondaryButton. Имена PrimaryButtonStyle/SecondaryButton сохранены. -->
     </Window.Resources>
 
     <Grid x:Name="RootPanel" Margin="16">
@@ -129,7 +75,8 @@
                               AutoGenerateColumns="False" IsReadOnly="True" HeadersVisibility="Column"
                               CanUserAddRows="False" CanUserDeleteRows="False" CanUserSortColumns="False"
                               RowHeaderWidth="0" SelectionMode="Single" SelectionUnit="FullRow"
-                              GridLinesVisibility="Horizontal" RowHeight="32" AlternationCount="2">
+                              GridLinesVisibility="Horizontal" RowHeight="32" AlternationCount="2"
+                              AlternatingRowBackground="{DynamicResource ZebraRowBrush}">
                         <DataGrid.Columns>
                             <!-- Отметка основной редакции (issue #14). -->
                             <DataGridTextColumn Width="34" Header="★" Binding="{Binding DefaultMark}">
@@ -141,7 +88,7 @@
                                 <DataGridTextColumn.ElementStyle>
                                     <Style TargetType="TextBlock">
                                         <Setter Property="HorizontalAlignment" Value="Center"/>
-                                        <Setter Property="Foreground" Value="#F59E0B"/>
+                                        <Setter Property="Foreground" Value="{DynamicResource WarningBrush}"/>
                                     </Style>
                                 </DataGridTextColumn.ElementStyle>
                             </DataGridTextColumn>
@@ -153,32 +100,32 @@
                     </DataGrid>
 
                     <StackPanel Grid.Row="1" Orientation="Horizontal" Margin="0,0,0,0">
-                        <Button x:Name="AddEditionButton" Height="30" Style="{StaticResource OutlineButtonStyle}"
+                        <Button x:Name="AddEditionButton" Height="30" Style="{StaticResource SecondaryButton}" FontWeight="SemiBold"
                                 Margin="0,0,8,0" Click="OnAddEditionClick">
                             <StackPanel Orientation="Horizontal">
                                 <materialDesign:PackIcon Kind="Plus" Width="16" Height="16"/>
                                 <TextBlock Text="{loc:Loc Updates.AddEdition}" Margin="4,0,0,0" VerticalAlignment="Center"/>
                             </StackPanel>
                         </Button>
-                        <Button x:Name="EditEditionButton" Height="30" Style="{StaticResource OutlineButtonStyle}"
+                        <Button x:Name="EditEditionButton" Height="30" Style="{StaticResource SecondaryButton}" FontWeight="SemiBold"
                                 Margin="0,0,8,0" Click="OnEditEditionClick">
                             <StackPanel Orientation="Horizontal">
                                 <materialDesign:PackIcon Kind="PencilOutline" Width="16" Height="16"/>
                                 <TextBlock Text="{loc:Loc Updates.EditEdition}" Margin="4,0,0,0" VerticalAlignment="Center"/>
                             </StackPanel>
                         </Button>
-                        <Button x:Name="SetDefaultEditionButton" Height="30" Style="{StaticResource OutlineButtonStyle}"
+                        <Button x:Name="SetDefaultEditionButton" Height="30" Style="{StaticResource SecondaryButton}" FontWeight="SemiBold"
                                 Margin="0,0,8,0" Click="OnSetDefaultEditionClick"
                                 ToolTip="{loc:Loc Updates.SetDefaultEditionHint}">
                             <StackPanel Orientation="Horizontal">
-                                <materialDesign:PackIcon Kind="StarOutline" Width="16" Height="16" Foreground="#F59E0B"/>
+                                <materialDesign:PackIcon Kind="StarOutline" Width="16" Height="16" Foreground="{DynamicResource FavoriteBrush}"/>
                                 <TextBlock Text="{loc:Loc Updates.SetDefaultEdition}" Margin="4,0,0,0" VerticalAlignment="Center"/>
                             </StackPanel>
                         </Button>
-                        <Button x:Name="RemoveEditionButton" Height="30" Style="{StaticResource OutlineButtonStyle}"
+                        <Button x:Name="RemoveEditionButton" Height="30" Style="{StaticResource SecondaryButton}" FontWeight="SemiBold"
                                 Click="OnRemoveEditionClick">
                             <StackPanel Orientation="Horizontal">
-                                <materialDesign:PackIcon Kind="Minus" Width="16" Height="16" Foreground="#EF4444"/>
+                                <materialDesign:PackIcon Kind="Minus" Width="16" Height="16" Foreground="{DynamicResource ErrorBrush}"/>
                                 <TextBlock Text="{loc:Loc Updates.Delete}" Margin="4,0,0,0" VerticalAlignment="Center"/>
                             </StackPanel>
                         </Button>
@@ -189,15 +136,15 @@
 
         <StackPanel Grid.Row="2" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,16,0,0">
             <Button x:Name="SaveButton" Width="140" Height="34" Margin="0,0,10,0" IsDefault="True"
-                    Style="{StaticResource PrimaryButtonStyle}" Click="OnSaveClick">
+                    Style="{StaticResource PrimaryButton}" Click="OnSaveClick">
                 <StackPanel Orientation="Horizontal">
-                    <materialDesign:PackIcon Kind="Check" Width="16" Height="16" Foreground="White"/>
-                    <TextBlock Text="{loc:Loc Updates.Save}" Margin="6,0,0,0" VerticalAlignment="Center" Foreground="White"/>
+                    <Path Data="{DynamicResource IconCheck}" Stretch="Uniform" Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" Width="16" Height="16"/>
+                    <TextBlock Text="{loc:Loc Common.Save}" Margin="6,0,0,0" VerticalAlignment="Center"/>
                 </StackPanel>
             </Button>
-            <Button Width="120" Height="34" IsCancel="True" Style="{StaticResource OutlineButtonStyle}"
+            <Button Width="120" Height="34" IsCancel="True" Style="{StaticResource SecondaryButton}" FontWeight="SemiBold"
                     Click="OnCancelClick">
-                <TextBlock Text="{loc:Loc Updates.Cancel}" VerticalAlignment="Center"/>
+                <TextBlock Text="{loc:Loc Common.Cancel}" VerticalAlignment="Center"/>
             </Button>
         </StackPanel>
     </Grid>

@@ -9,7 +9,6 @@
         MinHeight="580" MinWidth="600"
         WindowStartupLocation="CenterOwner"
         ResizeMode="CanResizeWithGrip"
-        FontFamily="Segoe UI"
         FontSize="13"
         ShowInTaskbar="False"
         Background="{DynamicResource ContentBackgroundBrush}">
@@ -25,59 +24,8 @@
             <Setter Property="Foreground" Value="{DynamicResource TextSecondaryBrush}"/>
         </Style>
 
-        <Style x:Key="PrimaryButtonStyle" TargetType="Button">
-            <Setter Property="Background" Value="#16A34A"/>
-            <Setter Property="BorderThickness" Value="0"/>
-            <Setter Property="Cursor" Value="Hand"/>
-            <Setter Property="Foreground" Value="White"/>
-            <Setter Property="FontWeight" Value="SemiBold"/>
-            <Setter Property="Template">
-                <Setter.Value>
-                    <ControlTemplate TargetType="Button">
-                        <Border x:Name="bd" Background="{TemplateBinding Background}" CornerRadius="8" Padding="14,8">
-                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                        </Border>
-                        <ControlTemplate.Triggers>
-                            <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="bd" Property="Background" Value="#15803D"/>
-                            </Trigger>
-                            <Trigger Property="IsPressed" Value="True">
-                                <Setter TargetName="bd" Property="Background" Value="#166534"/>
-                            </Trigger>
-                            <Trigger Property="IsEnabled" Value="False">
-                                <Setter TargetName="bd" Property="Opacity" Value="0.45"/>
-                            </Trigger>
-                        </ControlTemplate.Triggers>
-                    </ControlTemplate>
-                </Setter.Value>
-            </Setter>
-        </Style>
-
-        <Style x:Key="OutlineButtonStyle" TargetType="Button">
-            <Setter Property="Background" Value="Transparent"/>
-            <Setter Property="BorderThickness" Value="1.5"/>
-            <Setter Property="BorderBrush" Value="{DynamicResource BorderBrushColor}"/>
-            <Setter Property="Cursor" Value="Hand"/>
-            <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}"/>
-            <Setter Property="FontWeight" Value="SemiBold"/>
-            <Setter Property="Template">
-                <Setter.Value>
-                    <ControlTemplate TargetType="Button">
-                        <Border x:Name="bd" Background="{TemplateBinding Background}"
-                                BorderBrush="{TemplateBinding BorderBrush}"
-                                BorderThickness="{TemplateBinding BorderThickness}"
-                                CornerRadius="8" Padding="14,8">
-                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                        </Border>
-                        <ControlTemplate.Triggers>
-                            <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="bd" Property="Background" Value="{DynamicResource ItemHoverBrush}"/>
-                            </Trigger>
-                        </ControlTemplate.Triggers>
-                    </ControlTemplate>
-                </Setter.Value>
-            </Setter>
-        </Style>
+        <!-- Кнопки — единый контракт (issue #26): акцентная ModernButton. Имя
+             PrimaryButtonStyle сохранено. -->
     </Window.Resources>
 
     <Grid Margin="16">
@@ -149,7 +97,7 @@
                 <StackPanel Margin="0,12,0,0">
                     <StackPanel Orientation="Horizontal">
                         <Button x:Name="ConfigTypesButton" Height="36" HorizontalAlignment="Left"
-                                Style="{StaticResource OutlineButtonStyle}" Click="OnOpenConfigTypesClick">
+                                Style="{StaticResource SecondaryButton}" FontWeight="SemiBold" Click="OnOpenConfigTypesClick">
                             <StackPanel Orientation="Horizontal">
                                 <materialDesign:PackIcon Kind="FormatListBulleted" Width="16" Height="16"/>
                                 <TextBlock Text="{loc:Loc Updates.ManageList}" Margin="6,0,0,0" VerticalAlignment="Center"/>
@@ -157,7 +105,7 @@
                         </Button>
 
                         <Button x:Name="DefineVersionButton" Height="36" Margin="10,0,0,0"
-                                HorizontalAlignment="Left" Style="{StaticResource OutlineButtonStyle}"
+                                HorizontalAlignment="Left" Style="{StaticResource SecondaryButton}" FontWeight="SemiBold"
                                 ToolTip="{loc:Loc Updates.DefineVersionHint}"
                                 Click="OnDefineVersionClick">
                             <StackPanel Orientation="Horizontal">
@@ -177,7 +125,7 @@
                 </StackPanel>
 
                 <TextBlock x:Name="ResultText" FontSize="12" Margin="0,8,0,0" TextWrapping="Wrap"
-                           Foreground="#16A34A"/>
+                           Foreground="{DynamicResource SuccessBrush}"/>
             </StackPanel>
         </ScrollViewer>
 
@@ -190,15 +138,15 @@
 
             <StackPanel Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Right">
                 <Button x:Name="SaveButton" Width="150" Height="36" Margin="0,0,10,0"
-                        Style="{StaticResource PrimaryButtonStyle}" IsDefault="True" Click="OnSaveClick">
+                        Style="{StaticResource PrimaryButton}" IsDefault="True" Click="OnSaveClick">
                     <StackPanel Orientation="Horizontal">
-                        <materialDesign:PackIcon Kind="Check" Width="16" Height="16" Foreground="White"/>
-                        <TextBlock Text="{loc:Loc Updates.Save}" Margin="6,0,0,0" VerticalAlignment="Center" Foreground="White"/>
+                        <Path Data="{DynamicResource IconCheck}" Stretch="Uniform" Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" Width="16" Height="16"/>
+                        <TextBlock Text="{loc:Loc Common.Save}" Margin="6,0,0,0" VerticalAlignment="Center"/>
                     </StackPanel>
                 </Button>
-                <Button Width="120" Height="36" Style="{StaticResource OutlineButtonStyle}" IsCancel="True"
+                <Button Width="120" Height="36" Style="{StaticResource SecondaryButton}" FontWeight="SemiBold" IsCancel="True"
                         Click="OnCancelClick">
-                    <TextBlock Text="{loc:Loc Updates.Cancel}" VerticalAlignment="Center"/>
+                    <TextBlock Text="{loc:Loc Common.Cancel}" VerticalAlignment="Center"/>
                 </Button>
             </StackPanel>
         </Grid>

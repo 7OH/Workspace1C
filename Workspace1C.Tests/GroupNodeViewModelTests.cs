@@ -1,5 +1,6 @@
 using Workspace1C.Localization;
 using Workspace1C.Models;
+using Workspace1C.Services;
 using Workspace1C.ViewModels;
 using Xunit;
 
@@ -352,8 +353,8 @@ public sealed class GroupNodeViewModelTests
     [Fact]
     public void ResetFlatContent_SwitchesMarkerAndDisplayName()
     {
-        // Смена режима: «Найдено» (поиск/фильтр, marker == null) vs «Все базы»
-        // (отключённая группировка, AllBasesMarker). Свойства перечитываются.
+        // Смена режима: «Найдено» (поиск/фильтр, marker == null) vs «Все»
+        // (отключённая группировка, AllBasesMarker; issue #133). Свойства перечитываются.
         var node = new GroupNodeViewModel(null);
         var bases = new[] { CreateBase() };
 
@@ -364,7 +365,7 @@ public sealed class GroupNodeViewModelTests
         node.ResetFlatContent(bases, displayName: null, marker: GroupNodeViewModel.AllBasesMarker);
         Assert.Equal(GroupNodeViewModel.AllBasesMarker, node.Marker);
         // В тестовой среде LocalizationManager не инициализирован и T возвращает ключ.
-        Assert.Equal(LocalizationManager.T("Main.FlatAllBases"), node.DisplayName);
+        Assert.Equal(LocalizationManager.T(TreeRootHeaderResolver.AllKey), node.DisplayName);
     }
 
     [Fact]
@@ -446,6 +447,32 @@ public sealed class GroupNodeViewModelTests
 
         GroupNodeViewModel.ResetDetachCounterForTesting();
         Assert.Equal(0, GroupNodeViewModel.TotalDetachCount);
+    }
+
+    [Fact]
+    public void ResetFlatContent_PersistentFlatNode_IsNeverDetached()
+    {
+        // 1.0.0.50 (диагностика 1.0.0.46): в логах CM_TREESWITCH detach=0 после первой
+        // смены вкладки — постоянный плоский узел переживает смены вкладок и НЕ
+        // отписывается (узел живёт, пока жив MainViewModel). Это контраст с узлами
+        // групп, которые при сбросе кэша детачатся. Тест фиксирует контракт: серия
+        // смен состава плоского узла не увеличивает TotalDetachCount — иначе смены
+        // вкладок накапливали бы «отписанные» узлы (и их обработчики) как мусор.
+        GroupNodeViewModel.ResetDetachCounterForTesting();
+        var node = new GroupNodeViewModel(null);
+        var favorites = new[] { CreateBase("База 1"), CreateBase("База 2"), CreateBase("База 3") };
+        var recents = new[] { CreateBase("База 4"), CreateBase("База 5") };
+
+        node.ResetFlatContent(favorites, displayName: "Найдено", marker: null);           // «Избранное»
+        node.ResetFlatContent(recents, displayName: "Найдено", marker: null);            // «Недавние»
+        node.ResetFlatContent(new[] { favorites[0] }, displayName: "Найдено", marker: null);
+
+        Assert.Equal(0, GroupNodeViewModel.TotalDetachCount);
+        Assert.Single(node.Items);
+        // Состав узла меняется при смене вкладки (это и есть источник Reset строк).
+        Assert.Same(favorites[0], node.Items[0]);
+
+        GroupNodeViewModel.ResetDetachCounterForTesting();
     }
 
     [Fact]

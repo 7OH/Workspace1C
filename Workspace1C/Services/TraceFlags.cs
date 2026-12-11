@@ -55,12 +55,15 @@ public static class TraceFlags
     /// «Все/Избранное/Недавние» — для контроля утечки памяти и роста задержки.</summary>
     public const string TreeSwitchFlag = "CM_TREESWITCH";
 
-    /// <summary>Флаг лога освобождения Recycling-панелей дерева после смены вкладки
-    /// (CM_TREESWITCH_FLUSH, issue #21). Сам механизм рекурсивного освобождения
-    /// контейнеров (фикс 1.0.0.41) выполняется ВСЕГДА после чистого переключения
-    /// вкладки; флаг лишь добавляет в журнал строку о числе освобождённых панелей
-    /// (flushPanels уже выводится в CM_TREESWITCH). Прежний эксперимент B 1.0.0.36,
-    /// ограничивавшийся корневой панелью MainTree, заменён полным обходом дерева.</summary>
+    /// <summary>Флаг лога освобождения панелей дерева после смены вкладки
+    /// (CM_TREESWITCH_FLUSH, issue #21). С 1.0.0.52 панели дерева работают в
+    /// VirtualizationMode.Standard (см. MainWindow.xaml) и не используют Recycling-пул,
+    /// поэтому отдельный сброс не выполняется (flushPanels/flushMs в CM_TREESWITCH
+    /// всегда 0, а главный показатель фикса — стабильный heapAfterGcMb). Флаг
+    /// сохранён для обратной совместимости логов. Прежние фиксы 1.0.0.41–1.0.0.50
+    /// (рекурсивный сброс Recycling-пулов) заменены из-за InvalidOperationException
+    /// при смене VirtualizationMode после Measure панели (1.0.0.50) и голодания
+    /// отложенных прогонов (1.0.0.41–1.0.0.46).</summary>
     public const string TreeSwitchPoolFlushFlag = "CM_TREESWITCH_FLUSH";
 
     /// <summary>Флаг диагностики «перехода к строке» (CM_REVEAL, issue #31): цель и
@@ -80,6 +83,21 @@ public static class TraceFlags
     /// URL, длина ответа, найденные кандидаты версий с источником, выбранная версия
     /// и решение о повторе с полным каталогом (issue #371).</summary>
     public const string UpdatesFlag = "CM_UPDATES";
+
+    /// <summary>Флаг диагностики сохранения/восстановления WindowState главного окна
+    /// (CM_WINDOWSTATE, issue #188): WindowState, RestoreBounds, ActualWidth/Height,
+    /// Left/Top, IsLoaded на SourceInitialized/Loaded/StateChanged/OnClosing и показе
+    /// из трея — чтобы найти шаг, на котором развёрнутое окно становится Normal.
+    /// Журнал — <c>logs/windowstate-debug.log</c> (<see cref="WindowStateTrace"/>).</summary>
+    public const string WindowStateFlag = "CM_WINDOWSTATE";
+
+    /// <summary>Диагностический флаг «Считать версию прошлой» (CM_PREV_VERSION, issue #129):
+    /// приложение виртуально считает себя ПРЕДЫДУЩЕЙ версией — «Что нового» и решения
+    /// о показе диалога работают так, как будто сборка ещё не выпущена. Позволяет
+    /// тестировать сводку релиза сразу, не дожидаясь следующей версии. Флаг сохраняется
+    /// в trace.json как остальные флаги вкладки «Логирование» и СБРАСЫВАЕТСЯ после
+    /// успешного обновления (см. <see cref="EffectiveVersionService.ResetPrevVersionFlag"/>).</summary>
+    public const string PrevVersionFlag = "CM_PREV_VERSION";
 
     /// <summary>Числовой параметр диагностики обновлений (CM_UPDATES_PREVIEW_LEN): длина
     /// превью HTML в журнале CM_UPDATES (issue #371). Читается из trace.json через
@@ -237,6 +255,155 @@ public static class TraceFlags
             EnsureExistsCore();
             ReloadIfChangedCore();
             return TraceFlagsFormat.TryGetInt(_intValues, name, out var value) ? value : defaultValue;
+        }
+    }
+
+    /// <summary>
+    /// Общий выключатель логирования по направлениям (issue #80 «Настройка логирования»):
+    /// флаг <c>CM_ON</c> в <c>trace.json</c>. Выключен по умолчанию. Значение НЕ зависит
+    /// от отдельных категорий направлений, но уважает общую семантику гейта
+    /// <see cref="IsEnabled"/> (явный false в конфиге не перекрывается env).
+    /// </summary>
+    public static bool IsLoggingMasterOn()
+        => IsEnabled(LogCategory.MasterOn);
+
+    /// <summary>
+    /// Включено ли направление логирования (issue #80 «Настройка логирования»).
+    /// INFO-записи направления пишутся в общий журнал приложения только если
+    /// включены И категория, И общий выключатель <see cref="LogCategory.MasterOn"/>
+    /// («CM_ON»). WARN/ERROR не фильтруются: они относятся к категории, но пишутся
+    /// всегда (важные сбои остаются видимыми по умолчанию). Сам CM_ON «себя не
+    /// включает». Регистр безразличен, конфиг перечитывается при изменении файла.
+    /// </summary>
+    /// <param name="category">Имя категории — например <see cref="LogCategory.Rac"/>
+    /// («CM_RAC»), <see cref="LogCategory.Backup"/> («CM_BACKUP»).</param>
+    public static bool IsLogCategoryEnabled(string category)
+    {
+        if (string.IsNullOrWhiteSpace(category))
+            return false;
+        var name = category.Trim().ToUpperInvariant();
+        if (name == LogCategory.MasterOn)
+            return false;
+        return IsEnabled(LogCategory.MasterOn) && IsEnabled(name);
+    }
+
+    /// <summary>
+    /// Явно ли задана категория в конфиге <c>trace.json</c> (issue #80): возвращает
+    /// <c>true</c> только при явном значении (true или false). Неявные значения
+    /// (файл создан приложением и пользователь его не правил, env-включение)
+    /// используются вкладкой «Логирование» как «нет выбора» — галочка отражает
+    /// фактическое состояние <see cref="IsEnabled"/>.
+    /// </summary>
+    public static bool IsCategoryConfigured(string category)
+    {
+        if (string.IsNullOrWhiteSpace(category))
+            return false;
+        var name = category.Trim().ToUpperInvariant();
+        lock (Lock)
+        {
+            EnsureExistsCore();
+            ReloadIfChangedCore();
+            return _flags.ContainsKey(name);
+        }
+    }
+
+    /// <summary>
+    /// Событие успешной записи настроек в <c>trace.json</c> (issue #129): поднимается
+    /// ПОСЛЕ освобождения внутренней блокировки и содержит список фактически сохранённых
+    /// известных флагов. Подписчики (главное окно WPF/Avalonia, <c>UpdateService</c>)
+    /// пересчитывают подпись версии и состояние значка обновления СРАЗУ при переключении
+    /// галки «Считать версию прошлой» — без перезапуска приложения.
+    /// Ошибки подписчиков не влияют на сохранение конфига.
+    /// </summary>
+    public static event Action<TraceSettingsSavedEventArgs>? SettingsSaved;
+
+    /// <summary>
+    /// Сохраняет значения категорий логирования в <c>trace.json</c> (issue #80).
+    /// Полный набор <paramref name="values"/>: «имя категории → включена». Категории,
+    /// отсутствующие в <see cref="TraceFlagsFormat.KnownFlags"/>, игнорируются; флаги,
+    /// не упомянутые в <paramref name="values"/> (например рукописные), сохраняют
+    /// текущие значения. Именем выступает любой известный флаг — не только направления
+    /// issue #80, поэтому вкладка «Логирование» единым сохранением пишет и направления,
+    /// и диагностические флаги. Файл перезаписывается pretty-print JSON со стабильным
+    /// порядком ключей; кэш сбрасывается — следующие чтения применят новые значения
+    /// БЕЗ перезапуска приложения. Ошибки записи не бросаются: возвращается false,
+    /// а в журнал приложения пишется WARN (доступна вкладка → конфиг читается).
+    /// Вызывается только с UI-потока (окно настроек), потокобезопасна.
+    /// </summary>
+    public static bool SaveCategorySettings(IReadOnlyDictionary<string, bool> values)
+    {
+        if (values is null || values.Count == 0)
+            return false;
+
+        // Список сохранённых известных флагов заполняется под блокировкой, а событие
+        // поднимается ПОСЛЕ её освобождения: подписчики могут сами читать trace.json
+        // (IsEnabled) и не должны попадать в повторный захват блокировки.
+        List<string> savedFlags;
+        lock (Lock)
+        {
+            EnsureExistsCore();
+            ReloadIfChangedCore();
+
+            var merged = new Dictionary<string, bool>(_flags, StringComparer.Ordinal);
+            savedFlags = new List<string>();
+            foreach (var pair in values)
+            {
+                var name = pair.Key?.Trim().ToUpperInvariant();
+                if (string.IsNullOrEmpty(name))
+                    continue;
+                if (Array.IndexOf(TraceFlagsFormat.KnownFlags, name) >= 0)
+                {
+                    merged[name] = pair.Value;
+                    savedFlags.Add(name);
+                }
+            }
+
+            var path = ConfigFilePath();
+            if (path is null)
+                return false;
+            try
+            {
+                File.WriteAllText(path, TraceFlagsFormat.Serialize(merged), Encoding.UTF8);
+                // Файл правил пользователь (через вкладку): явный false больше не
+                // перекрывается env, кэш перечитает файл по изменённому mtime.
+                _configCreatedByUs = false;
+                _initialized = false;
+            }
+            catch
+            {
+                try
+                {
+                    AppServices.GetRequiredService<IAppLogger>().Warn(
+                        "[TraceFlags] Не удалось сохранить настройки логирования в trace.json: " + path);
+                }
+                catch
+                {
+                    // Логгер может быть ещё не готов.
+                }
+                return false;
+            }
+        }
+
+        RaiseSettingsSaved(savedFlags);
+        return true;
+    }
+
+    /// <summary>
+    /// Поднимает <see cref="SettingsSaved"/> вне блокировки; ошибки подписчиков
+    /// не должны ломать сохранение настроек (issue #129).
+    /// </summary>
+    private static void RaiseSettingsSaved(IReadOnlyList<string> savedFlags)
+    {
+        var handler = SettingsSaved;
+        if (handler is null || savedFlags.Count == 0)
+            return;
+        try
+        {
+            handler(new TraceSettingsSavedEventArgs(savedFlags));
+        }
+        catch
+        {
+            // Подписчик (обновление UI) не должен ронять сохранение конфига.
         }
     }
 

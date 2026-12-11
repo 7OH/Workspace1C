@@ -1,8 +1,8 @@
 #if WINDOWS
 using System;
 using System.IO;
-using System.Runtime.InteropServices;
 using System.Windows;
+using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
@@ -20,6 +20,14 @@ namespace Workspace1C.Services;
 /// </summary>
 public partial class UpdateAvailableWindow : Window
 {
+    // Issue #139 (1.0.1.84): WM_NCHITTEST — попадание мыши в неклиентскую область окна.
+    private const int WmNcHitTest = 0x0084;
+
+    // Issue #139 (1.0.1.102): отступ DockPanel (Margin="20") и зазор над панелью
+    // кнопок (Margin="0,20,0,0") из разметки — по ним считается доступная высота тела.
+    private const double BodyMargin = 20;
+    private const double ButtonGap = 20;
+
     private readonly UpdateService _service;
     private readonly ReleaseInfo _release;
 
@@ -30,25 +38,92 @@ public partial class UpdateAvailableWindow : Window
     // файл ещё понадобится помощнику, удалять его нельзя (issue #302).
     private bool _applyScheduled;
 
-    public UpdateAvailableWindow(ReleaseInfo release, UpdateService service)
+    // Issue #139 (1.0.1.95): HWND окна после SourceInitialized — по нему берётся
+    // рабочая область монитора владельца при пересчёте размера.
+    private IntPtr _windowHandle;
+
+    /// <param name="showReleaseNotes">
+    /// Issue #116: показывать ли блок «Что нового» (подпись и описание релиза).
+    /// В ручных режимах (<see cref="AppUpdateMode.Manual"/>, <see cref="AppUpdateMode.NotifyOnly"/>)
+    /// передаётся <c>false</c> — пользователь сам запросил обновление и уже знает, что
+    /// ищет; подпись и описание скрываются целиком (без пустого места), окно ужимается
+    /// за счёт <c>SizeToContent="WidthAndHeight"</c>. В автоматических режимах
+    /// (<see cref="AppUpdateMode.InstallOnStartup"/>, <see cref="AppUpdateMode.DownloadAskInstall"/>)
+    /// блок остаётся.
+    /// </param>
+    /// <param name="wasSkipped">
+    /// Issue #155: релиз ранее пропущен пользователем, но он открыл ручную проверку
+    /// повторно. Показываем пояснение, что версию можно обновить или пропустить снова.
+    /// </param>
+    public UpdateAvailableWindow(
+        ReleaseInfo release, UpdateService service, bool showReleaseNotes = true,
+        bool wasSkipped = false)
     {
         InitializeComponent();
         _release = release;
         _service = service;
 
-        Title = LocalizationManager.T("Update.NewVersionAvailable");
-        HeadingText.Text = LocalizationManager.T("Update.NewVersionAvailable");
+        // Issue #139 (1.0.1.84): первичный размер ограничиваем ДО показа окна —
+        // иначе первый кадр мог открыться шире рабочей области и обрезаться
+        // справа. На этом этапе HWND ещё нет, поэтому берётся рабочая область
+        // основного монитора; после создания HWND (SourceInitialized, до первого
+        // рендера) лимиты уточняются по монитору владельца.
+        ApplyWorkAreaLimits(IntPtr.Zero);
+
+        // Issue #139 (1.0.1.84): после создания HWND уточняем максимальные
+        // габариты рабочей областью и запрещаем изменение размера за границы.
+        SourceInitialized += OnSourceInitialized;
+
+        // Issue #116 (1.0.1.82): когда файл ещё не скачан, заголовок уточняет,
+        // что версия будет именно загружена; для готового файла — прежний текст.
+        var readyToInstall = _service.IsReadyFor(release);
+        var headingKey = readyToInstall
+            ? "Update.NewVersionAvailable"
+            : "Update.NewVersionAvailableForDownload";
+        Title = LocalizationManager.T(headingKey);
+        HeadingText.Text = LocalizationManager.T(headingKey);
+        // Issue #129: при включённом «Считать версию прошлой» подпись текущей версии
+        // показывает реальную сборку и эффективную (понижённую) версию.
         CurrentVersionText.Text = string.Format(
-            LocalizationManager.T("Update.CurrentVersion"), VersionInfo.Display());
+            LocalizationManager.T("Update.CurrentVersion"),
+            EffectiveVersionService.FormatVersionForDisplay(
+                VersionInfo.Display(),
+                EffectiveVersionService.CurrentForUpdates,
+                LocalizationManager.T("Common.VersionEffective")));
         NewVersionText.Text = string.Format(
             LocalizationManager.T("Update.NewVersion"), NormalizeTag(release.TagName));
-        WhatsNewLabel.Text = LocalizationManager.T("Update.WhatsNew");
-        // Текст «Что нового» рендерим как markdown со стилями (заголовки, жирный,
-        // списки и т.п.). При отсутствии описания показываем обычный текст-заглушку.
-        var body = string.IsNullOrWhiteSpace(release.Body)
-            ? LocalizationManager.T("Update.NoDescription")
-            : release.Body;
-        BodyViewer.Document = MarkdownRenderer.ToFlowDocument(body);
+
+        // Issue #155: при повторной ручной проверке пропущенного релиза поясняем,
+        // что версию можно обновить или пропустить снова.
+        if (wasSkipped)
+        {
+            SkippedHintText.Text = LocalizationManager.T("Update.SkippedHint");
+            SkippedHintText.Visibility = Visibility.Visible;
+        }
+
+        // Issue #116 (1.0.1.82): ссылка «Что нового» открывает стандартный диалог
+        // изменений новой версии. Нужна в ручных режимах, где блок описания скрыт.
+        WhatsNewLinkText.Text = LocalizationManager.T("Update.WhatsNewLink");
+        WhatsNewLink.Visibility = showReleaseNotes ? Visibility.Collapsed : Visibility.Visible;
+
+        if (showReleaseNotes)
+        {
+            WhatsNewLabel.Text = LocalizationManager.T("Update.WhatsNew");
+            // Текст «Что нового» рендерим как markdown со стилями (заголовки, жирный,
+            // списки и т.п.). При отсутствии описания показываем обычный текст-заглушку.
+            var body = string.IsNullOrWhiteSpace(release.Body)
+                ? LocalizationManager.T("Update.NoDescription")
+                : release.Body;
+            BodyViewer.Document = MarkdownRenderer.ToFlowDocument(body);
+        }
+        else
+        {
+            // Issue #116: в ручных режимах блок «Что нового» не показываем вовсе —
+            // подпись и описание скрыты, пустого места не остаётся (SizeToContent
+            // пересчитает высоту окна по фактическому содержимому).
+            WhatsNewLabel.Visibility = Visibility.Collapsed;
+            BodyViewer.Visibility = Visibility.Collapsed;
+        }
 
         // На старте главного окна ещё нет, и первым MainWindow становится само это
         // окно: присваивание Owner самому себе бросает ArgumentException. Без
@@ -64,7 +139,25 @@ public partial class UpdateAvailableWindow : Window
             WindowStartupLocation = WindowStartupLocation.CenterScreen;
         }
 
-        Loaded += (_, _) => DownloadButton.Focus();
+        // Issue #116 (v1.0.1.58): если файл обновления уже скачан в фоне (режим
+        // «Загружать с предложением установки»), кнопка сразу применяет готовый
+        // файл по логике автообновления. С 17.11.2026 её подпись тоже «Обновить».
+        InstallButton.Visibility = readyToInstall ? Visibility.Visible : Visibility.Collapsed;
+        DownloadButton.Visibility = readyToInstall ? Visibility.Collapsed : Visibility.Visible;
+        InstallButton.IsDefault = readyToInstall;
+        DownloadButton.IsDefault = !readyToInstall;
+
+        // Issue #139 (1.0.1.95): размер вычисляем явно ДО первого показа, чтобы окно
+        // не «прыгало» (issue #116) и не обрезалось снизу после переноса кнопок.
+        ApplyExplicitSize();
+
+        Loaded += (_, _) =>
+        {
+            // Повторный расчёт после применения шаблонов/стилей уточняет неклиентскую
+            // область; значения совпадают с первичными, поэтому скачка нет.
+            ApplyExplicitSize();
+            (readyToInstall ? InstallButton : DownloadButton).Focus();
+        };
 
         // Закрытие окна по Esc (issue #371): единообразно с остальными окнами приложения
         // (ActualReleasesWindow и др.). Во время скачивания окно не закрывается — как и
@@ -89,30 +182,323 @@ public partial class UpdateAvailableWindow : Window
         Close();
     }
 
-    /// <summary>
-    /// Навешиваем перехватчик Win32-сообщений сразу после инициализации окна,
-    /// чтобы жёстко зафиксировать его размер независимо от кастомного Window-Chrome
-    /// (MaterialDesignThemes обходит ResizeMode="NoResize").
-    /// </summary>
-    protected override void OnSourceInitialized(EventArgs e)
-    {
-        base.OnSourceInitialized(e);
-        var handle = new WindowInteropHelper(this).Handle;
-        if (handle != IntPtr.Zero)
-            HwndSource.FromHwnd(handle)?.AddHook(WndProc);
-    }
-
     /// <summary>Обрезает ведущий символ «v» у тега версии для отображения.</summary>
     private static string NormalizeTag(string tag) =>
         !string.IsNullOrEmpty(tag) && (tag[0] == 'v' || tag[0] == 'V') ? tag.Substring(1) : tag;
 
     /// <summary>
-    /// «Скачать»: скрываем предложение, показываем прогресс и запускаем загрузку.
+    /// Issue #139 (1.0.1.84): окно уже имеет HWND — ограничиваем максимальные габариты
+    /// рабочей областью монитора и подключаем хук оконных сообщений, запрещающий
+    /// изменение размера за границы.
+    /// </summary>
+    private void OnSourceInitialized(object? sender, EventArgs e)
+    {
+        var handle = new WindowInteropHelper(this).Handle;
+        _windowHandle = handle;
+
+        // Issue #139 (1.0.1.84): лимиты выставляем до подключения хука и до
+        // первого рендера — HWND уже есть, можно взять монитор владельца.
+        ApplyWorkAreaLimits(handle);
+        // Issue #139 (1.0.1.95): уточняем явный размер по фактическому монитору
+        // владельца и его DPI.
+        ApplyExplicitSize();
+
+        if (handle != IntPtr.Zero && HwndSource.FromHwnd(handle) is { } source)
+            source.AddHook(OnWindowMessage);
+    }
+
+    /// <summary>
+    /// Issue #139 (1.0.1.84): окно подгоняется под содержимое (<c>SizeToContent</c>),
+    /// но не должно выходить за рабочую область с учётом масштаба и отступов.
+    /// Рабочая область берётся по монитору владельца (многомониторные конфигурации);
+    /// значения политики всегда исходные, поэтому повторный вызов не «залипает»
+    /// на уменьшенных лимитах.
+    /// </summary>
+    /// <param name="handle">HWND окна (0 до создания источника — тогда используется
+    /// монитор владельца или основная рабочая область).</param>
+    private void ApplyWorkAreaLimits(IntPtr handle)
+    {
+        var (workAreaWidth, workAreaHeight) = GetWorkAreaDip(handle);
+        var clamped = UpdateDialogSizePolicy.Clamp(
+            UpdateDialogSizePolicy.MaxWidth,
+            UpdateDialogSizePolicy.MaxHeight,
+            workAreaWidth,
+            workAreaHeight);
+        MaxWidth = clamped.Width;
+        // Issue #139 (1.0.1.95): MinHeight не должен оказаться больше рассчитанного
+        // MaxHeight (крошечный экран) — иначе окно нельзя корректно ограничить.
+        MinHeight = Math.Min(UpdateDialogSizePolicy.MinHeight, clamped.Height);
+        MaxHeight = clamped.Height;
+    }
+
+    /// <summary>
+    /// Issue #139 (1.0.1.84): рабочая область монитора в DIP. Сначала пробуем
+    /// монитор владельца/окна (<see cref="System.Windows.Forms.Screen.FromHandle"/>,
+    /// учитывает многомониторные конфигурации), переводим физические пиксели в DIP
+    /// через масштаб окна. Если HWND/монитор недоступен — рабочая область основного
+    /// монитора (<see cref="SystemParameters.WorkArea"/>, уже в DIP).
+    /// </summary>
+    private (double Width, double Height) GetWorkAreaDip(IntPtr handle)
+    {
+        try
+        {
+            if (handle == IntPtr.Zero && Owner is { } owner)
+                handle = new WindowInteropHelper(owner).Handle;
+
+            if (handle != IntPtr.Zero)
+            {
+                var area = System.Windows.Forms.Screen.FromHandle(handle).WorkingArea;
+                if (area.Width > 0 && area.Height > 0)
+                {
+                    var dpi = VisualTreeHelper.GetDpi(this);
+                    var scaleX = dpi.DpiScaleX > 0 ? dpi.DpiScaleX : 1.0;
+                    var scaleY = dpi.DpiScaleY > 0 ? dpi.DpiScaleY : 1.0;
+                    return (area.Width / scaleX, area.Height / scaleY);
+                }
+            }
+        }
+        catch
+        {
+            // Сбой определения монитора не должен ломать показ диалога —
+            // ниже используем рабочую область основного монитора.
+        }
+
+        var workArea = SystemParameters.WorkArea;
+        return (workArea.Width, workArea.Height);
+    }
+
+    /// <summary>
+    /// Issue #139 (1.0.1.95): явный размер окна вместо <c>SizeToContent</c> по обеим
+    /// осям. Порядок важен:
+    /// <list type="number">
+    /// <item>ширина измеряется при неограниченной доступной ширине и клампится
+    /// политикой в <c>[MinWidth, min(MaxWidth, WorkArea − margin)]</c>;</item>
+    /// <item>высота измеряется уже при итоговой ширине — <c>WrapPanel</c> переносит
+    /// кнопки так же, как при реальной раскладке, поэтому вторая строка учитывается;</item>
+    /// <item>высота клампится в <c>[MinHeight, min(MaxHeight, WorkArea − margin)]</c>.
+    /// Если содержимое всё равно выше, прокручивается только тело
+    /// (<c>ScrollViewer</c> в разметке), а панель кнопок остаётся доступной.</item>
+    /// </list>
+    /// Расчёты выполняет чистая <see cref="UpdateDialogSizePolicy"/>, чтобы WPF и
+    /// Avalonia давали одинаковый результат.
+    /// </summary>
+    private void ApplyExplicitSize()
+    {
+        if (Content is not FrameworkElement content)
+            return;
+
+        try
+        {
+            var (workWidth, workHeight) = GetWorkAreaDip(_windowHandle);
+
+            // 1. Желаемая ширина по содержимому (без переноса текста по бесконечности
+            //    окно не «раздувается» — политика клампит до MaxWidth).
+            content.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+            var width = UpdateDialogSizePolicy.Clamp(
+                content.DesiredSize.Width + ChromeWidth(), 0, workWidth, 0).Width;
+
+            // 2. Желаемая высота при итоговой ширине: WrapPanel уже переносит кнопки.
+            var contentWidth = Math.Max(0, width - ChromeWidth());
+            content.Measure(new Size(contentWidth, double.PositiveInfinity));
+            var height = UpdateDialogSizePolicy.ClampWindowHeight(
+                content.DesiredSize.Height + ChromeHeight(), workHeight);
+
+            if (double.IsNaN(Width) || Math.Abs(Width - width) > 0.5)
+                Width = width;
+            if (double.IsNaN(Height) || Math.Abs(Height - height) > 0.5)
+                Height = height;
+
+            UpdateLayout();
+
+            // Issue #139 (1.0.1.102): полоса прокрутки — только при реальном
+            // переполнении. Решение принимается после прохода раскладки и повторно
+            // проверяется, когда ширина тела уже учитывает ширину полосы.
+            UpdateVerticalScrollBarPolicy();
+            UpdateLayout();
+            StabilizeVerticalScrollBar();
+        }
+        catch
+        {
+            // Сбой измерения не должен ломать диалог: окно останется в текущем размере.
+        }
+    }
+
+    /// <summary>
+    /// Issue #139 (1.0.1.102): включает вертикальную полосу прокрутки тела диалога
+    /// только тогда, когда содержимое реально не помещается в доступную высоту.
+    /// Ширина измеряется с резервом под полосу
+    /// (<see cref="UpdateDialogSizePolicy.MeasureContentWidth"/>), поэтому после её
+    /// появления текст не начинает переноситься заново и высота не растёт
+    /// (нет обратной связи «полоса → уменьшение ширины → перенос → рост высоты»).
+    /// Панель кнопок закреплена в <see cref="DockPanel"/> снизу и в прокрутке не
+    /// участвует — она всегда видна.
+    /// </summary>
+    private void UpdateVerticalScrollBarPolicy()
+    {
+        if (ContentScroller.Content is not FrameworkElement body)
+            return;
+
+        try
+        {
+            var scrollBarWidth = SystemParameters.VerticalScrollBarWidth > 0
+                ? SystemParameters.VerticalScrollBarWidth
+                : UpdateDialogSizePolicy.DefaultScrollBarWidth;
+
+            // Ширина тела без полосы: после раскладки — фактическая, до показа —
+            // из рассчитанной ширины окна и отступов DockPanel.
+            var bodyWidth = ContentScroller.ActualWidth;
+            if (bodyWidth <= 0 && Content is FrameworkElement root && root.ActualWidth > 0)
+                bodyWidth = root.ActualWidth - 2 * BodyMargin;
+            if (bodyWidth <= 0 && !double.IsNaN(Width) && Width > 0)
+                bodyWidth = Width - ChromeWidth() - 2 * BodyMargin;
+            if (bodyWidth <= 0)
+                return;
+
+            var viewportHeight = ContentScroller.ViewportHeight;
+            if (viewportHeight <= 0)
+            {
+                var windowHeight = !double.IsNaN(Height) && Height > 0 ? Height : MaxHeight;
+                var clientHeight = Math.Max(0, windowHeight - ChromeHeight());
+                viewportHeight = UpdateDialogSizePolicy.MeasureContentHeight(
+                    clientHeight,
+                    verticalPadding: 2 * BodyMargin,
+                    buttonPanelHeight: VisibleButtonPanelHeight(bodyWidth),
+                    buttonGap: ButtonGap);
+            }
+
+            // Сначала измеряем при полной ширине: если помещается — полосы нет.
+            body.Measure(new Size(bodyWidth, double.PositiveInfinity));
+            var contentHeight = body.DesiredSize.Height;
+
+            var show = UpdateDialogSizePolicy.ShouldShowVerticalScrollBar(
+                contentHeight, viewportHeight);
+
+            if (show)
+            {
+                // Полоса нужна — повторно измеряем уже с её шириной, чтобы перенос
+                // текста соответствовал реальной ширине и решение было устойчивым.
+                var measureWidth = UpdateDialogSizePolicy.MeasureContentWidth(
+                    bodyWidth, scrollBarVisible: true, scrollBarWidth);
+                body.Measure(new Size(measureWidth, double.PositiveInfinity));
+                show = UpdateDialogSizePolicy.ShouldShowVerticalScrollBar(
+                    body.DesiredSize.Height, viewportHeight);
+            }
+
+            ContentScroller.VerticalScrollBarVisibility =
+                show ? ScrollBarVisibility.Auto : ScrollBarVisibility.Disabled;
+        }
+        catch
+        {
+            // Сбой измерения не должен скрывать содержимое: оставляем текущую политику.
+        }
+    }
+
+    /// <summary>
+    /// Высота видимой нижней панели кнопок при заданной ширине, DIP. Панель
+    /// измеряется тем же <c>WrapPanel</c>, поэтому учитывается перенос кнопок.
+    /// </summary>
+    private double VisibleButtonPanelHeight(double availableWidth)
+    {
+        FrameworkElement? panel =
+            OfferPanel.Visibility == Visibility.Visible ? OfferButtonsPanel :
+            RestartPanel.Visibility == Visibility.Visible ? RestartButtonsPanel :
+            null;
+
+        if (panel is null || panel.Visibility != Visibility.Visible)
+            return 0;
+
+        panel.Measure(new Size(Math.Max(0, availableWidth), double.PositiveInfinity));
+        return panel.DesiredSize.Height;
+    }
+
+    /// <summary>
+    /// Issue #139 (1.0.1.102): финальная проверка после прохода раскладки. Если
+    /// полоса включена, но фактическая высота содержимого уже помещается в viewport
+    /// (например, полоса сама спровоцировала лишний перенос), она выключается —
+    /// это разрывает обратную связь и не оставляет «пустую» полосу в обычном окне.
+    /// </summary>
+    private void StabilizeVerticalScrollBar()
+    {
+        if (ContentScroller.VerticalScrollBarVisibility != ScrollBarVisibility.Auto)
+            return;
+
+        if (ContentScroller.ExtentHeight <= 0 || ContentScroller.ViewportHeight <= 0)
+            return;
+
+        if (!UpdateDialogSizePolicy.ShouldShowVerticalScrollBar(
+                ContentScroller.ExtentHeight, ContentScroller.ViewportHeight))
+        {
+            ContentScroller.VerticalScrollBarVisibility = ScrollBarVisibility.Disabled;
+        }
+    }
+
+    /// <summary>
+    /// Ширина неклиентской области окна (рамка), DIP. После показа известна точно
+    /// как разница между габаритом окна и клиентской шириной; до показа — по
+    /// системным метрикам, без «пикселей на глаз».
+    /// </summary>
+    private double ChromeWidth()
+    {
+        if (Content is FrameworkElement content && ActualWidth > 0 && content.ActualWidth > 0)
+            return Math.Max(0, ActualWidth - content.ActualWidth);
+        return 2 * SystemParameters.ResizeFrameVerticalBorderWidth;
+    }
+
+    /// <summary>
+    /// Высота неклиентской области окна (заголовок + рамка), DIP. После показа —
+    /// точная разница габарита и клиентской высоты; до показа — системные метрики.
+    /// </summary>
+    private double ChromeHeight()
+    {
+        if (Content is FrameworkElement content && ActualHeight > 0 && content.ActualHeight > 0)
+            return Math.Max(0, ActualHeight - content.ActualHeight);
+        return SystemParameters.WindowCaptionHeight
+               + 2 * SystemParameters.ResizeFrameHorizontalBorderHeight;
+    }
+
+    /// <summary>
+    /// Issue #139 (1.0.1.84): на <c>WM_NCHITTEST</c> попадание на границу окна
+    /// трактуем как клиентскую область. Иначе при <c>SizeToContent="WidthAndHeight"</c>
+    /// и <c>ResizeMode="NoResize"</c> перетаскивание границы уменьшало ширину, а
+    /// содержимое не пересчитывалось и обрезалось справа (оставалась только кнопка
+    /// «Перезапустить»). Заголовок (<c>HTCAPTION</c>) не блокируется — окно
+    /// по-прежнему можно перемещать.
+    /// </summary>
+    private IntPtr OnWindowMessage(
+        IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+    {
+        if (msg != WmNcHitTest)
+            return IntPtr.Zero;
+
+        // Младшее слово lParam — код HT* (WinUser.h).
+        var hitTestCode = unchecked((short)(lParam.ToInt64() & 0xFFFF));
+        if (!UpdateDialogSizePolicy.ShouldBlockResize(
+                hitTestCode,
+                // Issue #139 (1.0.1.95): SizeToContent больше не используется, но
+                // размер по-прежнему вычисляется явно и не пересчитывается при
+                // перетаскивании границы — блокировка HT* сохраняется.
+                sizeToContent: true,
+                ResizeMode == ResizeMode.NoResize))
+        {
+            return IntPtr.Zero;
+        }
+
+        handled = true;
+        return new IntPtr(UpdateDialogSizePolicy.HtClient);
+    }
+
+    /// <summary>
+    /// «Обновить»: скрываем предложение, показываем прогресс и запускаем загрузку.
     /// По завершении загрузки остаёмся в этом же окне и спрашиваем, как применить обновление.
     /// </summary>
     private async void OnDownloadClick(object sender, RoutedEventArgs e)
     {
+        // Issue #155: пользователь явно выбрал обновление — пропуск этой версии
+        // больше не должен скрывать её от фоновых проверок.
+        _service.ClearSkippedVersion();
+
         DownloadButton.IsEnabled = false;
+        SkipVersionButton.IsEnabled = false;
         CancelButton.IsEnabled = false;
         OfferPanel.Visibility = Visibility.Collapsed;
         ProgressPanel.Visibility = Visibility.Visible;
@@ -199,6 +585,30 @@ public partial class UpdateAvailableWindow : Window
         });
     }
 
+    /// <summary>
+    /// Клик по ссылке «Что нового» (issue #116, 1.0.1.82): открывает стандартный
+    /// диалог изменений новой версии с телом её GitHub-релиза.
+    /// </summary>
+    private void OnWhatsNewLinkClick(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var settings = AppServices.GetRequiredService<IInfobaseRepository>().LoadSettings();
+            var dialog = new WhatsNewWindow(
+                settings,
+                NormalizeTag(_release.TagName),
+                _release.Body)
+            {
+                Owner = this
+            };
+            dialog.ShowDialog();
+        }
+        catch (Exception ex)
+        {
+            LogDiagnostic("Не удалось открыть «Что нового»: " + ex.Message);
+        }
+    }
+
     /// <summary>«Перезапустить сейчас»: применяем обновление с перезапуском и закрываем приложение.</summary>
     private void OnRestartNowClick(object sender, RoutedEventArgs e)
     {
@@ -212,6 +622,41 @@ public partial class UpdateAvailableWindow : Window
         UpdateAfterCloseButton.IsEnabled = false;
 
         if (!_service.ApplyRestartNow(_targetExe, _newExe))
+        {
+            ShowError(LocalizationManager.T("Update.InstallFailed"));
+            return;
+        }
+
+        // Обновление запланировано: помощник заменит файл сам, temp не удалять.
+        _applyScheduled = true;
+
+        // Помощник уже запущен. Показываем подтверждение и через короткую паузу закрываем
+        // приложение, чтобы exe освободился и был заменён, а новое приложение запустилось.
+        ShowDonePhase(LocalizationManager.T("Update.RestartPrompt"));
+        var timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1.5) };
+        timer.Tick += (_, _) =>
+        {
+            timer.Stop();
+            _service.ShutdownNow();
+        };
+        timer.Start();
+    }
+
+    /// <summary>
+    /// «Установить» (issue #116, v1.0.1.58): применяет уже скачанный в фоне файл
+    /// обновления по существующей логике автообновления (помощник замены exe,
+    /// маркер pending_update.json), затем закрывает приложение для перезапуска.
+    /// </summary>
+    private void OnInstallClick(object sender, RoutedEventArgs e)
+    {
+        // Issue #155: явное обновление снимает пропуск версии.
+        _service.ClearSkippedVersion();
+
+        InstallButton.IsEnabled = false;
+        SkipVersionButton.IsEnabled = false;
+        CancelButton.IsEnabled = false;
+
+        if (!_service.ApplyReadyInstall(_release))
         {
             ShowError(LocalizationManager.T("Update.InstallFailed"));
             return;
@@ -291,37 +736,13 @@ public partial class UpdateAvailableWindow : Window
     }
 
     /// <summary>
-    /// Принудительно пересчитывает размер окна по содержимому текущего этапа
-    /// (issue #157). WPF не всегда пересобирает окно с <c>SizeToContent="Height"</c>
-    /// после изменения <c>Visibility</c> блоков (предложение → скачивание → применение →
-    /// ошибка), поэтому сбрасываем авто-подбор в Manual, заново меряем содержимое и
-    /// возвращаем обратно. Так окно каждый раз подстраивается именно под текущий этап:
-    /// высота не «застревает» от длинного описания изменений или от предыдущего диалога,
-    /// а прогресс-бар и кнопки не обрезаются и не остаётся пустоты снизу.
+    /// Пересчитывает размер окна после смены этапа (Offer → Progress → Restart →
+    /// Done → Error). Issue #139 (1.0.1.95): высота считается явно по фактическому
+    /// содержимому при текущей ширине, поэтому второй строке кнопок <c>WrapPanel</c>
+    /// всегда хватает места. Ручного сброса в <c>SizeToContent.Manual</c> нет —
+    /// окно не «прыгает» после первого показа (issue #116).
     /// </summary>
-    private void RefreshWindowSize()
-    {
-        try
-        {
-            if (!IsLoaded)
-                return;
-
-            // Сброс в Manual (авто-подбор выключен) и принудительный перерасчёт заставляют
-            // окно заново измерить содержимое текущего этапа, после чего возвращаем
-            // авто-подбор высоты.
-            SizeToContent = SizeToContent.Manual;
-            InvalidateMeasure();
-            UpdateLayout();
-
-            SizeToContent = SizeToContent.Height;
-            InvalidateMeasure();
-            UpdateLayout();
-        }
-        catch
-        {
-            // Сбой пересчёта размера не должен ломать диалог.
-        }
-    }
+    private void RefreshWindowSize() => ApplyExplicitSize();
 
     /// <summary>
     /// Записывает диагностическую информацию об ошибках обновления во временный файл
@@ -345,139 +766,39 @@ public partial class UpdateAvailableWindow : Window
         }
     }
 
+    /// <summary>
+    /// «Пропустить эту версию» (issue #116): версия запоминается в настройках и не
+    /// будет предлагаться (ни в диалоге, ни ссылкой «Обновить» в подвале), пока не
+    /// выйдет более новая версия.
+    /// </summary>
+    private void OnSkipVersionClick(object sender, RoutedEventArgs e)
+    {
+        _service.SkipVersion(_release);
+        // Issue #129: «Пропустить версию» — единственный сценарий, когда скачанный
+        // файл этой версии больше не нужен; убираем его и маркер кэша.
+        UpdateDownloadCache.DeleteCachedFile(_service.GetUpdateDownloadTargetPath(_release));
+        Close();
+    }
+
     private void OnCancelClick(object sender, RoutedEventArgs e) => Close();
 
     /// <summary>
     /// Окно закрыто без применения обновления («Отмена», крестик, закрытие на этапе
-    /// перезапуска): скачанный временный файл удаляется. Раньше он оставался в %TEMP%,
-    /// занимал десятки МБ и участвовал в «мгновенных» докачках со смешанными байтами
-    /// разных версий (issue #302).
+    /// перезапуска). Issue #129: ПОЛНЫЙ скачанный файл НЕ удаляется — при следующем
+    /// запуске он переиспользуется (<see cref="UpdateDownloadCache"/>), поэтому
+    /// повторной загрузки нет. Удаляется только неполный/битый файл; при «Пропустить
+    /// версию» файл убирается явно в <see cref="OnSkipVersionClick"/>.
     /// </summary>
     protected override void OnClosed(EventArgs e)
     {
         base.OnClosed(e);
         if (!_applyScheduled && _newExe is not null)
         {
-            try { File.Delete(_newExe); } catch { /* не критично */ }
+            if (!UpdateDownloadCache.IsComplete(_newExe, _release.AssetSize))
+                UpdateDownloadCache.DeleteCachedFile(_newExe);
             _newExe = null;
         }
     }
 
-    private const int WmGetMinMaxInfo = 0x0024;
-    private const int WmSizing = 0x0214;
-
-    // Ориентиры сторон для WM_SIZING.
-    private const int WmszLeft = 1;
-    private const int WmszRight = 2;
-    private const int WmszBottomRight = 8;
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct PoINT { public int X; public int Y; }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct MinMaxInfo
-    {
-        public PoINT Reserved;
-        public PoINT MaxSize;
-        public PoINT MaxPosition;
-        public PoINT MinTrackSize;
-        public PoINT MaxTrackSize;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct RECT
-    {
-        public int Left;
-        public int Top;
-        public int Right;
-        public int Bottom;
-    }
-
-    /// <summary>
-    /// Возвращает фиксированную ширину окна в DIP (device-independent units), которую
-    /// нельзя изменить мышью. До первой реальной отрисовки берём значение из свойства
-    /// <see cref="Window.Width"/>, иначе — фактическую ширину окна.
-    /// </summary>
-    private double FixedWidthDips
-    {
-        get
-        {
-            var w = ActualWidth;
-            return w > 0 ? w : Width;
-        }
-    }
-
-    /// <summary>
-    /// Текущий DPI-масштаб окна по горизонтали (1.0 = 100%). WPF измеряет размеры
-    /// (<see cref="Window.Width"/>, <see cref="FrameworkElement.ActualWidth"/>) в DIP,
-    /// а Win32-структуры <see cref="MinMaxInfo"/> и <see cref="RECT"/> (WM_GETMINMAXINFO,
-    /// WM_SIZING) оперируют физическими пикселями экрана.
-    /// </summary>
-    private double DpiScaleX
-    {
-        get
-        {
-            var source = PresentationSource.FromVisual(this);
-            return source?.CompositionTarget?.TransformToDevice.M11 ?? 1.0;
-        }
-    }
-
-    /// <summary>
-    /// Фиксированная ширина окна в физических пикселях — то значение, которое надо
-    /// подставлять в Win32-структуры MINMAXINFO/RECT. Без перевода DIP→px при масштабе
-    /// Windows 125%/150%/200% ширина принудительно сжималась до Width/Dpi (например
-    /// 680/1.5 ≈ 453 DIP): окно становилось узким как у диалога сообщения (~440),
-    /// и кнопки/прогресс-бар выходили за его правый край (issue #157).
-    /// </summary>
-    private int FixedWidthPx => (int)Math.Round(FixedWidthDips * DpiScaleX);
-
-    /// <summary>
-    /// Перехватывает WM_GETMINMAXINFO и WM_SIZING, жёстко фиксируя ширину окна. Это
-    /// блокирует «схлопывание» окна при перетаскивании правой/левой границы, которое
-    /// обходит ResizeMode="NoResize" из-за кастомного Window-Chrome MaterialDesign
-    /// (issue #162). Высоту не ограничиваем — её подстраивает SizeToContent="Height".
-    /// В Win32-структуры подставляется ширина в физических пикселях (с учётом DPI),
-    /// иначе при масштабе экрана >100% окно принудительно сужалось и обрезало контент.
-    /// </summary>
-    private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
-    {
-        switch (msg)
-        {
-            case WmGetMinMaxInfo:
-            {
-                var mmi = Marshal.PtrToStructure<MinMaxInfo>(lParam);
-
-                // Ширина фиксирована: MinTrackSize.X == MaxTrackSize.X == фактической ширине,
-                // поэтому изменение ширины мышью невозможно. Значение в физических пикселях.
-                int w = FixedWidthPx;
-                mmi.MinTrackSize.X = w;
-                mmi.MaxTrackSize.X = w;
-                Marshal.StructureToPtr(mmi, lParam, true);
-                handled = true;
-                break;
-            }
-            case WmSizing:
-            {
-                // Дополнительная защита на случай, если кастомный Chrome инициирует изменение
-                // размера в обход MINMAXINFO: принудительно возвращаем фиксированную ширину
-                // (в физических пикселях, чтобы не сузить окно при масштабе >100%).
-                var rc = Marshal.PtrToStructure<RECT>(lParam);
-                int w = FixedWidthPx;
-                switch (wParam.ToInt32())
-                {
-                    case WmszLeft:
-                        rc.Left = rc.Right - w;
-                        break;
-                    default:
-                        rc.Right = rc.Left + w;
-                        break;
-                }
-                Marshal.StructureToPtr(rc, lParam, true);
-                handled = true;
-                break;
-            }
-        }
-        return IntPtr.Zero;
-    }
 }
 #endif

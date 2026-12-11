@@ -64,15 +64,16 @@ namespace Workspace1C
     }
 
     /// <summary>
-    /// Конвертер локализованного имени поля строки подключения для колонки «Поле»
-    /// предпросмотра (тексты — <c>ConnectionReplace.Fields.*</c>, единая точка — метод
-    /// <see cref="ConnectionReplaceViewModel.FieldDisplayText"/>).
+    /// Конвертер локализованного имени поля в колонке «Поле» предпросмотра:
+    /// имя поля строки подключения (<c>ConnectionReplace.Fields.*</c>; единая точка —
+    /// метод <see cref="ConnectionReplaceViewModel.FieldDisplayText"/>). Принимает строку
+    /// предпросмотра целиком (в XAML — привязка без Path).
     /// </summary>
     public sealed class ConnectionFieldToTextConverter : IValueConverter
     {
         public object Convert(object? value, Type targetType, object? parameter, CultureInfo culture)
-            => value is ConnectionField field
-                ? ConnectionReplaceViewModel.FieldDisplayText(field)
+            => value is ConnectionReplacePreviewRow row
+                ? ConnectionReplaceViewModel.FieldDisplayText(row.Field)
                 : string.Empty;
 
         public object ConvertBack(object? value, Type targetType, object? parameter, CultureInfo culture)

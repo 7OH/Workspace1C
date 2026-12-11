@@ -1,5 +1,6 @@
-#if LINUX
+﻿#if LINUX
 using System;
+using System.Linq;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
@@ -35,13 +36,23 @@ namespace Workspace1C
         public UtilitiesMenuEditorWindow(IUtilitiesMenuLayoutStore? store)
         {
             Title = LocalizationManager.T("Utilities.Editor.Title");
-            Width = 760;
-            Height = 560;
+            Width = 820;
+            // Issue #159 (1.0.1.123): окно растягивается по содержимому
+            // (SizeToContent.Height) — постоянная внешняя прокрутка на Linux исчезает.
+            // MaxHeight/MinHeight уточняются в ApplyWorkAreaLimits по рабочей области;
+            // дерево при длинном списке прокручивается само.
+            SizeToContent = Avalonia.Controls.SizeToContent.Height;
+            // Минимальные размеры (issue #55): при уменьшении окна дерево и панель
+            // операций не сжимаются до обрезки.
+            MinWidth = 640;
+            MinHeight = DialogWorkAreaPolicy.UtilitiesEditor.MinHeight;
             WindowStartupLocation = WindowStartupLocation.CenterOwner;
 
             _vm = new UtilitiesMenuEditorViewModel(store);
             DataContext = _vm;
             Content = BuildLayout();
+            // issue #146 (1.0.1.106): высота окна не должна выходить за рабочую область.
+            ApplyWorkAreaLimits();
 
             if (_vm.Groups.Count > 0)
                 _vm.SelectedGroup = _vm.Groups[0];
@@ -49,6 +60,98 @@ namespace Workspace1C
 
         /// <summary>Компоновка после редактирования (актуальна после «Готово»).</summary>
         public UtilitiesMenuLayout Layout => _vm.Layout;
+
+        /// <summary>
+        /// Issue #159: единая точка открытия редактора для обоих входов — ПКМ по кнопке
+        /// раздела на панели и кнопка «Настроить структуру…» в настройках. Раньше оба
+        /// места глушили исключение пустым <c>catch</c>: падение шаблона или конструктора
+        /// выглядело как «редактор не открывается» без единого сообщения. Теперь ошибка
+        /// пишется в журнал и показывается пользователю, а не пропадает молча.
+        /// </summary>
+        /// <param name="owner">Окно-владелец (может быть null).</param>
+        public static void ShowEditor(Window? owner)
+        {
+            try
+            {
+                var store = AppServices.TryGetService<IUtilitiesMenuLayoutStore>();
+                var window = new UtilitiesMenuEditorWindow(store);
+                if (owner is not null)
+                    window.ShowDialogSync(owner);
+                else
+                    window.ShowDialogSync();
+            }
+            catch (Exception ex)
+            {
+                ReportOpenFailure(ex);
+            }
+        }
+
+        /// <summary>
+        /// Issue #159: ошибка открытия редактора не теряется — пишется в журнал
+        /// (<see cref="IAppLogger"/>) и показывается диалогом. В сообщении есть тип и
+        /// текст исключения, поэтому причину видно без отладчика.
+        /// </summary>
+        internal static void ReportOpenFailure(Exception ex)
+        {
+            try
+            {
+                AppServices.TryGetService<IAppLogger>()?.Error(
+                    "Не удалось открыть редактор меню «Утилиты»", ex);
+            }
+            catch
+            {
+                // Журнал — вспомогательная возможность; показ ошибки важнее.
+            }
+
+            try
+            {
+                var message = string.Format(
+                    LocalizationManager.T("Utilities.Editor.OpenFailed"),
+                    ex.GetType().Name + ": " + ex.Message);
+                AppServices.TryGetService<IDialogService>()?.ShowError(
+                    message, LocalizationManager.T("Utilities.Editor.OpenFailedTitle"));
+            }
+            catch
+            {
+                // Диалог недоступен (например, приложение уже закрывается) —
+                // ошибка к этому моменту уже записана в журнал.
+            }
+        }
+
+        /// <summary>
+        /// Issue #146 (1.0.1.118): рекомендованные размеры окна берутся из профиля
+        /// <see cref="DialogWorkAreaPolicy.UtilitiesEditor"/> — высота 660 DIP помещает
+        /// пояснение без прокрутки, а на маленьком экране клампится по рабочей области
+        /// (прокрутка остаётся аварийным вариантом).
+        /// Issue #159: расчёт обёрнут в <c>try/catch</c> — у ещё не показанного окна
+        /// <see cref="Window.Screens"/> может быть недоступен, и сбой геометрии не должен
+        /// мешать открытию редактора (smoke-тест конструирования окна без показа).
+        /// </summary>
+        private void ApplyWorkAreaLimits()
+        {
+            try
+            {
+                var screen = Screens.ScreenFromWindow(this) ?? Screens.Primary;
+                if (screen is null)
+                    return;
+                var dipHeight = screen.WorkingArea.Height / screen.Scaling;
+                var size = DialogWorkAreaPolicy.Recommend(
+                    DialogWorkAreaPolicy.UtilitiesEditor,
+                    dipHeight);
+                // Issue #159: высота — по содержимому (SizeToContent.Height), поэтому
+                // Height не задаём. MaxHeight клампится по рабочей области, MinHeight
+                // не превышает её. Дерево получает собственный предел и прокручивается
+                // внутри, а не растягивает окно за экран.
+                MaxHeight = size.MaxHeight;
+                MinHeight = size.MinHeight;
+                _tree.MaxHeight = Math.Max(200, size.MaxHeight - 190);
+            }
+            catch
+            {
+                // Геометрия — вспомогательная возможность: окно откроется по
+                // содержимому с MinHeight профиля.
+            }
+        }
 
         private Control BuildLayout()
         {
@@ -70,32 +173,54 @@ namespace Workspace1C
             dock.Children.Add(buttons);
 
             // Дерево слева.
+            // Issue #61: заголовок дерева — кисть темы (FormLabelBrush), не фиксированный серый.
             var treeHeader = new TextBlock
             {
                 Text = LocalizationManager.T("Utilities.Editor.TreeHeader"),
-                Foreground = new SolidColorBrush(Color.Parse("#94A3B8")),
                 Margin = new Thickness(4, 4, 4, 8)
             };
+            ThemeBrushes.Bind(treeHeader, TextBlock.ForegroundProperty, "FormLabelBrush");
             DockPanel.SetDock(treeHeader, Dock.Top);
             dock.Children.Add(treeHeader);
+
+            // Issue #159 (1.0.1.128): дерево и панель операций — в Grid с фиксированными
+            // колонками. Раньше дерево было доковано влево (DockPanel по умолчанию
+            // Dock.Left), и его ширина равнялась желаемой ширине содержимого: при
+            // раскрытии группы список «прыгал» по ширине. В звёздной колонке ширина
+            // дерева определяется окном, а не раскрытыми узлами.
+            var grid = new Grid
+            {
+                ColumnDefinitions = new ColumnDefinitions("*,12,260")
+            };
 
             var treeBorder = new Border
             {
                 Background = TryBrush("CardBackgroundBrush"),
                 BorderBrush = TryBrush("BorderColorBrush"),
                 BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(6),
+                CornerRadius = new CornerRadius(8),
                 Padding = new Thickness(4),
-                Margin = new Thickness(0, 0, 12, 0)
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                VerticalAlignment = VerticalAlignment.Stretch
             };
-            dock.Children.Add(treeBorder);
-
             BuildTree();
             treeBorder.Child = _tree;
+            Grid.SetColumn(treeBorder, 0);
+            grid.Children.Add(treeBorder);
 
-            // Правая панель операций.
-            var panel = BuildOperationsPanel();
-            dock.Children.Add(panel);
+            // Правая колонка (issue #146, 1.0.1.118): пояснение — последний элемент
+            // прокручиваемого содержимого, сразу за панелью операций (см. BuildOperationsPanel).
+            // Пустого места перед пояснением нет; прокрутка — только аварийный режим.
+            var right = new ScrollViewer
+            {
+                Content = BuildOperationsPanel(),
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled
+            };
+            Grid.SetColumn(right, 2);
+            grid.Children.Add(right);
+
+            dock.Children.Add(grid);
 
             return dock;
         }
@@ -103,6 +228,13 @@ namespace Workspace1C
         private void BuildTree()
         {
             _tree.ItemsSource = _vm.Roots;
+            // Issue #159 (1.0.1.127): горизонтальная прокрутка выключена — при
+            // раскрытии групп список больше не «скачет» по ширине из-за появившейся
+            // горизонтальной полосы; длинные подписи обрезаются внутри строки.
+            ScrollViewer.SetHorizontalScrollBarVisibility(_tree, ScrollBarVisibility.Disabled);
+            // Issue #159 (1.0.1.128): дерево растягивается по родительской колонке —
+            // его ширина не зависит от раскрытых узлов.
+            _tree.HorizontalAlignment = HorizontalAlignment.Stretch;
             _tree.SelectionMode = SelectionMode.Single;
             _tree.ItemTemplate = new FuncTreeDataTemplate(
                 typeof(UtilitiesMenuNodeItem),
@@ -130,28 +262,88 @@ namespace Workspace1C
             // (CanToggleVisibility=false) — чекбокс отключён, менять можно только
             // местоположение.
             check.Bind(CheckBox.IsEnabledProperty, new Binding("CanToggleVisibility"));
-            var icon = IconHelper.MakeIcon(node.DisplayIconKey, 16, "TextPrimaryBrush");
+            // Issue #159 (1.0.1.121): DisplayIconKey — PackIcon-имя каталога («Folder»,
+            // «Sync», …), а IconHelper ждёт ключ геометрии Icon*; неизвестный ключ
+            // резолвился в запасную «папку», и у всех узлов была одна и та же иконка.
+            // Берём то же разрешение, что меню и WPF (WpfIconGeometryKey), — см.
+            // TrayMenuEditorWindow.Avalonia.cs.
+            var geometryKey = node.DisplayIconGeometryKey;
+            if (string.IsNullOrWhiteSpace(geometryKey))
+                geometryKey = "IconFolder";
+            // Issue #159: цвет — HEX каталога или «@Кисть»; FromSpec разрешает оба и не
+            // падает на неизвестной кисти (в отличие от перегрузки MakeIcon(..., string),
+            // которая трактует «@AccentBrush» как имя ресурса без префикса).
+            var colorSpec = node.DisplayIconColor;
+            var icon = string.IsNullOrWhiteSpace(colorSpec)
+                ? IconHelper.MakeIcon(geometryKey, 16, "TextPrimaryBrush")
+                : IconHelper.MakeIcon(geometryKey, 16, ThemeBrushes.FromSpec(colorSpec));
             if (icon is not null)
             {
                 icon.Margin = new Thickness(4, 0, 0, 0);
                 icon.Bind(Control.IsVisibleProperty, new Binding("HasDisplayIcon"));
             }
-            var title = new TextBlock { Text = node.Title, Margin = new Thickness(6, 0, 0, 0) };
+            var title = new TextBlock
+            {
+                Text = node.Title,
+                Margin = new Thickness(6, 0, 0, 0),
+                // Issue #159 (1.0.1.128): длинная подпись обрезается многоточием,
+                // а не увеличивает измеренную ширину строки и дерева.
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                VerticalAlignment = VerticalAlignment.Center
+            };
             title.Bind(TextBlock.TextProperty, new Binding("Title"));
             var kind = new TextBlock
             {
                 Text = node.KindLabel,
                 FontSize = 11,
                 Margin = new Thickness(8, 0, 0, 0),
-                Foreground = new SolidColorBrush(Color.Parse("#94A3B8"))
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                VerticalAlignment = VerticalAlignment.Center
             };
+            // Issue #61: вторичный текст строки — вторичная кисть темы.
+            ThemeBrushes.Bind(kind, TextBlock.ForegroundProperty, "TextSecondaryBrush");
             kind.Bind(TextBlock.TextProperty, new Binding("KindLabel"));
-            var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 0 };
-            row.Children.Add(check);
+            // Issue #159 (1.0.1.128): колонка заголовка — звёздная, поэтому
+            // TextTrimming работает, а ширина строки не зависит от длины подписи.
+            var content = new Grid
+            {
+                ColumnDefinitions = new ColumnDefinitions("Auto,Auto,*,Auto"),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            Grid.SetColumn(check, 0);
+            content.Children.Add(check);
             if (icon is not null)
-                row.Children.Add(icon);
-            row.Children.Add(title);
-            row.Children.Add(kind);
+            {
+                Grid.SetColumn(icon, 1);
+                content.Children.Add(icon);
+            }
+            Grid.SetColumn(title, 2);
+            content.Children.Add(title);
+            Grid.SetColumn(kind, 3);
+            content.Children.Add(kind);
+
+            // Issue #159 (1.0.1.121): кликабельна вся строка узла, а не только глиф.
+            // Прозрачный фон обязателен для hit-test (прозрачные области StackPanel
+            // событий указателя не получают), Stretch — на всю ширину дерева,
+            // MinHeight — высота строки. Иначе после раскрытия группы приходилось
+            // «попадать в точку» — маленький шеврон.
+            var row = new Border
+            {
+                Background = Brushes.Transparent,
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                MinHeight = 24,
+                Cursor = new Cursor(StandardCursorType.Hand),
+                Child = content
+            };
+            // Issue #159: ПКМ по любому месту строки выделяет узел — как в WPF-дереве,
+            // где выделение по всей строке выполняет сам TreeViewItem.
+            row.PointerPressed += (_, e) =>
+            {
+                if (!e.GetCurrentPoint(row).Properties.IsRightButtonPressed)
+                    return;
+                _tree.SelectedItem = node;
+                e.Handled = true;
+            };
             return row;
         }
 
@@ -173,8 +365,10 @@ namespace Workspace1C
             // Поместить в группу.
             panel.Children.Add(SectionHeader("Utilities.Editor.MoveToGroupHeader", top: 14));
             _groupCombo.ItemsSource = _vm.Groups;
+            // Issue #158: шаблон может быть вызван с null (пустой ComboBox) —
+            // обращаемся к элементу только после проверки.
             _groupCombo.ItemTemplate = new FuncDataTemplate<UtilitiesMenuNodeItem>(
-                (g, _) => new TextBlock { Text = g.GroupLabel });
+                (g, _) => new TextBlock { Text = g?.GroupLabel ?? string.Empty });
             _groupCombo.Bind(SelectingItemsControl.SelectedItemProperty, new Binding("SelectedGroup"));
             var groupRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
             groupRow.Children.Add(_groupCombo);
@@ -186,7 +380,9 @@ namespace Workspace1C
 
             // Иконки.
             panel.Children.Add(SectionHeader("Utilities.Editor.IconHeader", top: 14));
-            _iconCombo.ItemsSource = _vm.CatalogIcons;
+            // issue #146: список с синтетическим слотом текущей иконки узла,
+            // если её ключа нет в каталоге, — поле не показывает чужую иконку.
+            _iconCombo.ItemsSource = _vm.IconOptions;
             _iconCombo.ItemTemplate = new FuncDataTemplate<UtilitiesIconOption>(
                 (o, _) => BuildIconRow(o));
             // В Avalonia нет SelectedValuePath: ключ выбранной иконки пишем в VM вручную.
@@ -194,6 +390,18 @@ namespace Workspace1C
             {
                 if (_iconCombo.SelectedItem is UtilitiesIconOption option)
                     _vm.SelectedIconKey = option.Key;
+            };
+            // issue #146: выбранная в дереве иконка должна отображаться в поле настройки,
+            // даже если её ключа нет в каталоге (тогда это синтетический вариант).
+            _vm.PropertyChanged += (_, e) =>
+            {
+                if (!string.Equals(e.PropertyName,
+                        nameof(UtilitiesMenuEditorViewModel.SelectedIconKey), StringComparison.Ordinal))
+                    return;
+                var selected = _vm.IconOptions.FirstOrDefault(
+                    o => string.Equals(o.Key, _vm.SelectedIconKey, StringComparison.Ordinal));
+                if (!ReferenceEquals(_iconCombo.SelectedItem, selected))
+                    _iconCombo.SelectedItem = selected;
             };
             var iconRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
             iconRow.Children.Add(_iconCombo);
@@ -217,26 +425,38 @@ namespace Workspace1C
             fileRow2.Children.Add(ActionButton("IconRestore", null, _vm.ResetDefaultCommand, caption: "Utilities.Editor.Reset"));
             panel.Children.Add(fileRow2);
 
-            // Пояснение.
+            // Issue #146 (1.0.1.118): пояснение — последний элемент прокручиваемого
+            // содержимого, вплотную за панелью операций (Margin 14 DIP).
+            panel.Children.Add(BuildHint("Utilities.Editor.Hint"));
+
+            return panel;
+        }
+
+        /// <summary>
+        /// Issue #146 (1.0.1.118): блок пояснения добавляется в конец панели операций
+        /// внутри <c>ScrollViewer</c> (без <c>Dock.Bottom</c>) — пустого места перед
+        /// пояснением нет.
+        /// </summary>
+        private Border BuildHint(string key)
+        {
             var hint = new Border
             {
                 Background = TryBrush("CardBackgroundBrush"),
                 BorderBrush = TryBrush("BorderColorBrush"),
                 BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(6),
+                CornerRadius = new CornerRadius(8),
                 Padding = new Thickness(10),
                 Margin = new Thickness(0, 14, 0, 0)
             };
-            hint.Child = new TextBlock
+            var hintBlock = new TextBlock
             {
-                Text = LocalizationManager.T("Utilities.Editor.Hint"),
+                Text = LocalizationManager.T(key),
                 TextWrapping = TextWrapping.Wrap,
-                FontSize = 12,
-                Foreground = new SolidColorBrush(Color.Parse("#94A3B8"))
+                FontSize = 12
             };
-            panel.Children.Add(hint);
-
-            return panel;
+            ThemeBrushes.Bind(hintBlock, TextBlock.ForegroundProperty, "TextSecondaryBrush");
+            hint.Child = hintBlock;
+            return hint;
         }
 
         private TextBlock SectionHeader(string key, double top = 0)
@@ -244,9 +464,10 @@ namespace Workspace1C
             var text = new TextBlock
             {
                 Text = LocalizationManager.T(key),
-                Margin = new Thickness(0, top, 0, 4),
-                Foreground = new SolidColorBrush(Color.Parse("#94A3B8"))
+                Margin = new Thickness(0, top, 0, 4)
             };
+            // Issue #61: заголовок секции — единая кисть FormLabelBrush.
+            ThemeBrushes.Bind(text, TextBlock.ForegroundProperty, "FormLabelBrush");
             return text;
         }
 
@@ -254,7 +475,7 @@ namespace Workspace1C
         {
             var content = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
             if (iconKey is not null)
-                content.Children.Add(IconHelper.MakeIcon(iconKey, 16, "TextPrimaryBrush"));
+                content.Children.Add(IconHelper.MakeIconForButton(iconKey, 16));
             if (caption is not null)
                 content.Children.Add(new TextBlock { Text = LocalizationManager.T(caption), VerticalAlignment = VerticalAlignment.Center });
             var button = new Button
@@ -293,7 +514,7 @@ namespace Workspace1C
         {
             var button = new Button
             {
-                Content = IconHelper.MakeIcon(iconKey, 16, "TextPrimaryBrush"),
+                Content = IconHelper.MakeIconForButton(iconKey, 16),
                 Padding = new Thickness(10, 6),
                 VerticalAlignment = VerticalAlignment.Center
             };
@@ -307,10 +528,20 @@ namespace Workspace1C
         }
 
         /// <summary>Строка иконки каталога: превью слева + подпись (issue #374).</summary>
-        private Control BuildIconRow(UtilitiesIconOption option)
+        private Control BuildIconRow(UtilitiesIconOption? option)
         {
             var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
-            var icon = IconHelper.MakeIcon(option.Key, 16, "TextPrimaryBrush");
+            // Issue #158: Avalonia вызывает шаблон и с null (пока ничего не выбрано) —
+            // раньше это давало NullReferenceException при открытии редактора.
+            if (option is null)
+                return row;
+            // Issue #146: превью — та же геометрия Icon*, что рисуют меню, дерево и
+            // правка группы (единый резолвер WpfIconGeometryKey). Раньше PackIcon-ключ
+            // передавался в IconHelper напрямую, и в поле выбора была «другая» иконка.
+            var geometryKey = option.GeometryKey;
+            if (string.IsNullOrWhiteSpace(geometryKey))
+                geometryKey = option.Key;
+            var icon = IconHelper.MakeIcon(geometryKey, 16, "TextPrimaryBrush");
             if (icon is not null)
                 row.Children.Add(icon);
             row.Children.Add(new TextBlock { Text = option.Label, VerticalAlignment = VerticalAlignment.Center });
@@ -338,7 +569,11 @@ namespace Workspace1C
         /// <summary>«Новая группа»: диалог имени/иконки → команда создания группы.</summary>
         private void OnAddGroupClick()
         {
-            var dialog = new UtilitiesGroupEditWindow(_vm.CatalogIcons);
+            // issue #146: поле «Отображение» показываем только для группы верхнего
+            // уровня; новая группа внутри выбранной всегда будет с подписью.
+            var dialog = new UtilitiesGroupEditWindow(
+                _vm.CatalogIcons,
+                showDisplayMode: !_vm.NewGroupWillBeNested);
             dialog.ShowSync(this);
             if (dialog.Result is not null)
                 _vm.AddGroupCommand.Execute(dialog.Result);
@@ -350,7 +585,11 @@ namespace Workspace1C
             var item = _vm.SelectedItem;
             if (item is null)
                 return;
-            var dialog = new UtilitiesGroupEditWindow(_vm.CatalogIcons, item.Title, item.Node.IconKey);
+            // issue #146: в диалог передаём эффективную иконку (как в дереве), а не
+            // сохранённый ключ узла — у новой верхнеуровневой группы он пуст.
+            var dialog = new UtilitiesGroupEditWindow(
+                _vm.CatalogIcons, item.Title, item.EffectiveIconKey, item.EffectiveIconColor,
+                item.Node.DisplayMode, showDisplayMode: item.Parent is null);
             dialog.ShowSync(this);
             if (dialog.Result is not null)
                 _vm.EditGroupCommand.Execute(dialog.Result);

@@ -14,7 +14,7 @@ namespace Workspace1C.Services
         // Запуск базы
         // ====================================================================
 
-        public static bool Launch(Infobase infobase, OneCLaunchMode mode, bool runAsAdmin = false)
+        public static bool Launch(Infobase infobase, OneCLaunchMode mode, bool runAsAdmin = false, bool monopol = false)
         {
             if (mode == OneCLaunchMode.Configurator)
                 return Launch(infobase, mode, OneCClientType.Thin, GetArchitecture(infobase), runAsAdmin);
@@ -23,21 +23,28 @@ namespace Workspace1C.Services
                 return LaunchWebClient(infobase);
 
             if (string.Equals(infobase.LaunchMode, "Автоматический", StringComparison.OrdinalIgnoreCase))
-                return Launch(infobase, mode, null, GetArchitecture(infobase), runAsAdmin);
+                return Launch(infobase, mode, null, GetArchitecture(infobase), runAsAdmin, monopol);
 
             if (string.Equals(infobase.LaunchMode, "Толстый клиент (обычные формы)", StringComparison.OrdinalIgnoreCase))
-                return Launch(infobase, mode, OneCClientType.Thick, OneCRunMode.Ordinary, GetArchitecture(infobase), runAsAdmin);
+                return Launch(infobase, mode, OneCClientType.Thick, OneCRunMode.Ordinary, GetArchitecture(infobase), runAsAdmin, monopol);
 
             if (string.Equals(infobase.LaunchMode, "Толстый клиент", StringComparison.OrdinalIgnoreCase))
-                return Launch(infobase, mode, OneCClientType.Thick, OneCRunMode.Managed, GetArchitecture(infobase), runAsAdmin);
+                return Launch(infobase, mode, OneCClientType.Thick, OneCRunMode.Managed, GetArchitecture(infobase), runAsAdmin, monopol);
 
-            return Launch(infobase, mode, OneCClientType.Thin, OneCRunMode.Managed, GetArchitecture(infobase), runAsAdmin);
+            return Launch(infobase, mode, OneCClientType.Thin, OneCRunMode.Managed, GetArchitecture(infobase), runAsAdmin, monopol);
         }
 
-        public static bool Launch(Infobase infobase, OneCLaunchMode mode, OneCClientType? clientType, OneCArchitecture architecture, bool runAsAdmin = false)
-            => Launch(infobase, mode, clientType, null, architecture, runAsAdmin);
+        public static bool Launch(Infobase infobase, OneCLaunchMode mode, OneCClientType? clientType,
+            OneCArchitecture architecture, bool runAsAdmin = false, bool monopol = false)
+            => Launch(infobase, mode, clientType, null, architecture, runAsAdmin, monopol);
 
-        public static bool Launch(Infobase infobase, OneCLaunchMode mode, OneCClientType? clientType, OneCRunMode? runMode, OneCArchitecture architecture, bool runAsAdmin = false)
+        /// <summary>
+        /// Запускает платформу 1С; <paramref name="monopol"/> — монопольный запуск
+        /// Предприятия (/M, issue #85, v1.0.1.43), применяется только в режиме
+        /// «Предприятие» (см. <see cref="BuildArguments"/>).
+        /// </summary>
+        public static bool Launch(Infobase infobase, OneCLaunchMode mode, OneCClientType? clientType,
+            OneCRunMode? runMode, OneCArchitecture architecture, bool runAsAdmin = false, bool monopol = false)
         {
             // База, расположенная на веб-сервере, подключается только тонким клиентом (/WS).
             // 1cv8 (толстый клиент) не понимает /WS и при запуске открывает стандартное
@@ -48,7 +55,7 @@ namespace Workspace1C.Services
                 runMode ??= OneCRunMode.Managed;
             }
 
-            var exePath = FindExecutable(infobase.PlatformVersion, architecture, clientType, mode);
+            var exePath = FindExecutable(ResolveLaunchVersion(infobase, architecture), architecture, clientType, mode);
             if (string.IsNullOrEmpty(exePath))
             {
                 var archLabel = architecture == OneCArchitecture.x64
@@ -71,7 +78,7 @@ namespace Workspace1C.Services
             // передавал бы кавычки платформе дословно — поведение 1С при этом не гарантировано,
             // поэтому осознанно не переводим (защита от инъекции реализована на уровне значений,
             // см. IsSafeCliValue).
-            var arguments = BuildArguments(infobase, mode, clientType, runMode);
+            var arguments = BuildArguments(infobase, mode, clientType, runMode, monopol);
 
             try
             {
@@ -83,11 +90,17 @@ namespace Workspace1C.Services
                     WorkingDirectory = Path.GetDirectoryName(exePath) ?? ""
                 };
                 LinuxProcessEnvironment.Start(psi);
+                if (mode == OneCLaunchMode.Enterprise && !string.IsNullOrWhiteSpace(infobase.ExternalProcessingPath)
+                    && IsSafeCliValue(infobase.ExternalProcessingPath.Trim()))
+                    Audit.AuditHub.Write(Audit.AuditActions.ExternalProcessingLaunch, infobase.Name, true);
                 infobase.LastLaunchDate = DateTime.Now;
                 return true;
             }
             catch (Exception ex)
             {
+                if (mode == OneCLaunchMode.Enterprise && !string.IsNullOrWhiteSpace(infobase.ExternalProcessingPath)
+                    && IsSafeCliValue(infobase.ExternalProcessingPath.Trim()))
+                    Audit.AuditHub.Write(Audit.AuditActions.ExternalProcessingLaunch, infobase.Name, false);
                 GetLogger()?.Error(string.Format(LocalizationManager.T("Launcher.LaunchFailedFormat"), ex.Message), ex);
                 return false;
             }
@@ -468,6 +481,10 @@ namespace Workspace1C.Services
             args.Add("/DisableStartupDialogs");
             args.Add("/DisableStartupMessages");
 
+            // Подробное логирование команды (issue #197): пароль СУБД маскируется.
+            CreateInfobaseTrace.Log("cmd",
+                $"exe={exe}; args={CreateInfobaseTrace.MaskForLog(string.Join(" ", args))}");
+
             try
             {
                 var psi = new ProcessStartInfo
@@ -498,8 +515,17 @@ namespace Workspace1C.Services
 
                 if (proc.ExitCode != 0)
                 {
-                    var err = "";
-                    try { err = proc.StandardError.ReadToEnd(); } catch { }
+                    var stdout = "";
+                    var stderr = "";
+                    // Причина «База данных уже существует» может прийти в ЛЮБОЙ из потоков
+                    // (stdout/stderr) — читаем оба и объединяем, чтобы не потерять её (issue #197).
+                    try { stdout = proc.StandardOutput.ReadToEnd(); } catch { }
+                    try { stderr = proc.StandardError.ReadToEnd(); } catch { }
+                    var err = !string.IsNullOrWhiteSpace(stderr) && !string.IsNullOrWhiteSpace(stdout)
+                        ? stderr + Environment.NewLine + stdout
+                        : (string.IsNullOrWhiteSpace(stderr) ? stdout : stderr);
+                    CreateInfobaseTrace.Warn("exit",
+                        $"code={proc.ExitCode}; stdout={CreateInfobaseTrace.MaskForLog(stdout)}; stderr={CreateInfobaseTrace.MaskForLog(stderr)}");
                     CleanupCreatedDir(createdDirPath);
                     var message = string.Format(
                         LocalizationManager.T("Launcher.CreateExitCodeFormat"),
@@ -510,10 +536,12 @@ namespace Workspace1C.Services
                     return (false, SensitiveDataMasker.MaskDbPassword(message));
                 }
 
+                CreateInfobaseTrace.Log("exit.ok", $"exe={exe}");
                 return (true, null);
             }
             catch (Exception ex)
             {
+                CreateInfobaseTrace.Error("exception", ex.Message);
                 CleanupCreatedDir(createdDirPath);
                 var message = string.Format(
                     LocalizationManager.T("Launcher.CreateCommandErrorFormat"),

@@ -1,4 +1,4 @@
-#if LINUX
+﻿#if LINUX
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -372,11 +372,11 @@ namespace Workspace1C
         {
             if (row.HasNewer)
             {
-                block.Foreground = TryBrush("AccentBrush") ?? new SolidColorBrush(Color.Parse("#16A34A"));
+                block.Foreground = TryBrush("SuccessBrush") ?? new SolidColorBrush(Color.Parse("#16A34A"));
             }
             else if (row.Status == ConfigUpdateStatus.Failed)
             {
-                block.Foreground = new SolidColorBrush(Color.Parse("#EF4444"));
+                block.Foreground = TryBrush("ErrorBrush") ?? new SolidColorBrush(Color.Parse("#DC2626"));
             }
             else
             {
@@ -424,7 +424,7 @@ namespace Workspace1C
             {
                 Margin = new Thickness(0, 12, 0, 0),
                 BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(6)
+                CornerRadius = new CornerRadius(8)
             };
             Themes.ThemeBrushes.Bind(listBorder, Border.BackgroundProperty, "CardBackgroundColorBrush");
             Themes.ThemeBrushes.Bind(listBorder, Border.BorderBrushProperty, "BorderColorBrush");
@@ -433,7 +433,7 @@ namespace Workspace1C
 
             // Панель инструментов.
             _checkAllButton = new Button { Content = T("Updates.BatchCheck"), Height = 32 };
-            _checkAllButton.Styled(ControlThemes.ModernButton);
+            _checkAllButton.Styled(ControlThemes.PrimaryButton);
             _checkAllButton.Click += (_, _) => OnCheckAll();
 
             var toolbar = new StackPanel
@@ -551,7 +551,9 @@ namespace Workspace1C
             // (паритет с WPF RowStyle, см. ActualReleasesWindow.xaml — issue #264).
             var rowIndex = _rowsPanel.Children.Count;
             var oddRow = rowIndex % 2 == 0;
-            var bandBrush = oddRow ? (TryBrush("ItemHoverBrush") ?? Brushes.Transparent) : Brushes.Transparent;
+            // «Зебра» строк берёт тематическую кисть ZebraRowBrush (issue #26):
+            // в тёмной теме это приглушённая #334155, а не светлая/белая полоса.
+            var bandBrush = oddRow ? (TryBrush("ZebraRowBrush") ?? TryBrush("ItemHoverBrush") ?? Brushes.Transparent) : Brushes.Transparent;
             var hoverBrush = TryBrush("ItemSelectedBrush") ?? Brushes.Transparent;
             cell.Background = bandBrush;
             cell.PointerEntered += (_, _) => cell.Background = hoverBrush;
@@ -636,7 +638,7 @@ namespace Workspace1C
                 TextWrapping = TextWrapping.Wrap,
                 Margin = new Thickness(16, 0, 8, 0)
             };
-            error.Foreground = new SolidColorBrush(Color.Parse("#EF4444"));
+            error.Foreground = TryBrush("ErrorBrush") ?? new SolidColorBrush(Color.Parse("#DC2626"));
             cell.Children.Add(error);
 
             _latestTexts[row] = latest;

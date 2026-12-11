@@ -1,4 +1,4 @@
-﻿#if WINDOWS
+#if WINDOWS
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -37,6 +37,56 @@ namespace Workspace1C
         /// </summary>
         private readonly List<(string? Gesture, ICommand Command)> _launchHotkeys = new();
 
+        /// <summary>Глобальная горячая клавиша «показать главное окно» (issue #82).</summary>
+        private IGlobalHotkeyService? _globalHotkey;
+
+        /// <summary>
+        /// Регистрирует глобальную клавишу «показать главное окно» (issue #82) через
+        /// RegisterHotKey: работает из трея, свёрнутого или находящегося на заднем плане
+        /// окна. Перерегистрация выполняется при изменении настройки (без перезапуска).
+        /// </summary>
+        private void RegisterGlobalShowWindowHotkey()
+        {
+            if (_viewModel is null)
+                return;
+            if (_globalHotkey is null)
+            {
+                _globalHotkey = new GlobalHotkeyServiceWindows(this);
+                // WM_HOTKEY приходит сообщением на поток окна — восстановление из трея
+                // можно выполнять напрямую (метод RestoreFromTrayPublic из MainWindow.Tray.cs).
+                _globalHotkey.HotkeyPressed = () =>
+                {
+                    try { RestoreFromTrayPublic(); } catch { /* ignore */ }
+                };
+            }
+            try
+            {
+                _globalHotkey.SetGesture(_viewModel.GlobalShowWindowHotkey);
+            }
+            catch
+            {
+                // Ошибка нативной регистрации не должна ронять приложение.
+            }
+        }
+
+        /// <summary>Дерегистрирует глобальную клавишу при закрытии окна.</summary>
+        private void UnregisterGlobalShowWindowHotkey()
+        {
+            try { _globalHotkey?.Dispose(); } catch { /* ignore */ }
+            _globalHotkey = null;
+        }
+
+        /// <summary>
+        /// Изменение настройки глобальной клавиши в окне «Настройки» применяется
+        /// сразу, без перезапуска приложения (issue #82).
+        /// </summary>
+        private void OnGlobalShowWindowHotkeyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
+        {
+            if (e.PropertyName != nameof(MainViewModel.GlobalShowWindowHotkey))
+                return;
+            try { RegisterGlobalShowWindowHotkey(); } catch { /* ignore */ }
+        }
+
         /// <summary>
         /// Регистрирует настраиваемые горячие клавиши действий (запуск, правка, удаление и т.д.).
         /// </summary>
@@ -73,6 +123,13 @@ namespace Workspace1C
 
             Add(_viewModel.HotkeyEnterprise, _viewModel.LaunchEnterpriseCommand);
             Add(_viewModel.HotkeyConfigurator, _viewModel.LaunchConfiguratorCommand);
+            // Производные хоткеи запуска (issue #48): Ctrl+хоткей — «с выбором параметров»,
+            // Shift+хоткей — «с аутентификацией». Пусты, если основной назначен
+            // с Shift/Ctrl или вообще не задан — тогда ничего не регистрируется.
+            Add(_viewModel.HotkeyEnterpriseWithParams, _viewModel.LaunchEnterpriseWithParamsCommand);
+            Add(_viewModel.HotkeyEnterpriseWithAuth, _viewModel.LaunchEnterpriseWithAuthCommand);
+            Add(_viewModel.HotkeyConfiguratorWithParams, _viewModel.LaunchConfiguratorWithParamsCommand);
+            Add(_viewModel.HotkeyConfiguratorWithAuth, _viewModel.LaunchConfiguratorWithAuthCommand);
             Add(_viewModel.HotkeyFavorite, _viewModel.ToggleFavoriteCommand);
             Add(_viewModel.HotkeyEdit, _viewModel.EditInfobaseCommand);
             Add(_viewModel.HotkeyDelete, _viewModel.DeleteInfobaseCommand);
@@ -135,10 +192,16 @@ namespace Workspace1C
             // проверка целостности файловой ИБ (chdbfl) и консоль администрирования серверов 1С.
             Add(_viewModel.HotkeyCheckIntegrity, _viewModel.CheckIntegrityCommand);
             Add(_viewModel.HotkeyServerConsole, _viewModel.OpenServerConsoleCommand);
+            // Инспектор процессов 1С (issue #134, доработка ArtyoZ): Ctrl+Alt+I.
+            Add(_viewModel.HotkeyProcessInspector, _viewModel.ProcessInspectorCommand);
             // Управление службами (issue #11): Ctrl+Shift+S по умолчанию.
             Add(_viewModel.HotkeyServices, _viewModel.ShowServicesCommand);
             // Меню служб (issue #11, пункт 6): настраиваемый хоткей, по умолчанию Ctrl+Shift+Alt+S.
             Add(_viewModel.HotkeyServicesMenu, new ViewModels.RelayCommand(_ => ShowServicesMenu()));
+            // «Собрать диагностику» (issue #99, v1.0.1.23): настраиваемый хоткей, по
+            // умолчанию пусто — тот же сбор ZIP, что пункт «Утилиты» → «Информация».
+            Add(_viewModel.HotkeyCollectDiagnostics,
+                new ViewModels.RelayCommand(_ => _ = OnCollectDiagnosticsMenuClickAsync()));
             // Сохранение копии экрана (функция №30 StartManager): сочетание настраивается в настройках.
             Add(_viewModel.ScreenshotHotkey, _viewModel.TakeScreenshotCommand);
 
@@ -544,7 +607,9 @@ namespace Workspace1C
                         Header = ServiceTrayMenuBuilder.EscapeMenuText(item.Text),
                         Command = new ViewModels.RelayCommand(_ => ShowServicesSettings()),
                         Style = TryFindResource("ModernMenuItem") as Style,
-                        Icon = MenuIconText("⚙", "#6B7280"),
+                        // Аудит UI P0-5: цвет из темы, не жёсткий #6B7280.
+                        // P1a: шестерёнка — векторная иконка активного набора, не текстовый глиф.
+                        Icon = CreateMenuIcon("IconSettings", "@TextSecondaryBrush"),
                     };
 
                 case ServiceMenuItemKind.ServiceSubmenu:
@@ -566,12 +631,12 @@ namespace Workspace1C
                         Style = TryFindResource("ModernMenuItem") as Style,
                     };
                     // Иконки (замечание 7OH 19.10): служба — кружок статуса; группа —
-                    // папка с кружком статуса справа-снизу (как в трее); «Все сервисы» — ☰.
+                    // папка с кружком статуса справа-снизу (как в трее); «Все сервисы» — меню.
                     node.Icon = item.Kind switch
                     {
                         ServiceMenuItemKind.ServiceSubmenu => MenuStatusCircle(item.StatusColorHex),
                         ServiceMenuItemKind.GroupSubmenu => MenuGroupIcon(item.StatusColorHex),
-                        _ => MenuIconText("☰", "#7C3AED")
+                        _ => CreateMenuIcon("IconMenu", "@PurpleAccentBrush")
                     };
                     if (item.Kind == ServiceMenuItemKind.ServiceSubmenu
                         && !string.IsNullOrEmpty(item.StatusText))
@@ -614,7 +679,7 @@ namespace Workspace1C
         private static TextBlock MenuIconText(string text, string colorHex) => new()
         {
             Text = text,
-            Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString(colorHex)),
+            Foreground = Themes.WpfBrushes.FromSpec(colorHex),
             HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Center
         };
@@ -630,20 +695,15 @@ namespace Workspace1C
         };
 
         /// <summary>
-        /// Иконка группы служб в пункте меню — «микс» (замечание 7OH 19.10): папка 📦 +
+        /// Иконка группы служб в пункте меню — «микс» (замечание 7OH 19.10): папка +
         /// кружок статуса группы справа-снизу (цвет StatusColorHex), как в трее.
         /// </summary>
-        private static FrameworkElement MenuGroupIcon(string statusColorHex)
+        private FrameworkElement MenuGroupIcon(string statusColorHex)
         {
             var grid = new Grid { Width = 16, Height = 16 };
-            grid.Children.Add(new TextBlock
-            {
-                Text = "📦",
-                FontSize = 13,
-                Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#7C3AED")),
-                HorizontalAlignment = HorizontalAlignment.Center,
-                VerticalAlignment = VerticalAlignment.Center
-            });
+            var packageIcon = CreateMenuIcon("IconPackage", "@PurpleAccentBrush");
+            if (packageIcon is not null)
+                grid.Children.Add(packageIcon);
             if (!string.IsNullOrWhiteSpace(statusColorHex))
             {
                 grid.Children.Add(new Border
@@ -769,6 +829,19 @@ namespace Workspace1C
                 return;
             }
 
+            // issue #207: Esc в поле поиска с непустым текстом очищает запрос, окно в трей
+            // не уводим. Проверка «фокус в поле + непустой текст» — иначе Esc работает
+            // как раньше (закрытие подсказок/меню/попапов, уход в трей).
+            if (key == Key.Escape && Keyboard.Modifiers == ModifierKeys.None
+                && SearchTextBox is not null
+                && SearchTextBox.IsKeyboardFocusWithin
+                && !string.IsNullOrEmpty(SearchTextBox.Text))
+            {
+                _viewModel.ClearSearchCommand.Execute(null);
+                e.Handled = true;
+                return;
+            }
+
             // Esc → в трей (если включено в настройках)
             if (key == Key.Escape && Keyboard.Modifiers == ModifierKeys.None)
             {
@@ -781,7 +854,7 @@ namespace Workspace1C
                 // окно. Иначе главное окно уходит в трей, а элемент остаётся «висеть». После закрытия
                 // меню события сюда не доходят (меню обрабатывает ESC само класс-обработчиком
                 // OnContextMenuPreviewKeyDown), поэтому повторный ESC уже уводит окно в трей.
-                if (ToolTipCloser.CloseAll() || CloseOpenContextMenus() || CloseOpenPopups())
+                if (ToolTipCloser.CloseAll(suppressReopen: true) || CloseOpenContextMenus() || CloseOpenPopups())
                 {
                     e.Handled = true;
                     return;
@@ -960,7 +1033,17 @@ namespace Workspace1C
         {
             if (_viewModel is null || _viewModel.IsCustomActionRunning)
                 return;
-            await _viewModel.ExecuteCustomActionAsync(action, context);
+            // v100114: вызов идёт как fire-and-forget (`_ = …`) по хоткею — ошибка
+            // кастомного действия не должна ронять приложение.
+            try
+            {
+                await _viewModel.ExecuteCustomActionAsync(action, context);
+            }
+            catch (Exception ex)
+            {
+                AppServices.GetRequiredService<Services.IAppLogger>().Error(
+                    "Ошибка кастомного действия по горячей клавише: " + ex.Message);
+            }
         }
 
         /// <summary>
@@ -1689,7 +1772,9 @@ namespace Workspace1C
         /// </summary>
         private bool HandleArrowNavigation(Key key)
         {
-            if (MainTree is null || _viewModel.GroupNodes.Count == 0)
+            // Стабильный набор корней (issue #21, Этап F): GroupNodes не пуст даже в
+            // плоском режиме (скрытые группы), поэтому проверяем видимые корни.
+            if (MainTree is null || !_viewModel.GroupNodes.Any(n => n.IsVisible))
                 return false;
 
             var rows = GetVisibleTreeViewItems();

@@ -23,34 +23,27 @@
              Базируется на ModernButton через BasedOn (не через Setter Property="Style":
              в WPF стиль нельзя назначать Setter'ом — XamlParseException «Объект Style
              не может изменять свойство Style объекта»; замечание 7OH 18.10). -->
-        <Style x:Key="IconOnlyButton" TargetType="Button" BasedOn="{StaticResource ModernButton}">
-            <Setter Property="Width" Value="34"/>
-            <Setter Property="Height" Value="30"/>
-            <Setter Property="Margin" Value="0,3"/>
-            <Setter Property="Padding" Value="0"/>
-            <Setter Property="HorizontalContentAlignment" Value="Center"/>
-            <Setter Property="VerticalContentAlignment" Value="Center"/>
-            <Setter Property="Background" Value="{DynamicResource ItemHoverBrush}"/>
-        </Style>
     </Window.Resources>
 
     <DockPanel Margin="16" LastChildFill="True">
-        <!-- Сверху 2 кнопки: «Сохранить» и «Отмена» (требование 7OH 13:25). -->
+        <!-- Сверху 2 кнопки — единый контракт (issue #26): «Сохранить» — акцентная
+             ModernButton (текст наследует TextOnAccentBrush), «Отмена» — вторичная
+             SecondaryButton. -->
         <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Margin="0,0,0,10">
             <Button x:Name="SaveButton" Style="{StaticResource ModernButton}"
-                    Background="{DynamicResource AccentBrush}" Padding="16,6" Margin="0,0,8,0"
+                    Padding="16,6" Margin="0,0,8,0"
                     MinWidth="110" Command="{Binding SaveCommand}">
                 <StackPanel Orientation="Horizontal">
-                    <TextBlock Text="✔" Margin="0,0,6,0" VerticalAlignment="Center" Foreground="White"/>
-                    <TextBlock Text="{loc:Loc Services.Save}" VerticalAlignment="Center" Foreground="White"/>
+                    <Path Data="{DynamicResource IconCheck}" Width="16" Height="16" Stretch="Uniform" Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" Margin="0,0,6,0" VerticalAlignment="Center"/>
+                    <TextBlock Text="{loc:Loc Common.Save}" VerticalAlignment="Center"/>
                 </StackPanel>
             </Button>
-            <Button x:Name="CancelButton" Style="{StaticResource ModernButton}"
-                    Background="{DynamicResource ItemHoverBrush}" Padding="16,6" MinWidth="110"
+            <Button x:Name="CancelButton" Style="{StaticResource SecondaryButton}"
+                    Padding="16,6" MinWidth="110"
                     Command="{Binding CancelCommand}">
                 <StackPanel Orientation="Horizontal">
-                    <TextBlock Text="✖" Margin="0,0,6,0" VerticalAlignment="Center" Foreground="#DC2626"/>
-                    <TextBlock Text="{loc:Loc Services.Cancel}" VerticalAlignment="Center"/>
+                    <Path Data="{DynamicResource IconClose}" Width="16" Height="16" Stretch="Uniform" Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" Margin="0,0,6,0" VerticalAlignment="Center"/>
+                    <TextBlock Text="{loc:Loc Common.Cancel}" VerticalAlignment="Center"/>
                 </StackPanel>
             </Button>
         </StackPanel>
@@ -78,13 +71,13 @@
 
             <!-- Над «Управляемым списком» кнопки ▲ и ▼ (порядок членов, 7OH 13:25). -->
             <StackPanel Grid.Row="0" Grid.Column="0" Orientation="Horizontal" Margin="0,0,0,6">
-                <Button Style="{StaticResource IconOnlyButton}" Command="{Binding MoveUpCommand}"
+                <Button Style="{StaticResource IconButton}" Command="{Binding MoveUpCommand}"
                         ToolTip="{loc:Loc Services.MoveUp}">
-                    <TextBlock Text="▲" Foreground="#2563EB" FontSize="12"/>
+                    <Path Data="{DynamicResource IconArrowUp}" Width="16" Height="16" Stretch="Uniform" Fill="{DynamicResource InfoBrush}" />
                 </Button>
-                <Button Style="{StaticResource IconOnlyButton}" Command="{Binding MoveDownCommand}"
+                <Button Style="{StaticResource IconButton}" Command="{Binding MoveDownCommand}"
                         ToolTip="{loc:Loc Services.MoveDown}" Margin="6,3,0,3">
-                    <TextBlock Text="▼" Foreground="#2563EB" FontSize="12"/>
+                    <Path Data="{DynamicResource IconArrowDown}" Width="16" Height="16" Stretch="Uniform" Fill="{DynamicResource InfoBrush}" />
                 </Button>
                 <TextBlock Style="{StaticResource ListHeaderText}" Text="{loc:Loc Services.ManagedList}" Margin="10,0,0,0"/>
             </StackPanel>
@@ -111,13 +104,13 @@
             <!-- Кнопки-стрелки между списками: «Влево» — в члены, «Вправо» — обратно. -->
             <StackPanel Grid.Row="1" Grid.Column="1" VerticalAlignment="Center"
                         HorizontalAlignment="Center" Margin="10,0">
-                <Button Style="{StaticResource IconOnlyButton}" Command="{Binding MoveLeftCommand}"
+                <Button Style="{StaticResource IconButton}" Command="{Binding MoveLeftCommand}"
                         ToolTip="{loc:Loc Services.MoveLeft}">
-                    <TextBlock Text="◀" Foreground="#16A34A" FontSize="13"/>
+                    <TextBlock Text="◀" Foreground="{DynamicResource SuccessBrush}" FontSize="13"/>
                 </Button>
-                <Button Style="{StaticResource IconOnlyButton}" Command="{Binding MoveRightCommand}"
+                <Button Style="{StaticResource IconButton}" Command="{Binding MoveRightCommand}"
                         ToolTip="{loc:Loc Services.MoveRight}">
-                    <TextBlock Text="▶" Foreground="#DC2626" FontSize="13"/>
+                    <TextBlock Text="▶" Foreground="{DynamicResource ErrorBrush}" FontSize="13"/>
                 </Button>
             </StackPanel>
 

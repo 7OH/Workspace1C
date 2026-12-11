@@ -36,6 +36,14 @@ namespace Workspace1C
         /// </summary>
         internal static Forms.NotifyIcon? TrayIconInstance { get; private set; }
 
+        /// <summary>Индикатор обработки команды по работе со службами (issue #200):
+        /// счётчик активности Idle/Busy + композит иконки трея. Единый экземпляр из DI;
+        /// владельцы трея подписываются на смену состояния.</summary>
+        private Services.TrayServiceActivityIcon? _trayActivity;
+
+        /// <summary>Базовая иконка трея без индикатора (issue #200) — источник композита.</summary>
+        private Drawing.Icon? _trayBaseIcon;
+
         /// <summary>Кэш статусов служб для меню трея (issue #11, 1.0.0.14): мгновенный
         /// Ctrl+ПКМ без синхронного опроса статусов на UI-потоке.</summary>
         private Services.ServiceStatusCache? _serviceStatusCache;
@@ -62,6 +70,8 @@ namespace Workspace1C
 
                 // Важно: Icon задать ДО Visible — иначе на Win10/11 иконка в трее может не появиться
                 var icon = LoadApplicationIcon() ?? Drawing.SystemIcons.Application;
+                // issue #200: базовая иконка без индикатора — источник композита Idle/Busy.
+                _trayBaseIcon = icon;
 
                 _trayIcon = new Forms.NotifyIcon
                 {
@@ -105,6 +115,9 @@ namespace Workspace1C
                 // в кэше (раньше первые ~секунду кэш был пуст, «держать около секунды»).
                 EnsureServicesStatusTimer();
                 RefreshServicesStatusesInBackground();
+
+                // issue #200: подписка на индикатор обработки команд по службам.
+                SubscribeTrayActivity();
             }
             catch
             {
@@ -124,6 +137,59 @@ namespace Workspace1C
                 {
                     _trayIcon = null;
                 }
+            }
+        }
+
+        /// <summary>
+        /// issue #200: подписывается на единый индикатор активности служб и применяет
+        /// текущее состояние к иконке трея. Подписка идемпотентна (один раз на окно).
+        /// </summary>
+        private void SubscribeTrayActivity()
+        {
+            if (_trayActivity is not null)
+            {
+                ApplyTrayActivityIcon();
+                return;
+            }
+
+            _trayActivity = AppServices.TryGetService<Services.TrayServiceActivityIcon>();
+            if (_trayActivity is not null)
+                _trayActivity.Changed += OnTrayActivityChanged;
+            ApplyTrayActivityIcon();
+        }
+
+        /// <summary>Отписка от индикатора при освобождении значка.</summary>
+        private void UnsubscribeTrayActivity()
+        {
+            if (_trayActivity is not null)
+                _trayActivity.Changed -= OnTrayActivityChanged;
+        }
+
+        /// <summary>Событие индикатора: перерисовка иконки на UI-потоке.</summary>
+        private void OnTrayActivityChanged(object? sender, EventArgs e)
+        {
+            if (Dispatcher.CheckAccess())
+                ApplyTrayActivityIcon();
+            else
+                Dispatcher.BeginInvoke(new Action(ApplyTrayActivityIcon));
+        }
+
+        /// <summary>
+        /// Применяет к иконке трея композит по текущему состоянию индикатора (issue #200):
+        /// обычная иконка в Idle либо иконка с закрашенным правым нижним квадратиком в Busy.
+        /// </summary>
+        private void ApplyTrayActivityIcon()
+        {
+            if (_trayIcon is null || _trayBaseIcon is null || _trayActivity is null)
+                return;
+
+            try
+            {
+                _trayIcon.Icon = _trayActivity.Compose(_trayBaseIcon);
+            }
+            catch
+            {
+                // Сбой композита не должен ронять трей — остаётся текущая иконка.
             }
         }
 
@@ -232,7 +298,6 @@ namespace Workspace1C
             {
                 Font = new Drawing.Font("Segoe UI", 9.5f, Drawing.FontStyle.Regular),
                 ShowImageMargin = true,
-                ShowCheckMargin = false,
                 ImageScalingSize = new Drawing.Size(TrayMenuIconSize, TrayMenuIconSize),
                 Padding = new Forms.Padding(2, 4, 2, 4),
                 Renderer = new ModernTrayMenuRenderer()
@@ -241,21 +306,93 @@ namespace Workspace1C
         }
 
         /// <summary>
-        /// Собирает меню трея: открыть, недавние базы (Предприятие / Конфигуратор), сервис, выход.
+        /// Собирает меню трея по эффективной компоновке (issue #62): фиксированный пункт
+        /// «Открыть программу», затем блоки компоновки (Избранные/Недавние/Службы/группы)
+        /// со стилем «Блок меню» (заголовок + содержимое) или «Подменю», в конце —
+        /// разделитель, «Настройки», разделитель, «Выход». Структуру строит чистый
+        /// <see cref="TrayMenuBuilder"/>, адаптер добавляет динамическое содержимое
+        /// блоков (базы, службы).
         /// </summary>
         private void RebuildTrayMenu(Forms.ContextMenuStrip menu)
         {
             menu.Items.Clear();
 
-            menu.Items.Add(CreateTrayItem(LocalizationManager.T("Main.TrayOpen"), TrayIconKind.Open, (_, _) => RestoreFromTray()));
+            var store = AppServices.TryGetService<ITrayMenuLayoutStore>();
+            var settings = new AppSettings();
+            settings.TrayMenuEditingEnabled = _viewModel?.TrayMenuEditingEnabled ?? false;
+            var layout = TrayMenuResolver.Resolve(settings, store);
+            var items = new TrayMenuBuilder().Build(layout);
 
-            // Избранные базы (закладки Alt+1…9): быстрый запуск без открытия окна.
-            var favorites = _viewModel.GetFavoriteInfobasesOrdered();
-            if (favorites.Count > 0)
+            foreach (var item in items)
+                AppendTrayItem(menu, item);
+        }
+
+        /// <summary>Пересборка меню трея сразу (например после закрытия окна настроек,
+        /// когда изменилась настройка «Правка структуры меню в трее» — issue #62).</summary>
+        public void RebuildTrayMenuNow()
+        {
+            if (_trayIcon?.ContextMenuStrip is { } menu)
+                RebuildTrayMenu(menu);
+        }
+
+        /// <summary>Адаптер пункта чистой модели <see cref="TrayMenuItem"/> к WinForms-меню.</summary>
+        private void AppendTrayItem(Forms.ContextMenuStrip menu, TrayMenuItem item)
+        {
+            switch (item.Kind)
             {
-                menu.Items.Add(new Forms.ToolStripSeparator());
-                menu.Items.Add(CreateTrayHeader(LocalizationManager.T("Main.FavoriteBases")));
+                case TrayItemKind.Open:
+                    menu.Items.Add(CreateTrayItem(item.Text, TrayIconKind.Open, (_, _) => RestoreFromTray()));
+                    break;
 
+                case TrayItemKind.Separator:
+                    menu.Items.Add(new Forms.ToolStripSeparator());
+                    break;
+
+                case TrayItemKind.Header:
+                    AppendTrayBlock(menu, item);
+                    break;
+
+                case TrayItemKind.Submenu:
+                    AppendTraySubmenu(menu, item);
+                    break;
+
+                case TrayItemKind.Settings:
+                    menu.Items.Add(CreateTrayItem(item.Text, TrayIconKind.Settings, (_, _) =>
+                    {
+                        RestoreFromTray();
+                        if (_viewModel.OpenSettingsCommand.CanExecute(null))
+                            _viewModel.OpenSettingsCommand.Execute(null);
+                    }));
+                    break;
+
+                case TrayItemKind.Exit:
+                    menu.Items.Add(CreateTrayItem(item.Text, TrayIconKind.Exit, (_, _) =>
+                    {
+                        _forceClose = true;
+                        Close();
+                    }));
+                    break;
+
+                default:
+                    // issue #62: иконка пользовательской группы — выбранная из каталога.
+                    menu.Items.Add(CreateTrayItem(item.Text, TrayIconKind.Group, null, item.IconKey, item.IconColor));
+                    break;
+            }
+        }
+
+        /// <summary>Блок в стиле «Блок меню»: текст-заголовок, под ним динамическое
+        /// содержимое (как сейчас — избранные/недавние; для служб — плоские пункты
+        /// меню служб; для пользовательских групп — дети компоновки).</summary>
+        private void AppendTrayBlock(Forms.ContextMenuStrip menu, TrayMenuItem item)
+        {
+            if (item.Block == TrayMenuBlockKind.Favorites)
+            {
+                // Избранные базы (закладки Alt+1…9): быстрый запуск без открытия окна.
+                var favorites = _viewModel.GetFavoriteInfobasesOrdered();
+                if (favorites.Count == 0)
+                    return;
+                AddTrayBlockStart(menu);
+                menu.Items.Add(CreateTrayHeader(item.Text));
                 foreach (var (ib, slot) in favorites)
                 {
                     var name = string.IsNullOrWhiteSpace(ib.Name) ? LocalizationManager.T("Main.NoName") : ib.Name;
@@ -268,70 +405,315 @@ namespace Workspace1C
                     AttachLaunchSubmenu(favoriteItem, menu, id);
                     menu.Items.Add(favoriteItem);
                 }
+                return;
             }
 
-            // Недавние базы (по дате последнего запуска)
-            var recent = _viewModel.GetRecentInfobases(7).ToList();
-            if (recent.Count > 0)
+            if (item.Block == TrayMenuBlockKind.Recent)
             {
-                menu.Items.Add(new Forms.ToolStripSeparator());
-                menu.Items.Add(CreateTrayHeader(LocalizationManager.T("Main.RecentBases")));
+                // Недавние базы (по дате последнего запуска) или выбранная база.
+                var recent = _viewModel.GetRecentInfobases(7).ToList();
+                if (recent.Count > 0)
+                {
+                    AddTrayBlockStart(menu);
+                    menu.Items.Add(CreateTrayHeader(item.Text));
+                    foreach (var ib in recent)
+                    {
+                        var name = string.IsNullOrWhiteSpace(ib.Name) ? LocalizationManager.T("Main.NoName") : ib.Name;
+                        if (name.Length > 48)
+                            name = name.Substring(0, 45) + "…";
 
-                foreach (var ib in recent)
+                        var id = ib.Id;
+                        var baseItem = CreateTrayItem(name, TrayIconKind.Database, (_, _) =>
+                            _viewModel.LaunchInfobaseById(id, isConfigurator: false));
+                        AttachLaunchSubmenu(baseItem, menu, id);
+                        menu.Items.Add(baseItem);
+                    }
+                }
+                else if (_viewModel.SelectedInfobase != null)
+                {
+                    AddTrayBlockStart(menu);
+                    menu.Items.Add(CreateTrayHeader(item.Text));
+                    var selName = _viewModel.SelectedInfobase.Name;
+                    if (string.IsNullOrWhiteSpace(selName)) selName = LocalizationManager.T("Main.SelectedBaseNoName");
+                    var selId = _viewModel.SelectedInfobase.Id;
+                    var selItem = CreateTrayItem(selName, TrayIconKind.Database, null);
+                    AttachLaunchSubmenu(selItem, menu, selId);
+                    menu.Items.Add(selItem);
+                }
+                return;
+            }
+
+            if (item.Block == TrayMenuBlockKind.Services)
+            {
+                // Блок «Службы» в стиле «Блок меню»: заголовок, под ним плоские пункты
+                // меню служб (Настроить…, службы/группы, Все сервисы) — issue #62.
+                AddTrayBlockStart(menu);
+                menu.Items.Add(CreateTrayHeader(item.Text));
+                foreach (var mi in BuildServicesMenuItems())
+                    menu.Items.Add(ToServiceTrayItem(mi));
+                return;
+            }
+
+            // Пользовательская группа: заголовок + дети компоновки (в т.ч. перенесённые
+            // блоки с динамическим содержимым — issue #62).
+            AddTrayBlockStart(menu);
+            menu.Items.Add(CreateTrayHeader(item.Text));
+            AppendChildItems(menu.Items, item, menu);
+        }
+
+        /// <summary>Блок (или пользовательская группа) в стиле «Подменю»: пункт с вложенным меню.
+        /// Для Служб — текущий вид (BuildServicesSubmenu); для баз — подменю со списком.</summary>
+        private void AppendTraySubmenu(Forms.ContextMenuStrip menu, TrayMenuItem item)
+        {
+            if (item.Block == TrayMenuBlockKind.Favorites)
+            {
+                var favorites = _viewModel.GetFavoriteInfobasesOrdered();
+                if (favorites.Count == 0)
+                    return;
+                AddTrayBlockStart(menu);
+                var submenu = CreateTrayItem(item.Text, TrayIconKind.Favorite, null);
+                ApplyModernDropDownStyle(submenu.DropDown);
+                foreach (var (ib, slot) in favorites)
                 {
                     var name = string.IsNullOrWhiteSpace(ib.Name) ? LocalizationManager.T("Main.NoName") : ib.Name;
                     if (name.Length > 48)
                         name = name.Substring(0, 45) + "…";
-
                     var id = ib.Id;
-                    var baseItem = CreateTrayItem(name, TrayIconKind.Database, (_, _) =>
+                    var favoriteItem = CreateTrayItem($"{slot}. {name}", TrayIconKind.Favorite, (_, _) =>
                         _viewModel.LaunchInfobaseById(id, isConfigurator: false));
-                    AttachLaunchSubmenu(baseItem, menu, id);
-                    menu.Items.Add(baseItem);
+                    AttachLaunchSubmenu(favoriteItem, menu, id);
+                    submenu.DropDownItems.Add(favoriteItem);
+                }
+                menu.Items.Add(submenu);
+                return;
+            }
+
+            if (item.Block == TrayMenuBlockKind.Recent)
+            {
+                var recent = _viewModel.GetRecentInfobases(7).ToList();
+                if (recent.Count > 0)
+                {
+                    AddTrayBlockStart(menu);
+                    var submenu = CreateTrayItem(item.Text, TrayIconKind.Database, null);
+                    ApplyModernDropDownStyle(submenu.DropDown);
+                    foreach (var ib in recent)
+                    {
+                        var name = string.IsNullOrWhiteSpace(ib.Name) ? LocalizationManager.T("Main.NoName") : ib.Name;
+                        if (name.Length > 48)
+                            name = name.Substring(0, 45) + "…";
+                        var id = ib.Id;
+                        var baseItem = CreateTrayItem(name, TrayIconKind.Database, (_, _) =>
+                            _viewModel.LaunchInfobaseById(id, isConfigurator: false));
+                        AttachLaunchSubmenu(baseItem, menu, id);
+                        submenu.DropDownItems.Add(baseItem);
+                    }
+                    menu.Items.Add(submenu);
+                }
+                return;
+            }
+
+            if (item.Block == TrayMenuBlockKind.Services)
+            {
+                // Стиль «Подменю» для Служб — текущий вид подменю (issue #62).
+                AddTrayBlockStart(menu);
+                menu.Items.Add(BuildServicesSubmenu(item.Text));
+                return;
+            }
+
+            // Пользовательская группа: подменю с детьми компоновки (в т.ч. перенесённые
+            // блоки с динамическим содержимым — issue #62).
+            AddTrayBlockStart(menu);
+            // issue #62: иконка пользовательской группы — выбранная из каталога.
+            var groupSubmenu = CreateTrayItem(item.Text, TrayIconKind.Group, null, item.IconKey, item.IconColor);
+            ApplyModernDropDownStyle(groupSubmenu.DropDown);
+            AppendChildItems(groupSubmenu.DropDownItems, item, groupSubmenu.DropDown);
+            menu.Items.Add(groupSubmenu);
+        }
+
+        /// <summary>Разделитель перед блоком, если меню ещё не пусто (первый фиксированный
+        /// пункт «Открыть программу» уже добавлен адаптером — issue #62).</summary>
+        private void AddTrayBlockStart(Forms.ContextMenuStrip menu)
+        {
+            if (menu.Items.Count > 0)
+                menu.Items.Add(new Forms.ToolStripSeparator());
+        }
+
+        /// <summary>
+        /// Дети группы/подменю (issue #62): разделители добавляются как есть, а блоки
+        /// размещаются ВНУТРИ подменю с полным динамическим содержимым (избранные/
+        /// недавние/службы/вложенные группы) — иначе перенесённый в группу блок
+        /// превращался в «мёртвый» пункт без обработчиков и содержимого
+        /// («Блоки, добавленные в группу, перестают функционировать»).
+        /// </summary>
+        /// <param name="owner">Коллекция пунктов (корневое меню или подменю группы).</param>
+        /// <param name="item">Узел группы с детьми компоновки.</param>
+        /// <param name="toolStrip">Владеющая полоса для стилизации вложенных подменю запуска.</param>
+        private void AppendChildItems(Forms.ToolStripItemCollection owner, TrayMenuItem item, Forms.ToolStrip toolStrip)
+        {
+            foreach (var child in item.Children)
+            {
+                if (child.IsSeparator)
+                {
+                    owner.Add(new Forms.ToolStripSeparator());
+                    continue;
+                }
+
+                switch (child.Kind)
+                {
+                    case TrayItemKind.Header:
+                        AppendTrayBlockContent(owner, toolStrip, child);
+                        break;
+                    case TrayItemKind.Submenu:
+                        AppendTraySubmenuContent(owner, toolStrip, child);
+                        break;
+                    default:
+                        // issue #62: иконка вложенной группы — выбранная из каталога.
+                        owner.Add(CreateTrayItem(child.Text, TrayIconKind.Group, null, child.IconKey, child.IconColor));
+                        break;
                 }
             }
-            else if (_viewModel.SelectedInfobase != null)
+        }
+
+        /// <summary>Содержимое блока «Блок меню» прямо в коллекцию owner (без разделителя-
+        /// начала блока — его добавляет корневой адаптер). Повторяет поведение
+        /// <see cref="AppendTrayBlock"/>, но для вложенных блоков внутри групп (issue #62):
+        /// перенесённые «Избранные/Недавние/Службы» продолжают показывать динамику и клики.</summary>
+        private void AppendTrayBlockContent(Forms.ToolStripItemCollection owner, Forms.ToolStrip toolStrip, TrayMenuItem item)
+        {
+            if (item.Block == TrayMenuBlockKind.Favorites)
             {
-                menu.Items.Add(new Forms.ToolStripSeparator());
-                menu.Items.Add(CreateTrayHeader(LocalizationManager.T("Main.SelectedBase")));
-                var selName = _viewModel.SelectedInfobase.Name;
-                if (string.IsNullOrWhiteSpace(selName)) selName = LocalizationManager.T("Main.SelectedBaseNoName");
-                var selId = _viewModel.SelectedInfobase.Id;
-                var selItem = CreateTrayItem(selName, TrayIconKind.Database, null);
-                AttachLaunchSubmenu(selItem, menu, selId);
-                menu.Items.Add(selItem);
+                var favorites = _viewModel.GetFavoriteInfobasesOrdered();
+                if (favorites.Count == 0)
+                    return;
+                owner.Add(CreateTrayHeader(item.Text));
+                foreach (var (ib, slot) in favorites)
+                {
+                    var name = string.IsNullOrWhiteSpace(ib.Name) ? LocalizationManager.T("Main.NoName") : ib.Name;
+                    if (name.Length > 48)
+                        name = name.Substring(0, 45) + "…";
+                    var id = ib.Id;
+                    var favoriteItem = CreateTrayItem($"{slot}. {name}", TrayIconKind.Favorite, (_, _) =>
+                        _viewModel.LaunchInfobaseById(id, isConfigurator: false));
+                    AttachLaunchSubmenu(favoriteItem, toolStrip, id);
+                    owner.Add(favoriteItem);
+                }
+                return;
             }
 
-            // Подменю «Службы» (issue #11, итерация 2 — группы служб; требования 7OH
-            // к issue #11 от 13:30 и 13:47): над «Синхронизацией с ibases», с
-            // разделителем ПОСЛЕ подменю (требование 7OH).
-            menu.Items.Add(new Forms.ToolStripSeparator());
-            menu.Items.Add(BuildServicesSubmenu());
-            menu.Items.Add(new Forms.ToolStripSeparator());
-            menu.Items.Add(CreateTrayItem(LocalizationManager.T("Main.SyncWithIbases"), TrayIconKind.Sync, (_, _) =>
+            if (item.Block == TrayMenuBlockKind.Recent)
             {
-                RestoreFromTray();
-                if (_viewModel.SynchronizeWithIbasesCommand.CanExecute(null))
-                    _viewModel.SynchronizeWithIbasesCommand.Execute(null);
-            }));
-            menu.Items.Add(CreateTrayItem(LocalizationManager.T("Main.Settings"), TrayIconKind.Settings, (_, _) =>
+                var recent = _viewModel.GetRecentInfobases(7).ToList();
+                if (recent.Count > 0)
+                {
+                    owner.Add(CreateTrayHeader(item.Text));
+                    foreach (var ib in recent)
+                    {
+                        var name = string.IsNullOrWhiteSpace(ib.Name) ? LocalizationManager.T("Main.NoName") : ib.Name;
+                        if (name.Length > 48)
+                            name = name.Substring(0, 45) + "…";
+                        var id = ib.Id;
+                        var baseItem = CreateTrayItem(name, TrayIconKind.Database, (_, _) =>
+                            _viewModel.LaunchInfobaseById(id, isConfigurator: false));
+                        AttachLaunchSubmenu(baseItem, toolStrip, id);
+                        owner.Add(baseItem);
+                    }
+                }
+                else if (_viewModel.SelectedInfobase != null)
+                {
+                    owner.Add(CreateTrayHeader(item.Text));
+                    var selName = _viewModel.SelectedInfobase.Name;
+                    if (string.IsNullOrWhiteSpace(selName)) selName = LocalizationManager.T("Main.SelectedBaseNoName");
+                    var selId = _viewModel.SelectedInfobase.Id;
+                    var selItem = CreateTrayItem(selName, TrayIconKind.Database, null);
+                    AttachLaunchSubmenu(selItem, toolStrip, selId);
+                    owner.Add(selItem);
+                }
+                return;
+            }
+
+            if (item.Block == TrayMenuBlockKind.Services)
             {
-                RestoreFromTray();
-                if (_viewModel.OpenSettingsCommand.CanExecute(null))
-                    _viewModel.OpenSettingsCommand.Execute(null);
-            }));
-            menu.Items.Add(new Forms.ToolStripSeparator());
-            menu.Items.Add(CreateTrayItem(LocalizationManager.T("Main.Exit"), TrayIconKind.Exit, (_, _) =>
+                owner.Add(CreateTrayHeader(item.Text));
+                foreach (var mi in BuildServicesMenuItems())
+                    owner.Add(ToServiceTrayItem(mi));
+                return;
+            }
+
+            // Пользовательская группа внутри группы: заголовок + дети компоновки.
+            owner.Add(CreateTrayHeader(item.Text));
+            AppendChildItems(owner, item, toolStrip);
+        }
+
+        /// <summary>Содержимое блока «Подменю» прямо в коллекцию owner (без разделителя-
+        /// начала блока). Повторяет поведение <see cref="AppendTraySubmenu"/> для вложенных
+        /// подменю внутри групп (issue #62).</summary>
+        private void AppendTraySubmenuContent(Forms.ToolStripItemCollection owner, Forms.ToolStrip toolStrip, TrayMenuItem item)
+        {
+            if (item.Block == TrayMenuBlockKind.Favorites)
             {
-                _forceClose = true;
-                Close();
-            }));
+                var favorites = _viewModel.GetFavoriteInfobasesOrdered();
+                if (favorites.Count == 0)
+                    return;
+                var submenu = CreateTrayItem(item.Text, TrayIconKind.Favorite, null);
+                ApplyModernDropDownStyle(submenu.DropDown);
+                foreach (var (ib, slot) in favorites)
+                {
+                    var name = string.IsNullOrWhiteSpace(ib.Name) ? LocalizationManager.T("Main.NoName") : ib.Name;
+                    if (name.Length > 48)
+                        name = name.Substring(0, 45) + "…";
+                    var id = ib.Id;
+                    var favoriteItem = CreateTrayItem($"{slot}. {name}", TrayIconKind.Favorite, (_, _) =>
+                        _viewModel.LaunchInfobaseById(id, isConfigurator: false));
+                    AttachLaunchSubmenu(favoriteItem, submenu.DropDown, id);
+                    submenu.DropDownItems.Add(favoriteItem);
+                }
+                owner.Add(submenu);
+                return;
+            }
+
+            if (item.Block == TrayMenuBlockKind.Recent)
+            {
+                var recent = _viewModel.GetRecentInfobases(7).ToList();
+                if (recent.Count > 0)
+                {
+                    var submenu = CreateTrayItem(item.Text, TrayIconKind.Database, null);
+                    ApplyModernDropDownStyle(submenu.DropDown);
+                    foreach (var ib in recent)
+                    {
+                        var name = string.IsNullOrWhiteSpace(ib.Name) ? LocalizationManager.T("Main.NoName") : ib.Name;
+                        if (name.Length > 48)
+                            name = name.Substring(0, 45) + "…";
+                        var id = ib.Id;
+                        var baseItem = CreateTrayItem(name, TrayIconKind.Database, (_, _) =>
+                            _viewModel.LaunchInfobaseById(id, isConfigurator: false));
+                        AttachLaunchSubmenu(baseItem, submenu.DropDown, id);
+                        submenu.DropDownItems.Add(baseItem);
+                    }
+                    owner.Add(submenu);
+                }
+                return;
+            }
+
+            if (item.Block == TrayMenuBlockKind.Services)
+            {
+                owner.Add(BuildServicesSubmenu(item.Text));
+                return;
+            }
+
+            // Пользовательская группа: подменю с детьми компоновки.
+            // issue #62: иконка группы — выбранная из каталога (не «совсем другая»).
+            var groupSubmenu = CreateTrayItem(item.Text, TrayIconKind.Group, null, item.IconKey, item.IconColor);
+            ApplyModernDropDownStyle(groupSubmenu.DropDown);
+            AppendChildItems(groupSubmenu.DropDownItems, item, groupSubmenu.DropDown);
+            owner.Add(groupSubmenu);
         }
 
         /// <summary>
         /// Подменю «Предприятие / Конфигуратор» без зазора от родительского пункта.
+        /// Владелец — любая полоса (корневое меню или вложенное подменю группы, issue #62):
+        /// стили подменю запуска копируются из неё.
         /// </summary>
-        private void AttachLaunchSubmenu(Forms.ToolStripMenuItem parent, Forms.ContextMenuStrip ownerMenu, string infobaseId)
+        private void AttachLaunchSubmenu(Forms.ToolStripMenuItem parent, Forms.ToolStrip ownerMenu, string infobaseId)
         {
             parent.DropDownItems.Add(CreateTrayItem(LocalizationManager.T("Main.Enterprise"), TrayIconKind.Enterprise, (_, _) =>
                 _viewModel.LaunchInfobaseById(infobaseId, isConfigurator: false)));
@@ -362,11 +744,17 @@ namespace Workspace1C
             };
         }
 
-        private static Forms.ToolStripMenuItem CreateTrayItem(string text, TrayIconKind kind, EventHandler? onClick)
+        private static Forms.ToolStripMenuItem CreateTrayItem(string text, TrayIconKind kind, EventHandler? onClick,
+            string? iconKey = null, string? iconColor = null)
         {
             var item = new Forms.ToolStripMenuItem(text)
             {
-                Image = GetTrayIcon(kind),
+                // issue #62 («Выбираем из того, что есть - сохраняем. Иконка совсем другая»):
+                // пользовательская группа трея получает ВЫБРАННУЮ иконку (ключ каталога +
+                // цвет), а не всегда стандартную иконку группы.
+                Image = !string.IsNullOrWhiteSpace(iconKey)
+                    ? DrawCustomTrayIcon(iconKey, iconColor, TrayMenuIconSize)
+                    : GetTrayIcon(kind),
                 ImageScaling = Forms.ToolStripItemImageScaling.None,
                 DisplayStyle = Forms.ToolStripItemDisplayStyle.ImageAndText,
                 ImageAlign = Drawing.ContentAlignment.MiddleLeft,
@@ -377,6 +765,76 @@ namespace Workspace1C
             if (onClick != null)
                 item.Click += onClick;
             return item;
+        }
+
+        /// <summary>
+        /// Иконка пользовательской группы трея по ключу каталога (WPF-геометрия активного
+        /// набора иконок через <see cref="Converters.IconKeyToGeometryConverter.ResolveGeometry"/>
+        /// + цвет #RRGGBB; issue #62). PackIcon-имя каталога («Magnify», «Cog») сначала
+        /// отображается на парный ключ геометрии Icon* (UtilitiesMenuCatalog.WpfIconGeometryKey),
+        /// иначе резолв уходил бы в запасную «папку» — «совсем другая иконка».
+        /// Неизвестный/пустой ключ — стандартная иконка группы.
+        /// </summary>
+        private static Drawing.Image DrawCustomTrayIcon(string iconKey, string? iconColorHex, int size)
+        {
+            var geometryKey = Workspace1C.Services.UtilitiesMenuCatalog.WpfIconGeometryKey(iconKey);
+            if (string.IsNullOrEmpty(geometryKey))
+                geometryKey = iconKey;
+            var geometry = Workspace1C.Converters.IconKeyToGeometryConverter.ResolveGeometry(geometryKey);
+            if (geometry is null || geometry.IsEmpty())
+                return GetTrayIcon(TrayIconKind.Group);
+
+            var brush = ParseSymbolBrush(iconColorHex);
+            var visual = new DrawingVisual();
+            using (var dc = visual.RenderOpen())
+            {
+                // issue #62 (7OH: «Иконка не влазит — справа обрезана»): геометрия иконок
+                // Material/Fluent лежит в viewBox ~24×24 со смещением от начала координат
+                // (например у «лупы» контур x∈[3; 20,5]). Прежний код только масштабировал
+                // геометрию и рисовал её в собственных координатах — при bounds меньше ячейки
+                // scale > 1 и правый/нижний край глифа уходил за границы битмапа size×size,
+                // а превью редактора (Path + Stretch.Uniform) вписывало глиф целиком — отсюда
+                // расхождение превью и трея. Теперь <see cref="TrayMenuIconFitter"/> вписывает
+                // границы геометрии в ячейку (масштаб + сдвиг к началу + центрирование, глиф
+                // ~90% ячейки — как у стандартных иконок трея и превью).
+                var bounds = geometry.Bounds;
+                var fit = Workspace1C.Services.TrayMenuIconFitter.Fit(
+                    bounds.X, bounds.Y, bounds.Width, bounds.Height, size);
+                // Сдвиг пушится ДО масштаба: последний пушнутый трансформ применяется
+                // первым, поэтому точка p → p*Scale + (OffsetX, OffsetY).
+                dc.PushTransform(new TranslateTransform(fit.OffsetX, fit.OffsetY));
+                if (fit.Scale != 1d)
+                    dc.PushTransform(new ScaleTransform(fit.Scale, fit.Scale));
+                dc.DrawGeometry(brush, null, geometry);
+            }
+
+            var bmp = new RenderTargetBitmap(size, size, 96, 96, PixelFormats.Pbgra32);
+            bmp.Render(visual);
+
+            var encoder = new PngBitmapEncoder();
+            encoder.Frames.Add(BitmapFrame.Create(bmp));
+            using var ms = new MemoryStream();
+            encoder.Save(ms);
+            return new Drawing.Bitmap(ms);
+        }
+
+        /// <summary>Кисть цвета иконки из #RRGGBB (невалидный/пустой — серый, как у «Без группы»).</summary>
+        private static SolidColorBrush ParseSymbolBrush(string? colorHex)
+        {
+            if (string.IsNullOrWhiteSpace(colorHex))
+                return new SolidColorBrush(Colors.Gray);
+            try
+            {
+                var text = colorHex.Trim().TrimStart('#');
+                var r = Convert.ToInt32(text.Substring(0, 2), 16);
+                var g = Convert.ToInt32(text.Substring(2, 2), 16);
+                var b = Convert.ToInt32(text.Substring(4, 2), 16);
+                return new SolidColorBrush(Color.FromRgb((byte)r, (byte)g, (byte)b));
+            }
+            catch
+            {
+                return new SolidColorBrush(Colors.Gray);
+            }
         }
 
         private static Forms.ToolStripLabel CreateTrayHeader(string text)
@@ -588,6 +1046,98 @@ namespace Workspace1C
                 WindowState = WindowState.Normal;
         }
 
+        /// <summary>Сворачивание при старте уже запланировано (issue #198 п.2).</summary>
+        private bool _startupMinimizeScheduled;
+
+        /// <summary>Сворачивание при старте уже применено — защита от двойного срабатывания.</summary>
+        private bool _startupMinimizeApplied;
+
+        /// <summary>
+        /// Issue #198: применяет настройку «Сворачивать после запуска». Вызывается из
+        /// обработчика Loaded после инициализации трея и восстановления блокировки.
+        /// Если настройка включена, окно уводится в трей (трей на Windows всегда доступен),
+        /// иначе — обычный показ. При активной блокировке (issue #294) окно не прячется:
+        /// сначала пользователь должен увидеть запрос пароля.
+        /// <para>
+        /// Issue #198 п.2: сворачивание НЕ применяется прямо здесь — <c>Loaded</c> наступает
+        /// раньше первого кадра, и спрятанное окно оставляло видимым прозрачный стеклянный
+        /// корень без содержимого. Действие откладывается до отрисовки первого кадра
+        /// (<c>ContentRendered</c>), а перед уходом в трей/панель задач снимается прозрачный
+        /// оверлей (см. <see cref="ResetStartupTransparencyOverlay"/>).
+        /// </para>
+        /// </summary>
+        public void ApplyStartupMinimize()
+        {
+            var plan = Services.StartupMinimizePlanner.Plan(
+                minimizeOnStartup: _viewModel?.MinimizeOnStartup == true,
+                trayAvailable: true,
+                appLocked: _viewModel?.IsAppLocked == true);
+            if (!plan.ShouldApply || _startupMinimizeScheduled)
+                return;
+            _startupMinimizeScheduled = true;
+
+            void Apply() => ApplyStartupMinimizeNow(plan);
+
+            void OnFirstFrameRendered(object? sender, EventArgs e)
+            {
+                ContentRendered -= OnFirstFrameRendered;
+                // Отдельным проходом диспетчера после кадра — чтобы окно успело отрисоваться.
+                Dispatcher.BeginInvoke(new Action(Apply),
+                    System.Windows.Threading.DispatcherPriority.ContextIdle);
+            }
+
+            ContentRendered += OnFirstFrameRendered;
+            // Страховка: если ContentRendered по какой-то причине уже прошёл (окно
+            // отрисовано раньше Loaded), применяем на простое диспетчера. Idle ниже
+            // Render, поэтому выполнится только после отрисовки кадра.
+            Dispatcher.BeginInvoke(new Action(Apply),
+                System.Windows.Threading.DispatcherPriority.ApplicationIdle);
+        }
+
+        /// <summary>Немедленно применяет план сворачивания (после первого кадра).</summary>
+        private void ApplyStartupMinimizeNow(Services.StartupMinimizePlan plan)
+        {
+            if (_startupMinimizeApplied)
+                return;
+            _startupMinimizeApplied = true;
+
+            // Issue #198 п.2: перед уходом окна снимаем прозрачный оверлей.
+            if (plan.ResetTransparencyOverlay)
+                ResetStartupTransparencyOverlay();
+
+            switch (plan.Action)
+            {
+                case Services.StartupMinimizeAction.MinimizeToTray:
+                    MinimizeToTray();
+                    break;
+                case Services.StartupMinimizeAction.Minimize:
+                    // Явное сворачивание в панель задач (трей недоступен) — окно не остаётся
+                    // на экране прозрачным прямоугольником.
+                    WindowState = WindowState.Minimized;
+                    break;
+            }
+        }
+
+        /// <summary>
+        /// Issue #198 п.2: снимает «прозрачный оверлей» перед уходом окна в трей/панель
+        /// задач. Пока окно ещё видимо, доводим раскладку до конца и перерисовываем
+        /// стеклянный корень (issue #195), чтобы к моменту <c>Hide()</c>/<c>Minimized</c>
+        /// не осталось пустого прозрачного окна без содержимого.
+        /// </summary>
+        private void ResetStartupTransparencyOverlay()
+        {
+            try
+            {
+                UpdateLayout();
+                RootContentHost?.InvalidateVisual();
+                InvalidateVisual();
+            }
+            catch
+            {
+                // Снятие оверлея не должно блокировать уход в трей/панель задач.
+            }
+        }
+
         /// <summary>
         /// Обработчик события «действие после запуска базы/конфигуратора»:
         /// сворачивает окно в трей или полностью закрывает приложение согласно
@@ -628,9 +1178,39 @@ namespace Workspace1C
 
         private void RestoreFromTray()
         {
+            // Issue #188: показ из трея — до Show фиксируем, что пришло с диска/из памяти
+            // (no-op без флага CM_WINDOWSTATE).
+            Services.WindowStateTrace.Log(
+                "trayShow",
+                WindowState.ToString(),
+                new Services.WindowLayoutBounds(ActualWidth, ActualHeight, Left, Top),
+                new Services.WindowLayoutBounds(RestoreBounds.Width, RestoreBounds.Height, RestoreBounds.Left, RestoreBounds.Top),
+                IsLoaded,
+                "before");
+
             Show();
             if (WindowState == WindowState.Minimized)
                 WindowState = WindowState.Normal;
+
+            // Issue #188: при уходе в трей (MinimizeToTray) развёрнутое окно могло
+            // потерять Maximized — Minimized переводится в Normal. Если сохранено
+            // Maximized, возвращаем развёрнутое состояние при показе, иначе после
+            // закрытия на диск попадёт Normal с maximized-размерами.
+            if (_viewModel is not null
+                && Services.WindowStateRestorePolicy.ShouldReapplyMaximized(
+                    _viewModel.SavedWindowState, WindowState.ToString()))
+            {
+                WindowState = WindowState.Maximized;
+            }
+
+            Services.WindowStateTrace.Log(
+                "trayShow",
+                WindowState.ToString(),
+                new Services.WindowLayoutBounds(ActualWidth, ActualHeight, Left, Top),
+                new Services.WindowLayoutBounds(RestoreBounds.Width, RestoreBounds.Height, RestoreBounds.Left, RestoreBounds.Top),
+                IsLoaded,
+                "after");
+
             Activate();
             Topmost = true;
             Topmost = false;
@@ -677,6 +1257,10 @@ namespace Workspace1C
             _ctrlRightClickPending = false;
             _suppressedTrayMenu = null;
             _servicesTrayMenu = null;
+            // issue #200: отписка от индикатора и освобождение кэша композитов.
+            UnsubscribeTrayActivity();
+            _trayActivity = null;
+            _trayBaseIcon = null;
             if (_trayIcon != null)
             {
                 _trayIcon.Visible = false;
@@ -799,10 +1383,12 @@ namespace Workspace1C
             _ = cache.RefreshAsync(names);
         }
 
-        /// <summary>Подменю «Службы» для штатного меню трея (WinForms-адаптер модели ServiceTrayMenuBuilder).</summary>
-        private Forms.ToolStripMenuItem BuildServicesSubmenu()
+        /// <summary>Подменю «Службы» для штатного меню трея (WinForms-адаптер модели
+        /// ServiceTrayMenuBuilder). <paramref name="title"/> — заголовок подменю
+        /// из компоновки (по умолчанию — ключ «Tray.Services»).</summary>
+        private Forms.ToolStripMenuItem BuildServicesSubmenu(string? title = null)
         {
-            var submenu = CreateTrayItem(LocalizationManager.T("Tray.Services"), TrayIconKind.Service, null);
+            var submenu = CreateTrayItem(title ?? LocalizationManager.T("Tray.Services"), TrayIconKind.Service, null);
             ApplyModernDropDownStyle(submenu.DropDown);
             foreach (var item in BuildServicesMenuItems())
                 submenu.DropDownItems.Add(ToServiceTrayItem(item));
@@ -1029,6 +1615,12 @@ namespace Workspace1C
             if (names.Count == 0)
                 return;
 
+            // issue #200: индикатор в трее на всю операцию. Для группы/«Все сервисы» —
+            // Begin один раз на весь пакет (а не на каждый элемент), поэтому индикатор
+            // горит ровно одну операцию.
+            var activity = AppServices.TryGetService<Services.TrayServiceActivityIcon>();
+            activity?.Begin();
+
             // Операции со службами блокирующие (ServiceController) — в фоне
             // (требование Задачи 4: не блокировать UI-поток).
             Task.Run(() =>
@@ -1050,7 +1642,12 @@ namespace Workspace1C
                         // Отдельная служба не должна останавливать остальные.
                     }
                 }
-            }).ContinueWith(_ => Dispatcher.BeginInvoke(new Action(RebuildTrayMenuFromServices)), TaskScheduler.Default);
+            }).ContinueWith(_ =>
+            {
+                Dispatcher.BeginInvoke(new Action(RebuildTrayMenuFromServices));
+                // issue #200: гарантированный возврат обычной иконки (успех или ошибка).
+                activity?.End();
+            }, TaskScheduler.Default);
         }
 
         /// <summary>Пересборка меню трея после операции со службами (статусы обновились).</summary>

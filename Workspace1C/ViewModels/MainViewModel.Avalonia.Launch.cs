@@ -1,4 +1,5 @@
 #if LINUX
+using System.IO;
 using System.Windows.Input;
 using Avalonia.Threading;
 using Workspace1C.Localization;
@@ -61,7 +62,20 @@ public partial class MainViewModel : ViewModelBase
             AfterLaunchRequested?.Invoke(action);
     }
 
-    private void Launch(ICommand launchVmCommand, LaunchKind kind) => launchVmCommand.Execute(kind);
+    private void Launch(ICommand launchVmCommand, LaunchKind kind)
+    {
+        // Issue #120: активация открытого окна Конфигуратора вместо нового запуска.
+        // На Linux перечисление/активация окон не поддержаны (нужны wmctrl/xdotool) —
+        // TryActivateConfiguratorWindow всегда возвращает false и выполняется
+        // обычный запуск (graceful fallback).
+        if (kind == LaunchKind.Configurator && TryActivateConfiguratorWindow(SelectedInfobase))
+        {
+            _logger.Info($"Активировано окно Конфигуратора базы «{SelectedInfobase!.Name}» вместо запуска нового (issue #120)");
+            return;
+        }
+
+        launchVmCommand.Execute(kind);
+    }
 
     /// <summary>
     /// Запуск с разовыми параметрами: диалог правит параметры только на один
@@ -73,7 +87,10 @@ public partial class MainViewModel : ViewModelBase
         if (infobase is null)
             return;
 
-        var dialog = new Workspace1C.LaunchParametersWindow(infobase.LaunchParameters ?? string.Empty);
+        var dialog = new Workspace1C.LaunchParametersWindow(
+            infobase.LaunchParameters ?? string.Empty,
+            CustomLaunchParameters,
+            SetCustomLaunchParameters);
         if (!dialog.ShowDialogSync(OwnerWindow()))
             return;
 
@@ -93,60 +110,39 @@ public partial class MainViewModel : ViewModelBase
         }
     }
 
+    /// <summary>Пользовательские параметры запуска, добавленные в справочник параметров (issue #141).</summary>
+    public IReadOnlyList<string> CustomLaunchParameters => _customLaunchParameters;
+
     /// <summary>
-    /// Запуск с авторизацией: сохранённые имя и пароль на один раз убираются,
-    /// чтобы платформа спросила их сама. Прежние значения возвращаются всегда.
+    /// Сохраняет список пользовательских параметров запуска (дополняет справочник ключей командной строки).
     /// </summary>
-    private void LaunchWithAuth()
+    public void SetCustomLaunchParameters(IEnumerable<string> values)
+    {
+        _customLaunchParameters = new List<string>(
+            (values ?? Enumerable.Empty<string>())
+            .Select(v => v.Trim())
+            .Where(v => !string.IsNullOrWhiteSpace(v))
+            .Distinct(StringComparer.OrdinalIgnoreCase));
+        _settings.CustomLaunchParameters = _customLaunchParameters.ToList();
+        SaveSettingsSilently();
+    }
+
+    /// <summary>
+    /// Запуск с авторизацией (issue #48): платформа обязательно спрашивает имя и пароль.
+    /// Сохранённые учётные данные (общие и отдельные для режима) не подставляются, ключ
+    /// <c>/WA-</c> отключает автовход по учётной записи ОС — см.
+    /// <see cref="OneCLauncher.RequestAuthPrompt"/>. Учётные данные базы не меняются:
+    /// флаг «съедается» сборкой аргументов, даже если запуск ушёл после асинхронной
+    /// pre-команды (раньше восстановление в finally опережало такой запуск).
+    /// </summary>
+    private void LaunchWithAuth(LaunchKind kind)
     {
         var infobase = SelectedInfobase;
-        if (infobase?.Connection is not { } connection)
+        if (infobase is null)
             return;
 
-        var savedUser = connection.User;
-        var savedPassword = connection.Password;
-        var savedMode = connection.AuthenticationMode;
-
-        // У базы может быть отдельная авторизация Предприятия, и лаунчер
-        // предпочитает именно её: без этого пункт молча запускал бы клиент
-        // с сохранёнными учётными данными.
-        var enterpriseAuth = infobase.EnterpriseAuth;
-        var savedAuthUser = enterpriseAuth?.User;
-        var savedAuthPassword = enterpriseAuth?.Password;
-        var savedAuthMode = enterpriseAuth?.AuthenticationMode;
-
-        try
-        {
-            connection.User = string.Empty;
-            connection.Password = string.Empty;
-            connection.AuthenticationMode = AuthenticationMode.Prompt;
-
-            if (enterpriseAuth is not null)
-            {
-                enterpriseAuth.User = string.Empty;
-                enterpriseAuth.Password = string.Empty;
-                enterpriseAuth.AuthenticationMode = AuthenticationMode.Prompt;
-            }
-
-            Launch(_launchVm.LaunchCommand, LaunchKind.Enterprise);
-        }
-        finally
-        {
-            connection.User = savedUser;
-            connection.Password = savedPassword;
-            connection.AuthenticationMode = savedMode;
-
-            if (enterpriseAuth is not null)
-            {
-                enterpriseAuth.User = savedAuthUser ?? string.Empty;
-                enterpriseAuth.Password = savedAuthPassword ?? string.Empty;
-                enterpriseAuth.AuthenticationMode = savedAuthMode ?? AuthenticationMode.Prompt;
-            }
-
-            // Причина та же, что и у запуска с параметрами: успешный запуск
-            // сохраняет базы изнутри, и пустые учётные данные уже на диске.
-            SaveSilently();
-        }
+        OneCLauncher.RequestAuthPrompt(infobase);
+        Launch(_launchVm.LaunchCommand, kind);
     }
 
     /// <summary>
@@ -156,6 +152,12 @@ public partial class MainViewModel : ViewModelBase
     /// выделение, правую панель и строку состояния. Источник записи в истории
     /// тот же, что у автора. Пользовательские скрипты (функция №8, 0.3.9.98)
     /// выполняются и при запуске из трея.
+    /// <para>
+    /// Issue #156: на Linux трей запускает базу напрямую через лаунчер, без
+    /// переопределений «Текущей сессии» (в WPF-версии трей идёт через
+    /// <c>LaunchEnterpriseWithSessionOverrides</c>). Поэтому разовый override
+    /// здесь не применяется и не расходуется — сбрасывать нечего.
+    /// </para>
     /// </summary>
     public void LaunchFromTray(Infobase ib, bool configurator)
     {
@@ -171,6 +173,14 @@ public partial class MainViewModel : ViewModelBase
         try
         {
             await RunPreLaunchScriptAsync(ib);
+            // Issue #120: активация открытого окна Конфигуратора; на Linux активация
+            // окон не поддержана — TryActivateConfiguratorWindow вернёт false и
+            // выполнится обычный запуск (graceful fallback).
+            if (configurator && TryActivateConfiguratorWindow(ib))
+            {
+                _logger.Info($"[tray] Активировано окно Конфигуратора базы «{ib.Name}» вместо запуска нового (issue #120)");
+                return;
+            }
             var ok = configurator
                 ? _launcher.Launch(ib, Services.OneCLaunchMode.Configurator)
                 : _launcher.Launch(ib, Services.OneCLaunchMode.Enterprise);
@@ -327,12 +337,90 @@ public partial class MainViewModel : ViewModelBase
         if (string.IsNullOrWhiteSpace(path))
             return;
 
-        if (!OneCLauncher.RunDesignerBatch(ib, operation, path))
+        StartDesignerDump(ib, operation, path, startedKey, titleKey, allowRetry: true);
+    }
+
+    /// <summary>
+    /// Запускает выгрузку .dt/.cf и при отказе показывает причину (issue #181): открытый
+    /// конфигуратор или занятая база/файл — понятное предупреждение с просьбой закрыть
+    /// конфигуратор, предложение открыть папку и повторить выгрузку (не более одного раза).
+    /// </summary>
+    private void StartDesignerDump(Infobase ib, OneCLauncher.DesignerBatchOperation operation,
+        string path, string startedKey, string titleKey, bool allowRetry)
+    {
+        if (OneCLauncher.RunDesignerBatch(ib, operation, path, credential: null,
+                repositoryVersion: null, repositoryReportBegin: null, repositoryReportEnd: null,
+                permissionCode: null, out var startError))
+        {
+            ib.AddLaunchHistory(
+                operation == OneCLauncher.DesignerBatchOperation.DumpIB ? "DumpDT" : "DumpCF", path);
+            SaveSilently();
+            _dialog.ShowInfo(LocalizationManager.T(startedKey), LocalizationManager.T(titleKey));
+            return;
+        }
+
+        var kind = DesignerLockClassifier.Classify(startError);
+        if (!DesignerLockClassifier.IsLockRelated(kind))
+        {
+            _logger.Warn($"Выгрузка «{ib.Name}» не запущена: {startError}");
+            _dialog.ShowError(
+                string.IsNullOrWhiteSpace(startError)
+                    ? LocalizationManager.T("Main.OperationFailedDefault")
+                    : startError!,
+                LocalizationManager.T("Main.OperationErrorTitle"));
+            return;
+        }
+
+        _logger.Warn($"Выгрузка «{ib.Name}» заблокирована ({kind}): {startError}");
+        var warningTitle = LocalizationManager.T("Launcher.DumpBlockedWarningTitle");
+        var warningBody = string.Format(
+            LocalizationManager.T("Launcher.DumpBlockedWarningBody"), ib.Name,
+            startError?.Trim() ?? LocalizationManager.T("Main.OperationFailedDefault"));
+        if (!allowRetry)
+            warningBody += "\n\n" + LocalizationManager.T("Launcher.DumpStillBlocked");
+        _dialog.ShowWarning(warningBody, warningTitle);
+
+        var folder = Path.GetDirectoryName(path);
+        if (!string.IsNullOrWhiteSpace(folder) && Directory.Exists(folder) &&
+            _dialog.Confirm(LocalizationManager.T("Launcher.DumpOpenFolderPrompt"), warningTitle))
+            CacheFolderOpener.TryOpenDirectory(folder);
+
+        if (!allowRetry)
             return;
 
-        ib.AddLaunchHistory(operation == OneCLauncher.DesignerBatchOperation.DumpIB ? "DumpDT" : "DumpCF", path);
-        SaveSilently();
-        _dialog.ShowInfo(LocalizationManager.T(startedKey), LocalizationManager.T(titleKey));
+        if (_dialog.Confirm(LocalizationManager.T("Launcher.DumpRetryPrompt"), warningTitle))
+            StartDesignerDump(ib, operation, path, startedKey, titleKey, allowRetry: false);
+    }
+
+    /// <summary>
+    /// Завершение пакетной операции DESIGNER (issue #181): если 1С сообщила о монопольном
+    /// доступе/занятом файле уже после старта, показываем то же понятное предупреждение,
+    /// что и при отказе запуска, а не сырой текст ошибки.
+    /// </summary>
+    private void OnDesignerBatchCompletedLockAware(object? sender, OneCLauncher.DesignerBatchInfo e)
+    {
+        if (e.Success)
+            return;
+
+        Dispatcher.UIThread.Post(() =>
+        {
+            _logger.Error($"Ошибка пакетной операции: {e.ErrorMessage}");
+            var kind = DesignerLockClassifier.Classify(e.ErrorMessage);
+            if (DesignerLockClassifier.IsLockRelated(kind))
+            {
+                _dialog.ShowWarning(
+                    string.Format(LocalizationManager.T("Launcher.DumpBlockedWarningBody"),
+                        e.InfobaseName,
+                        e.ErrorMessage?.Trim() ?? LocalizationManager.T("Main.OperationFailedDefault")),
+                    LocalizationManager.T("Launcher.DumpBlockedWarningTitle"));
+            }
+            else
+            {
+                _dialog.ShowError(
+                    e.ErrorMessage ?? LocalizationManager.T("Main.OperationFailedDefault"),
+                    LocalizationManager.T("Main.OperationErrorTitle"));
+            }
+        });
     }
 
     private void RefreshConfigurationInfo(object? parameter)
@@ -689,6 +777,10 @@ public partial class MainViewModel : ViewModelBase
     /// Запускает Предприятие для всех баз с закладками (Alt+E). Массовый запуск идёт
     /// напрямую через лаунчер, как запуск из трея (LaunchFromTray), чтобы не таскать
     /// выделение по каждой базе.
+    /// <para>
+    /// Issue #156: переопределения «Текущей сессии» здесь не применяются (каждая база
+    /// стартует по своим настройкам), поэтому разовый override не расходуется.
+    /// </para>
     /// </summary>
     public void LaunchAllBookmarks()
     {
@@ -748,124 +840,43 @@ public partial class MainViewModel : ViewModelBase
 
         infobase.IsPinned = !infobase.IsPinned;
         SaveSilently();
+        // Закрепление меняет GroupSortOrder и порядок строк в плоских списках
+        // «Избранное»/«Недавние»: их кэши сбрасываем, чтобы при переключении вкладки
+        // список построился заново. Текущее дерево при этом не пересобирается (issue #173).
+        _listFilter.Invalidate();
         UpdatePinnedSection(infobase);
     }
 
     /// <summary>
-    /// Точечно обновляет узел «Закреплённые», как это делает WPF-версия
-    /// (ApplyPinToggle / UpdatePinnedSection): полная пересборка дерева здесь
-    /// стоила бы пересоздания всех строк и потери выделения. Узел правится
-    /// всегда, а в видимый список попадает только когда он там уместен:
-    /// AllGroupNodes переживает и фильтр, и отключение группировки, и после
-    /// возврата к группам список берётся именно оттуда.
+    /// Точечно обновляет узел «Закреплённые» (issue #173) в постоянном наборе корней
+    /// <see cref="AllGroupNodes"/>. Набор переживает и фильтр, и отключение группировки,
+    /// поэтому закрепление из «Недавних»/«Избранного» сразу видно при возврате к группам —
+    /// без перезапуска и без полной пересборки дерева (выделение и прокрутка целы).
     /// </summary>
     private void UpdatePinnedSection(Infobase infobase)
     {
-        var pinnedVisible = _groupByGroup && !IsFilterModeActive();
-        var pinned = AllGroupNodes.FirstOrDefault(node => node.Group is null
-            && string.Equals(node.Marker, GroupNodeViewModel.PinnedMarker, StringComparison.Ordinal));
+        // Сначала возвращаем строку на место в её группе (закреплённые идут первыми,
+        // GroupSortOrder), затем точечно правим узел «Закреплённые» — общий код с WPF.
+        PinnedSectionSync.SortOwningNode(AllGroupNodes, infobase, ApplyCurrentSort, _showEmptyGroups);
+        PinnedSectionSync.Apply(
+            AllGroupNodes,
+            infobase,
+            CreatePinnedNode,
+            _showEmptyGroups,
+            ApplyCurrentSort);
 
-        // Закрепление меняет и порядок внутри своей группы: закреплённые идут
-        // первыми (GroupSortOrder). Без этого строка осталась бы на прежнем
-        // месте до следующей полной пересборки.
-        SortOwningNode(infobase);
-
-        if (infobase.IsPinned)
-        {
-            if (pinned is null)
-            {
-                pinned = new GroupNodeViewModel(null, marker: GroupNodeViewModel.PinnedMarker);
-                pinned.Infobases.Add(infobase);
-                pinned.PopulateItems(_showEmptyGroups);
-                ApplyExpandedState(pinned);
-                SubscribeExpandedTracking(pinned);
-                AllGroupNodes.Insert(0, pinned);
-                if (pinnedVisible)
-                    GroupNodes.Insert(0, pinned);
-                return;
-            }
-
-            if (!pinned.Infobases.Contains(infobase))
-            {
-                pinned.Infobases.Add(infobase);
-                SortNodeInfobases(pinned);
-                pinned.PopulateItems(_showEmptyGroups);
-            }
-            else
-            {
-                pinned.NotifyCountChanged();
-            }
-
-            return;
-        }
-
-        if (pinned is null)
-            return;
-
-        pinned.Infobases.Remove(infobase);
-        if (pinned.Infobases.Count > 0)
-        {
-            pinned.PopulateItems(_showEmptyGroups);
-            return;
-        }
-
-        // Узел «Закреплённые» опустел — узел уничтожается: отписываем от коллекций
-        // (issue #21, эксперимент A 1.0.0.34), затем удаляем из обоих списков.
-        pinned.Detach();
-        AllGroupNodes.Remove(pinned);
-        GroupNodes.Remove(pinned);
+        // Стабильный набор корней (issue #21, Этап F): в плоском режиме правится только
+        // скрытый узел, видимым он станет при возврате к группам без пересборки.
+        ApplyStableRoots(IsFilterModeActive() || !_groupByGroup);
     }
 
-    /// <summary>
-    /// Переупорядочивает узел, в котором лежит база, кроме служебного узла
-    /// «Закреплённые»: его состав меняется отдельно.
-    /// </summary>
-    private void SortOwningNode(Infobase infobase)
+    /// <summary>Создаёт узел «Закреплённые» с сохранённым состоянием развёрнутости (Avalonia).</summary>
+    private GroupNodeViewModel CreatePinnedNode()
     {
-        foreach (var root in AllGroupNodes)
-        {
-            var owner = FindNodeWith(root, infobase);
-            if (owner is null
-                || string.Equals(owner.Marker, GroupNodeViewModel.PinnedMarker, StringComparison.Ordinal))
-                continue;
-
-            SortNodeInfobases(owner);
-            owner.PopulateItems(_showEmptyGroups);
-            return;
-        }
-    }
-
-    /// <summary>Ищет узел дерева, в списке баз которого лежит указанная база.</summary>
-    private static GroupNodeViewModel? FindNodeWith(GroupNodeViewModel node, Infobase infobase)
-    {
-        if (node.Infobases.Contains(infobase))
-            return node;
-
-        foreach (var child in node.Children)
-        {
-            var found = FindNodeWith(child, infobase);
-            if (found is not null)
-                return found;
-        }
-
-        return null;
-    }
-
-    /// <summary>Переупорядочивает базы узла по текущему полю сортировки.</summary>
-    private void SortNodeInfobases(GroupNodeViewModel node)
-    {
-        var sorted = ApplyCurrentSort(node.Infobases).ToList();
-        node.SetNotificationsSuppressed(true);
-        try
-        {
-            node.Infobases.Clear();
-            foreach (var infobase in sorted)
-                node.Infobases.Add(infobase);
-        }
-        finally
-        {
-            node.SetNotificationsSuppressed(false);
-        }
+        var pinned = new GroupNodeViewModel(null, marker: GroupNodeViewModel.PinnedMarker);
+        ApplyExpandedState(pinned);
+        SubscribeExpandedTracking(pinned);
+        return pinned;
     }
 }
 #endif

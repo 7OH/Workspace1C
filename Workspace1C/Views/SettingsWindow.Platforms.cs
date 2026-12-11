@@ -17,6 +17,7 @@ using MaterialDesignThemes.Wpf;
 using Workspace1C.Localization;
 using Workspace1C.Models;
 using Workspace1C.Services;
+using Workspace1C.Services.Licensing;
 using Workspace1C.Themes;
 using Workspace1C.ViewModels;
 using Drawing = System.Drawing;
@@ -209,68 +210,26 @@ namespace Workspace1C
         /// «Экспорт в файл *.v8i…» (issue #29): выгружает список баз и групп приложения
         /// в произвольный файл ibases.v8i, выбранный пользователем (SaveFileDialog).
         /// Не привязан к основному списку пользователя — позволяет подготовить общий
-        /// список информационных баз в отдельном профиле/файле.
+        /// список информационных баз в отдельном профиле/файле. Единая команда
+        /// <see cref="MainViewModel.ExportToIbasesFileCommand"/> используется и меню
+        /// «Утилиты» — оба места работают через один диалог и сервис.
         /// </summary>
         private void OnExportIbasesV8iFile_Click(object sender, RoutedEventArgs e)
         {
-            var dialog = new SaveFileDialog
-            {
-                Title = LocalizationManager.T("Settings.Bases.ExportV8iFileDialogTitle"),
-                Filter = $"{LocalizationManager.T("Settings.Ibases.FileFilter")}|*.v8i|{LocalizationManager.T("Common.AllFiles")}|*.*",
-                FileName = "ibases.v8i",
-                DefaultExt = ".v8i",
-                AddExtension = true
-            };
-
-            if (dialog.ShowDialog() != true)
-                return;
-
-            if (_viewModel.ExportToIbasesFile(dialog.FileName))
-            {
-                _dialogs.ShowInfo(
-                    string.Format(LocalizationManager.T("Settings.Bases.ExportV8iFileDone"), dialog.FileName),
-                    LocalizationManager.T("Settings.Bases.ExportV8iFileTitle"));
-            }
-            else
-            {
-                _dialogs.ShowError(
-                    LocalizationManager.T("Settings.Bases.ExportV8iFileFailed"),
-                    LocalizationManager.T("Settings.Bases.ExportV8iFileTitle"));
-            }
+            _viewModel.ExportToIbasesFileCommand.Execute(null);
         }
-
+ 
         /// <summary>
         /// «Импорт из файла *.v8i…» (issue #29): загружает список баз из произвольного
         /// файла ibases.v8i, выбранного пользователем (OpenFileDialog). Не привязан
         /// к основному списку пользователя — позволяет загрузить общий список
-        /// информационных баз из отдельного профиля/файла.
+        /// информационных баз из отдельного профиля/файла. Единая команда
+        /// <see cref="MainViewModel.ImportFromIbasesFileCommand"/> используется и меню
+        /// «Утилиты» — оба места работают через один диалог и сервис.
         /// </summary>
         private void OnImportIbasesV8iFile_Click(object sender, RoutedEventArgs e)
         {
-            var dialog = new OpenFileDialog
-            {
-                Title = LocalizationManager.T("Settings.Bases.ImportV8iFileDialogTitle"),
-                Filter = $"{LocalizationManager.T("Settings.Ibases.FileFilter")}|*.v8i|{LocalizationManager.T("Common.AllFiles")}|*.*",
-                CheckFileExists = true,
-                Multiselect = false
-            };
-
-            if (dialog.ShowDialog() != true)
-                return;
-
-            if (_viewModel.ImportFromIbasesFile(dialog.FileName))
-            {
-                _dialogs.ShowInfo(
-                    string.Format(LocalizationManager.T("Settings.Bases.ImportV8iFileDone"), dialog.FileName),
-                    LocalizationManager.T("Settings.Bases.ImportV8iFileTitle"));
-            }
-            else
-            {
-                _dialogs.ShowError(
-                    LocalizationManager.T("Settings.Bases.ImportV8iFileFailed"),
-                    LocalizationManager.T("Settings.Bases.ImportV8iFileTitle"));
-            }
-
+            _viewModel.ImportFromIbasesFileCommand.Execute(null);
             RefreshGroupsAfterDataChange();
         }
 
@@ -524,6 +483,30 @@ namespace Workspace1C
         }
 
         /// <summary>
+        /// Собирает архив диагностики (v100120): журналы приложения, трассировка модальных
+        /// окон, trace.json и systeminfo.txt в один ZIP; путь копируется в буфер обмена,
+        /// чтобы приложить файл к обращению в поддержку.
+        /// </summary>
+        private async void OnCollectDiagnostics_Click(object sender, RoutedEventArgs e)
+        {
+            try
+            {
+                var result = await Services.DiagnosticsBundleService.CreateBundleAsync();
+                try { System.Windows.Clipboard.SetText(result.ZipPath); }
+                catch { /* буфер обмена недоступен — путь виден в сообщении */ }
+                _dialogs.ShowInfo(
+                    string.Format(LocalizationManager.T("Settings.About.DiagnosticsDone"), result.ZipPath),
+                    LocalizationManager.T("Common.Information"));
+            }
+            catch (Exception ex)
+            {
+                _dialogs.ShowError(
+                    LocalizationManager.T("Settings.About.DiagnosticsFailed") + "\n" + ex.Message,
+                    LocalizationManager.T("Common.Error"));
+            }
+        }
+
+        /// <summary>
         /// Копирует обезличенную техническую информацию о системе и приложении в буфер обмена
         /// (для диагностики проблемы разработчику). Работает в Windows и Linux.
         /// </summary>
@@ -542,6 +525,155 @@ namespace Workspace1C
                     LocalizationManager.T("Settings.About.TechInfoCopyFailed") + "\n" + ex.Message,
                     LocalizationManager.T("Common.Error"));
             }
+        }
+
+        /// <summary>
+        /// Инициализирует блок «Лицензия» на вкладке «О программе» (пункт 2 плана ПРО):
+        /// первичное заполнение и подписка на смену редакции (активация/удаление ключа).
+        /// Отписка — при закрытии окна: статическое событие <see cref="EditionService.Changed"/>
+        /// не должно удерживать окно в памяти.
+        /// </summary>
+        private void InitializeAboutLicense()
+        {
+            RefreshAboutLicense();
+            EditionService.Changed += OnEditionServiceChanged;
+            Closed += OnSettingsWindowClosedForLicense;
+        }
+
+        /// <summary>Отписывается от статического события лицензии при закрытии окна.</summary>
+        private void OnSettingsWindowClosedForLicense(object? sender, EventArgs e)
+        {
+            EditionService.Changed -= OnEditionServiceChanged;
+            Closed -= OnSettingsWindowClosedForLicense;
+        }
+
+        /// <summary>
+        /// Ключ активировали/удалили — обновляет блок. Событие может прийти из фонового
+        /// потока, поэтому изменение элементов выполняется только в потоке диспетчера.
+        /// </summary>
+        private void OnEditionServiceChanged(object? sender, EventArgs e)
+        {
+            if (Dispatcher.CheckAccess())
+                RefreshAboutLicense();
+            else
+                Dispatcher.BeginInvoke(new Action(RefreshAboutLicense));
+        }
+
+        /// <summary>
+        /// Заполняет блок «Лицензия» вкладки «О программе» текущей сводкой
+        /// (<see cref="LicenseSummary.Current"/>): редакция, владелец, ключ, код компьютера,
+        /// ошибка ключа и напоминание о сборке без модулей ПРО. Пустые строки скрываются
+        /// через <see cref="Visibility.Collapsed"/>, чтобы не оставлять пустых отступов.
+        /// Повреждённый ключ не роняет окно — показывается безопасный текст ошибки.
+        /// </summary>
+        private void RefreshAboutLicense()
+        {
+            LicenseSummary? summary = null;
+            string? errorText = null;
+            try
+            {
+                summary = LicenseSummary.Current();
+            }
+            catch (Exception ex)
+            {
+                // Например, повреждённый ключ или недоступный идентификатор ОС:
+                // окно настроек должно открыться в любом случае.
+                errorText = LocalizationManager.T("Common.Error") + ": " + ex.Message;
+            }
+
+            var isPro = summary?.IsPro == true;
+            AboutLicenseProMark.Visibility = isPro ? Visibility.Visible : Visibility.Collapsed;
+            AboutLicenseEditionText.Text = summary?.EditionText ?? LocalizationManager.T("Pro.EditionFree");
+
+            SetOptionalAboutText(AboutLicenseOwnerText, summary?.OwnerText);
+            SetOptionalAboutText(AboutLicenseKeyInfoText, summary?.KeyInfoText);
+
+            // Подпись «Код компьютера:» берём из локализации, сам код — моноширинный Run.
+            var machineCodeFormat = LocalizationManager.T("Settings.About.LicenseMachineCode");
+            var placeholderIndex = machineCodeFormat.IndexOf("{0}", StringComparison.Ordinal);
+            AboutLicenseMachineCodeLabelRun.Text = placeholderIndex >= 0
+                ? machineCodeFormat[..placeholderIndex]
+                : machineCodeFormat + " ";
+            AboutLicenseMachineCodeRun.Text = string.IsNullOrWhiteSpace(summary?.MachineCodeText)
+                ? LocalizationManager.T("Pro.MachineCodeUnavailable")
+                : summary!.MachineCodeText;
+
+            SetOptionalAboutText(AboutLicenseStatusText, errorText ?? summary?.StatusText);
+
+            var isCommunityBuild = summary?.IsCommunityBuild ?? !EditionService.HasProModules;
+            SetOptionalAboutText(
+                AboutLicenseCommunityText,
+                isCommunityBuild ? LocalizationManager.T("Pro.CommunityBuild") : string.Empty);
+
+            // «Купить ПРО» нужна только в бесплатной редакции.
+            AboutBuyProButton.Visibility = isPro ? Visibility.Collapsed : Visibility.Visible;
+        }
+
+        /// <summary>
+        /// Показывает строку блока лицензии, если текст непустой, иначе скрывает её
+        /// (без пустых отступов в блоке).
+        /// </summary>
+        private static void SetOptionalAboutText(System.Windows.Controls.TextBlock target, string? text)
+        {
+            if (string.IsNullOrWhiteSpace(text))
+            {
+                target.Text = string.Empty;
+                target.Visibility = Visibility.Collapsed;
+                return;
+            }
+            target.Text = text;
+            target.Visibility = Visibility.Visible;
+        }
+
+        /// <summary>
+        /// Открывает окно «Лицензия» из вкладки «О программе»; после закрытия обновляет
+        /// блок — ключ могли активировать или удалить.
+        /// </summary>
+        private void OnAboutLicense_Click(object sender, RoutedEventArgs e)
+        {
+            try
+            {
+                new LicenseWindow { Owner = this }.ShowDialog();
+            }
+            catch
+            {
+                // Окно не открылось — блок лицензии остаётся в прежнем состоянии.
+            }
+            RefreshAboutLicense();
+        }
+
+        /// <summary>
+        /// Открывает окно-инструкцию «Как купить ПРО…» (1.0.1.119, T6); после закрытия
+        /// обновляет блок (пользователь мог перейти к активации ключа).
+        /// </summary>
+        private void OnAboutHowToBuy_Click(object sender, RoutedEventArgs e)
+        {
+            try
+            {
+                new HowToBuyWindow { Owner = this }.ShowDialog();
+            }
+            catch
+            {
+                // Окно не открылось — блок лицензии остаётся в прежнем состоянии.
+            }
+            RefreshAboutLicense();
+        }
+
+        /// <summary>
+        /// Открывает окно «Как купить ПРО» из бесплатной редакции; после закрытия
+        /// обновляет блок (пользователь мог перейти к активации ключа).
+        /// </summary>
+        private void OnAboutBuyPro_Click(object sender, RoutedEventArgs e)
+        {
+            try
+            {
+                new HowToBuyWindow { Owner = this }.ShowDialog();
+            }
+            catch
+            {
+                // Окно не открылось — блок лицензии остаётся в прежнем состоянии.
+            }
+            RefreshAboutLicense();
         }
 
         /// <summary>

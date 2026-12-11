@@ -79,6 +79,17 @@ public interface IRacClient
         CancellationToken cancellationToken = default);
 
     /// <summary>
+    /// Сеансы кластера с информацией о лицензиях (команда «session list --licenses
+    /// --cluster=...», п.5 «Мониторинг лицензий», выпуск 1.0.0.87): у сеансов
+    /// заполняются <see cref="RacSessionInfo.LicType"/>, <see cref="RacSessionInfo.MaxLicenses"/>
+    /// и <see cref="RacSessionInfo.Licenses"/>. Реализация по умолчанию (тестовые
+    /// заглушки) — пустой список.
+    /// </summary>
+    Task<IReadOnlyList<RacSessionInfo>> GetLicensedSessionsAsync(
+        RacConnectionParams parameters, Guid clusterId, CancellationToken cancellationToken = default)
+        => Task.FromResult<IReadOnlyList<RacSessionInfo>>(Array.Empty<RacSessionInfo>());
+
+    /// <summary>
     /// Соединения кластера (команда «connection list --cluster=...»). При заданном
     /// <paramref name="infobaseId"/> добавляется параметр «--infobase=...» (issue #3).
     /// </summary>
@@ -97,9 +108,12 @@ public interface IRacClient
     /// <summary>
     /// Информационные базы кластера (команда «infobase summary list --cluster=...»).
     /// Используется функцией импорта баз из кластера 1С (цикл 0.3.9.172–0.3.9.175).
+    /// <paramref name="timeout"/> — per-call таймаут (issue #79, v1.0.1.28):
+    /// null — стандартные 30 с; резолвер свойств базы передаёт 90 с.
     /// </summary>
     Task<IReadOnlyList<RacInfobaseSummary>> GetInfobasesAsync(
-        RacConnectionParams parameters, Guid clusterId, CancellationToken cancellationToken = default);
+        RacConnectionParams parameters, Guid clusterId, CancellationToken cancellationToken = default,
+        TimeSpan? timeout = null);
 
     /// <summary>
     /// Регламентные задания кластера (команда «job list --cluster=...»).
@@ -128,21 +142,37 @@ public interface IRacClient
         CancellationToken cancellationToken = default);
 
     /// <summary>
-    /// Завершение сеанса пользователя (команда «session terminate --cluster=... --session=...»).
-    /// Реализация — этап 3 (0.3.9.125): возвращает true при ExitCode 0; при неудаче — false
-    /// и текст ошибки (включая stderr rac) в <see cref="LastActionError"/>.
+    /// Завершение сеанса пользователя (команда «session terminate --cluster=... [--process=...]
+    /// --session=...»). Рабочий процесс <paramref name="processId"/> обязателен для rac 8.5.4
+    /// (issue #69: «повторить — ошибка», «Ошибка разбора параметра: process»), в классических
+    /// 8.3.x — опционален. Учётные данные администратора ИБ (<paramref name="infobaseUser"/>/
+    /// <paramref name="infobasePassword"/>, issue #69, комментарий 7OH от 2026-10-27) нужны
+    /// для защищённых баз: rac отклоняет «session terminate» с «Недостаточно прав пользователя
+    /// на информационную базу», если креды не переданы аргументами <c>--infobase-user</c>/
+    /// <c>--infobase-pwd</c>; пароль маскируется при журналировании. Возвращает true при
+    /// ExitCode 0; при неудаче — false и текст ошибки (включая stderr rac) в
+    /// <see cref="LastActionError"/>.
     /// </summary>
     Task<bool> TerminateSessionAsync(
-        RacConnectionParams parameters, Guid clusterId, Guid sessionId,
+        RacConnectionParams parameters, Guid clusterId, Guid sessionId, Guid? processId = null,
+        string? infobaseUser = null, string? infobasePassword = null,
         CancellationToken cancellationToken = default);
 
     /// <summary>
-    /// Разрыв соединения клиента (команда «connection disconnect --cluster=... --connection=...»).
-    /// Реализация — этап 3 (0.3.9.125): возвращает true при ExitCode 0; при неудаче — false
-    /// и текст ошибки (включая stderr rac) в <see cref="LastActionError"/>.
+    /// Разрыв соединения клиента (команда «connection disconnect --cluster=... [--process=...]
+    /// --connection=...»). Рабочий процесс <paramref name="processId"/> обязателен для rac 8.5.4
+    /// (issue #69: «повторить — ошибка», «Ошибка разбора параметра: process»), в классических
+    /// 8.3.x — опционален. Учётные данные администратора ИБ (<paramref name="infobaseUser"/>/
+    /// <paramref name="infobasePassword"/>, issue #69, комментарий 7OH от 2026-10-27) нужны
+    /// для защищённых баз: rac отклоняет «connection disconnect» с «Недостаточно прав
+    /// пользователя на информационную базу», если креды не переданы аргументами
+    /// <c>--infobase-user</c>/<c>--infobase-pwd</c>; пароль маскируется при журналировании.
+    /// Возвращает true при ExitCode 0; при неудаче — false и текст ошибки (включая stderr rac)
+    /// в <see cref="LastActionError"/>.
     /// </summary>
     Task<bool> DisconnectConnectionAsync(
-        RacConnectionParams parameters, Guid clusterId, Guid connectionId,
+        RacConnectionParams parameters, Guid clusterId, Guid connectionId, Guid? processId = null,
+        string? infobaseUser = null, string? infobasePassword = null,
         CancellationToken cancellationToken = default);
 
     /// <summary>
@@ -169,15 +199,20 @@ public interface IRacClient
 
     /// <summary>
     /// Удаление информационной базы из кластера (команда «infobase drop --cluster=...
-    /// --infobase=... [--drop-database]», issue #3, вкладка «Базы»): подтверждение и
-    /// выбор варианта («просто удалить из кластера» / «удалить с удалением БД на сервере
-    /// СУБД») выполняет диалог удаления; сюда передаётся итог — флаг
-    /// <paramref name="dropDatabase"/>. Возвращает true при ExitCode 0; при неудаче —
+    /// --infobase=... [--infobase-user=U --infobase-pwd=P] [--drop-database]», issue #3,
+    /// вкладка «Базы»): подтверждение и выбор варианта («просто удалить из кластера» /
+    /// «удалить с удалением БД на сервере СУБД») выполняет диалог удаления; сюда
+    /// передаётся итог — флаг <paramref name="dropDatabase"/>. Учётные данные
+    /// администратора ИБ (<paramref name="infobaseUser"/>/<paramref name="infobasePassword"/>)
+    /// нужны, если база защищена (issue #69): при повторной попытке удаления они
+    /// передаются rac аргументами <c>--infobase-user</c>/<c>--infobase-pwd</c>; пароль
+    /// маскируется при журналировании. Возвращает true при ExitCode 0; при неудаче —
     /// false и текст ошибки (включая stderr rac) в <see cref="LastActionError"/>.
     /// </summary>
     Task<bool> DropInfobaseAsync(
         RacConnectionParams parameters, Guid clusterId, Guid infobaseId,
-        bool dropDatabase = false, CancellationToken cancellationToken = default);
+        bool dropDatabase = false, string? infobaseUser = null,
+        string? infobasePassword = null, CancellationToken cancellationToken = default);
 
     /// <summary>
     /// Полные свойства информационной базы (команда «infobase info», issue #3): нужны
@@ -187,8 +222,20 @@ public interface IRacClient
     /// </summary>
     Task<RacInfobaseInfo?> GetInfobaseInfoAsync(
         RacConnectionParams parameters, Guid clusterId, Guid infobaseId,
-        string? infobaseUser, string? infobasePassword, CancellationToken cancellationToken = default)
+        string? infobaseUser, string? infobasePassword, CancellationToken cancellationToken = default,
+        TimeSpan? timeout = null)
         => Task.FromResult<RacInfobaseInfo?>(null);
+
+    /// <summary>
+    /// Признак того, что последнее действие было заблокировано единой точкой проверки
+    /// опасных операций (права роли учётной записи, G1/G2), а не ошибкой rac (issue #204).
+    /// Реализация по умолчанию (тестовые заглушки) — false. Реальный клиент выставляет
+    /// true, когда операция не выполнена из-за отсутствия права или требования
+    /// согласования второго участника: вызывающий код отличает блокировку правами от
+    /// ошибки rac и показывает понятную причину без запроса учётных данных администратора
+    /// ИБ. Значение имеет смысл только сразу после соответствующего действия.
+    /// </summary>
+    bool LastActionBlockedByPolicy => false;
 
     /// <summary>
     /// Текст последней ошибки действия (<see cref="TerminateSessionAsync"/> /

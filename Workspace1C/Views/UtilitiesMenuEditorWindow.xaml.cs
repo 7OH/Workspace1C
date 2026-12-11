@@ -25,6 +25,8 @@ namespace Workspace1C
             _vm = new UtilitiesMenuEditorViewModel(store);
             DataContext = _vm;
             Owner = Application.Current?.MainWindow;
+            // issue #146 (1.0.1.106): высота окна не должна выходить за рабочую область.
+            ApplyWorkAreaLimits();
             // Сразу выбираем первую группу-назначение (если она есть), чтобы «В группу»
             // работал без лишнего клика.
             if (_vm.Groups.Count > 0)
@@ -59,7 +61,11 @@ namespace Workspace1C
         /// <summary>«Новая группа»: диалог имени/иконки → команда создания группы.</summary>
         private void OnAddGroupClick(object sender, RoutedEventArgs e)
         {
-            var dialog = new UtilitiesGroupEditWindow(_vm.CatalogIcons) { Owner = this };
+            // issue #146: поле «Отображение» показываем только для группы верхнего
+            // уровня; новая группа внутри выбранной всегда будет с подписью.
+            var dialog = new UtilitiesGroupEditWindow(
+                _vm.CatalogIcons,
+                showDisplayMode: !_vm.NewGroupWillBeNested) { Owner = this };
             if (dialog.ShowDialog() == true && dialog.Result is not null)
                 _vm.AddGroupCommand.Execute(dialog.Result);
         }
@@ -70,10 +76,15 @@ namespace Workspace1C
             var item = _vm.SelectedItem;
             if (item is null)
                 return;
+            // issue #146: в диалог передаём эффективную иконку (как в дереве), а не
+            // сохранённый ключ узла — у новой верхнеуровневой группы он пуст.
             var dialog = new UtilitiesGroupEditWindow(
                 _vm.CatalogIcons,
                 item.Title,
-                item.Node.IconKey) { Owner = this };
+                item.EffectiveIconKey,
+                item.EffectiveIconColor,
+                item.Node.DisplayMode,
+                showDisplayMode: item.Parent is null) { Owner = this };
             if (dialog.ShowDialog() == true && dialog.Result is not null)
                 _vm.EditGroupCommand.Execute(dialog.Result);
         }
@@ -117,6 +128,24 @@ namespace Workspace1C
         {
             _vm.SaveCommand.Execute(null);
             DialogResult = true;
+        }
+
+        /// <summary>
+        /// Issue #146 (1.0.1.118): рекомендованные размеры окна берутся из профиля
+        /// <see cref="DialogWorkAreaPolicy.UtilitiesEditor"/> — высота 660 DIP помещает
+        /// пояснение без прокрутки, минимальная высота 340 DIP позволяет заметно
+        /// уменьшать окно (issue #159, 1.0.1.128), а на маленьком экране размер
+        /// клампится по рабочей области (прокрутка — аварийный вариант).
+        /// </summary>
+        private void ApplyWorkAreaLimits()
+        {
+            var workArea = SystemParameters.WorkArea;
+            var size = DialogWorkAreaPolicy.Recommend(
+                DialogWorkAreaPolicy.UtilitiesEditor,
+                workArea.Height);
+            MaxHeight = size.MaxHeight;
+            MinHeight = size.MinHeight;
+            Height = size.Height;
         }
 
         private void ExpandAll(ItemCollection items)
